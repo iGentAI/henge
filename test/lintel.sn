@@ -1,0 +1,77 @@
+-- The proof kernel: what it proves, what it must refuse, and that notation reads back.
+lintel_main u =
+  begin_world ()
+  let out = ref []
+  let say s = out := s :: !out
+  let a = TyVar "a"
+  let x = Named "x" a
+  let y = Named "y" a
+  let p = Named "p" bool_ty
+  let n = Named "n" num_ty
+  let refused = ref 0
+  -- each of these would make the logic worthless if it were allowed
+  let refuse what f =
+    let r = try Some (show_thm (f ())) with
+      | _ -> None
+    match r with
+      | None -> refused := !refused + 1
+      | Some s -> say (str_concat ["FAILED to refuse: ", what, ": ", s])
+  let forbidden () =
+    refuse "abstraction over something assumed" (\() -> abs_rule x (assume (eq_term x y)))
+    refuse "generalising something assumed" (\() -> gen x (assume (eq_term x y)))
+    refuse "a chain that does not meet" (\() -> trans (refl x) (refl y))
+    refuse "wrong types combined" (\() -> mk_comb (refl (Const "Suc" (fun_ty num_ty num_ty))) (refl p))
+    refuse "using a different statement" (\() -> eq_mp (refl p) truth)
+    refuse "instance of another type" (\() -> inst [(x, p)] (refl x))
+    refuse "a statement that is not one" (\() -> assume n)
+    refuse "a loose variable" (\() -> refl (Bound 0))
+    refuse "a constant at a wrong type" (\() -> refl (Const "T" num_ty))
+    refuse "a variable of no type" (\() -> abs_rule (Named "z" (TyOp "Nothing" [])) (refl x))
+    refuse "definition with a free variable" (\() -> define "bad1" (Lam "y" a x))
+    refuse "definition with a hidden type" (\() -> define "bad2" (term_of "(λ(x : b). x) = (λx. x)"))
+    refuse "defining something twice" (\() -> define "T" (Const "F" bool_ty))
+    let shape name vars ways () =
+      datatype name vars ways
+      truth
+    refuse "a type with nothing in it" (shape "Void" [] [("more", [TyOp "Void" []])])
+    refuse "a type that holds its own functions" (shape "Curry" [] [("start", []), ("wrap", [fun_ty (TyOp "Curry" []) bool_ty])])
+    refuse "two makers of one name" (shape "Twin" [] [("twin", []), ("twin", [])])
+    refuse "a maker that exists" (shape "Again" [] [("Suc", [])])
+    refuse "recursion that goes nowhere" (\() -> head (recursive "bad3" "Num → Bool" ["bad3 0 ⇔ T", "bad3 (Suc n) ⇔ ¬bad3 (Suc n)"]))
+    refuse "recursion upwards" (\() -> head (recursive "bad4" "Num → Bool" ["bad4 0 ⇔ T", "bad4 (Suc n) ⇔ bad4 (Suc (Suc n))"]))
+    refuse "recursion with a case missing" (\() -> head (recursive "bad5" "Num → Bool" ["bad5 0 ⇔ T"]))
+    refuse "recursion with a variable from nowhere" (\() -> head (recursive "bad6" "Num → Num" ["bad6 0 = k", "bad6 (Suc n) = n"]))
+    refuse "recursion with a repeated variable" (\() -> head (recursive "bad7" "Num → Num → Bool" ["bad7 0 n ⇔ T", "bad7 (Suc n) n ⇔ F"]))
+    let zero = Const "0" num_ty
+    let is_zero t = eq_term t zero
+    let property = close_over "n" num_ty (is_zero n)
+    refuse "induction without its step" (\() -> induct property [([], refl zero)] n)
+    refuse "induction with a false step" (\() -> induct property [([], refl zero), ([n], assume (is_zero (App (Const "Suc" (fun_ty num_ty num_ty)) n)))] (App (Const "Suc" (fun_ty num_ty num_ty)) zero))
+    refuse "a false statement" (\() -> prove "Suc n = n" [induction "n", rewrite num_free, using num_free])
+    refuse "a contradiction" (\() -> tautology "p ∧ ¬p")
+  let again s =
+    let t = statement s
+    let shown = show_term t
+    if not (same_term (statement shown) t) then say (str_concat ["FAILED to read back: ", s, " was written ", shown])
+  let notation () =
+    iter again ["T", "∀x. p x ⇒ (∃y. q x y)", "(f ∘ g) x = f (g x)", "¬(p ∧ q) ⇔ ¬p ∨ ¬q", "(if p then x else y) = x", "[1, 2, 3] = 1 :: 2 :: [3]", "a * (b + c) = a * b + a * c", "(λx y. x) = (λx y. y)", "xs ++ (ys ++ zs) = (xs ++ ys) ++ zs", "(p ⇔ q) ⇔ (q ⇔ p)", "x ≠ 0 ⇒ ¬(p ⇒ q)", "(p ⊕ q) ⊕ r", "∀x y. fst (x, y) = x", "a + (b + c) = (a + b) + c"]
+    ignore (tautology "T")
+    -- a free x under a λ that is also called x
+    let t = eq_term (Lam "x" a x) (Lam "x" a (Bound 0))
+    if show_term t != "(λx'. x) = (λx. x)" then say ("FAILED: " ^ show_term t)
+    if show_term (term_of "λ(x : a). λy. y") == "" then say "FAILED"
+    if show_hty (type_of (term_of "λ(x : a). λy. y")) != "a → b → b" then say ("FAILED: " ^ show_hty (type_of (term_of "λ(x : a). λy. y")))
+  let all () =
+    iter (\(l : Lintel) ->
+      say (str_concat [l.lintel_name, ":  ", show_thm l.lintel_thm])
+      if assumed l.lintel_thm != [] then say "FAILED: something is assumed") !lintels
+    say (show_thm (tautology "((p ⇒ q) ⇒ p) ⇒ p"))
+    let some = close_over "x" a (eq_term x x)
+    say (show_thm (exists_intro some x (refl x)))
+    say (show_thm (disch (statement "∀x. p x") (spec (Named "y" a) (assume (statement "∀x. p x")))))
+    forbidden ()
+    notation ()
+    say (str_concat [str_int (length !lintels), " theorems, ", str_int !refused, " unsound requests refused"])
+  (try all () with
+    | Fail m -> say ("FAILED " ^ m))
+  ask ask_stopped (addr (join "\n" (rev !out))) 0 0

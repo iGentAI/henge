@@ -1,0 +1,1160 @@
+-- Why: following causes back.
+--
+-- The world remembers everything it ever told us, so any frame can be lived again, and
+-- one frame can be recorded instruction by instruction. This chapter reads the
+-- recording. A *scene* is one recorded instruction seen as source: what it did, under
+-- which conditions, with which values at hand, and who had asked for it. Each of these
+-- can be asked about in turn. A chain of questions ends in the text of the source, in
+-- something that came from outside, or, by way of the stones, in the law.
+
+-- ---------------------------------------------------------------- reading the recording
+
+inquire : Int -> Int -> Int -> Unit
+inquire q x y = ask ask_look q x y
+
+heard k = peek (door + 1 + k)
+
+-- What one recorded instruction did: where it is, the value it gave or stored, the
+-- instruction itself, and for a store the address.
+type Deed = { step : Int, deed_pc : Int, gave : Int, instr : Int, stored_at : Int }
+
+deed : Int -> Deed
+deed k =
+  inquire 2 k 0
+  { step = k, deed_pc = heard 0, gave = heard 1, instr = heard 2, stored_at = heard 3 }
+
+-- the step that set register r last before step k (or -1), and the value
+set_before : Int -> Int -> (Int, Int)
+set_before r k =
+  inquire 3 r k
+  (heard 0, heard 1)
+
+reg_then r k = snd (set_before r k)
+
+-- the step that stored to address a last before step k (or -1), and the value
+stored_before : Int -> Int -> (Int, Int)
+stored_before a k =
+  inquire 4 a k
+  (heard 0, heard 1)
+
+-- what was at address a just before step k
+word_then : Int -> Int -> Int
+word_then a k =
+  inquire 5 a k
+  heard 0
+
+-- the last step before k at which an instruction from a up to b was carried out, or -1
+last_within : Int -> Int -> Int -> Int
+last_within a b k =
+  poke (door + 4) b
+  inquire 9 a k
+  heard 0
+
+-- the moment of the recorded frame
+recorded_moment () =
+  inquire 1 0 0
+  heard 1
+
+recorded_length () =
+  inquire 1 0 0
+  heard 0
+
+-- the address a load or store reaches
+reached : Int -> Int -> Int
+reached w k = (reg_then (field w 19) k + reg_then (field w 15) k + signed_low w 15) .&. 0xffffff
+
+is_stack a = a >= 0xC00000 && a < 0xD00000
+
+-- ---------------------------------------------------------------- who called
+
+-- A function under way: where it is, its frame on the stack, and where in memory its
+-- return address is (-1: still in its register).
+type Call = { call_pc : Int, call_sp : Int, back_at : Int }
+
+-- How much stack a function holds when control is at pc, and where in that it keeps its
+-- return address (-1: that is still, or again, in its register). Read from the function's
+-- first instructions, as far as they have been carried out; and at the end, where the
+-- stack has been given back, there is nothing left to read.
+frame_shape : Int -> (Int, Int)
+frame_shape pc =
+  let first a = if a <= routine_base || peek a >>> 27 == o_mark then a + 1 else first (a - 1)
+  let entry = first (pc - 1)
+  let moves_stack w = w >>> 15 == form1 o_add r_sp r_sp 0 0 >>> 15
+  let go a frame =
+    let w = peek a
+    if a >= pc || a > entry + 12 || w >>> 27 == o_mark then (frame, 0 - 1)
+    else if moves_stack w && signed_low w 15 < 0 then go (a + 1) (0 - signed_low w 15)
+    else if w >>> 15 == form1 o_st r_ra r_sp 0 0 >>> 15 then (frame, signed_low w 15)
+    else go (a + 1) frame
+  let before = peek (pc - 1)
+  if pc > entry && moves_stack before && signed_low before 15 > 0 then (0, 0 - 1) else go entry 0
+
+-- does a return to this address follow a call?
+follows_call a = a > routine_base && a < peek code_top_cell && field (peek (a - 1)) 23 == r_ra && (peek (a - 1) >>> 27 == o_jal || peek (a - 1) >>> 27 == o_jr)
+
+-- the functions under way at step k, innermost first
+calls_at : Int -> List Call
+calls_at k =
+  let go pc sp in_register n =
+    let (frame, at) = frame_shape pc
+    let place = if at < 0 then 0 - 1 else sp + at
+    let back = if at < 0 then in_register else word_then place k
+    let me = { call_pc = pc, call_sp = sp, back_at = place }
+    if n > 80 || not (follows_call back) then [me] else me :: go (back - 1) (sp + frame) 0 (n + 1)
+  let d = deed k
+  go d.deed_pc (reg_then r_sp k) (reg_then r_ra k) 0
+
+-- the step at which the function that is now in `inner` was called
+when_called : Call -> Int -> Int
+when_called (inner : Call) k =
+  let saved = if inner.back_at < 0 then k else fst (stored_before inner.back_at k)
+  -- A function that ends by calling another hands on its own return address, which it
+  -- has fetched from the stack; so we look for who really made it.
+  if saved < 0 then 0 - 1 else match maker r_ra saved with
+    | By j -> j
+    | _ -> 0 - 1
+
+-- ---------------------------------------------------------------- where a value came from
+
+-- By: made by the instruction at this step. Held: by this memory word, since before the
+-- frame. Nobody: it was in its register all along.
+type Origin = By Int | Held Int | Nobody
+
+-- Who made what register r held before step k? Moves, trips through the stack, and
+-- trips in the luggage of a function only hand a value on.
+maker : Int -> Int -> Origin
+maker r k =
+  let (j, _) = set_before r k
+  if j < 0 then Nobody
+  else
+    let w = (deed j).instr
+    let op = w >>> 27
+    let ra = field w 19
+    let rb = field w 15
+    let plain = op == o_add && signed_low w 15 == 0
+    -- a move from the allocation register is the making of a new thing
+    if plain && rb == 0 && ra != 0 && ra != r_hp then maker ra j
+    else if plain && ra == 0 && rb != 0 then maker rb j
+    else if op == o_ld && (is_stack (reached w j) || (rb == 0 && in_closure (reg_then ra j) j)) then keeper (reached w j) j
+    else By j
+
+in_closure p k = p < 0 && word_then p k .&. 255 == tag_closure
+
+-- who made what address a held before step k?
+keeper : Int -> Int -> Origin
+keeper a k =
+  let (j, _) = stored_before a k
+  if j < 0 then Held a
+  else
+    let r = field (deed j).instr 23
+    if r == 0 then By j else maker r j
+
+-- ---------------------------------------------------------------- conditions
+
+-- What must have been so for control to come to a part of a definition: read off the
+-- tree of its source. Each is the text of a condition and whether it held.
+conditions_at : Global -> Int -> List (String, Bool)
+conditions_at (g : Global) sp =
+  let body = str_sub g.source g.skip (str_len g.source - g.skip)
+  let target = sp - (g.skip << 16)
+  let words s = one_line (str_sub body (span_start s) (span_len s)) 64
+  let holds e = exp_span e == target || exists holds (children e)
+  let arm_text s =
+    let t = str_sub body (span_start s) (span_len s)
+    let e = str_search t "->" 0
+    one_line (if e < 0 then t else str_sub t 0 e) 40
+  let go e acc = match e with
+    | EIf _ c a b ->
+      if holds a then go a ((words (exp_span c), True) :: acc)
+      else (match b with
+        | Some x when holds x -> go x ((words (exp_span c), False) :: acc)
+        | _ -> go c acc)
+    | EMatch _ x arms -> (match find (\(Arm _ _ _ b) -> holds b) arms with
+      | Some (Arm s _ _ b) -> go b ((str_concat [words (exp_span x), "  is  ", arm_text s], True) :: acc)
+      | None -> go x acc)
+    | _ -> (match find holds (children e) with
+      | Some c -> go c acc
+      | None -> acc)
+  if target <= 0 then [] else
+    match parse_decl body with
+      | DDef _ _ f -> rev (go f.body [])
+      | _ -> []
+
+-- a text on one line, cut to at most n characters
+one_line : String -> Int -> String
+one_line s n =
+  let b = buf ()
+  let go i blank = if i < str_len s && b.size < n then
+      let c = str_at s i
+      if c == '\n' || c == ' ' then
+        if not blank then put_char b ' '
+        go (i + 1) True
+      else
+        put_char b c
+        go (i + 1) False
+  go 0 True
+  let t = buf_str b
+  if b.size >= n then t ^ "…" else t
+
+-- ---------------------------------------------------------------- scenes
+
+-- A variable, where it lives, and a step before which its home held it: that of the
+-- scene, or an earlier one if it has served its purpose since.
+type Var = { var_name : String, var_text : String, var_home : Int, var_step : Int, mentioned : Bool }
+
+type Scene = {
+  -- the step in the recording of a moment; -1 if this is only told
+  seen_at : Int,
+  moment_of : Int,
+  whose : Maybe Global,
+  lit_span : Int,
+  -- the story, as words with their looks (see Pages)
+  story : List (String, Int),
+  tint : Int,
+  since : List (String, Bool),
+  at_hand : List Var,
+  callers : List Call,
+  -- the address a load read from, or -1
+  read_from : Int,
+  -- for a store, the register whose content was put away, or -1
+  put_away : Int,
+  -- the step inside a called function where the value was made, or -1
+  inside : Int,
+  -- the value in question, as text
+  about_value : String,
+  -- if it came from outside: which of the events of that moment it was, or -1
+  outside_event : Int,
+  mut code_view : List Piece,
+  mut code_from : Int
+}
+
+-- a word of unknown meaning, as well as it can be told
+show_word : Int -> Int -> String
+show_word v k =
+  let a = v .&. 0x7fffffff
+  if v >= 0 then (if v < 1000000 then str_int v else str_concat [str_int v, " (", str_hex v, ")"])
+  else if v > 0 - 1000000 then str_int v
+  else if v >>> 24 == 255 then colour_words v
+  else if a < large_high && (word_then a k .&. 255) == tag_text then one_line (quoted (text_in (\a -> word_then a k) v)) 50
+  else if a < large_high then "something at " ^ str_hex a
+  else str_int v
+
+colour_words v = str_concat ["red ", str_int (v .&. 255), " green ", str_int ((v >>> 8) .&. 255), " blue ", str_int ((v >>> 16) .&. 255)]
+
+no_scene = { seen_at = 0 - 1, moment_of = 0, whose = None, lit_span = 0, story = [], tint = 0, since = [], at_hand = [], callers = [], read_from = 0 - 1, put_away = 0 - 1, inside = 0 - 1, about_value = "", outside_event = 0 - 1, code_view = [], code_from = 0 }
+
+is_picture a = a >= picture && a < picture + picture_room
+
+-- the scene of a step of the recording
+scene_at : Int -> Scene
+scene_at k =
+  let d = deed k
+  let calls = calls_at k
+  let op = d.instr >>> 27
+  let (g, sp) = match source_of d.deed_pc with
+    | Some (g, s) -> (Some g, s)
+    | None -> (None, 0)
+  let words = match g with
+    | Some h when span_len sp > 0 -> one_line (text_of_span h sp) 70
+    | _ -> show_instruction d.instr d.deed_pc
+  let value = show_word d.gave k
+  let story =
+    if op == o_st then
+      if is_picture d.stored_at then [("This point became", 0), (colour_words d.gave ^ ",", 1), ("painted by", 0), (words, 2)]
+      else if builds words then [("Here", 0), (words, 2), ("was made, and", 0), (value, 1), ("is a part of it.", 0)]
+      else [("Here", 0), (value, 1), (str_concat ["was put into memory word ", str_hex d.stored_at, " by"], 0), (words, 2)]
+    else if field d.instr 23 == r_ra && (op == o_jal || op == o_jr) then [("Here", 0), (words, 2), ("was called for.", 0)]
+    else [("Here", 0), (words, 2), ("gave", 0), (value ^ ".", 1)]
+  let since = match g with
+    | Some h -> conditions_at h sp
+    | None -> []
+  let vars = vars_at g d.deed_pc calls k words
+  let read_from = if op == o_ld then reached d.instr k else 0 - 1
+  let tint = if d.gave >>> 24 == 255 && d.gave < 0 - 1000000 then d.gave else 0
+  { no_scene with seen_at = k, moment_of = recorded_moment (), whose = g, lit_span = sp, story = story, tint = tint, since = since, at_hand = vars, callers = calls, read_from = read_from, put_away = if op == o_st && field d.instr 23 != 0 then field d.instr 23 else 0 - 1, about_value = value }
+
+-- The runtime and the vocabulary only do what they are told to. Who told them to do step k? The
+-- step of the call that led there; or k itself, if it was done by somebody else.
+asked_by : Int -> Int
+asked_by k =
+  let outer n (calls : List Call) = match calls with
+    | [] -> 0
+    | c :: r -> match source_of c.call_pc with
+      | Some (g, _) when not (mem_str g.home ["prelude", "runtime"]) -> n
+      | _ -> outer (n + 1) r
+  let calls = calls_at k
+  let at = fold (\k (c : Call) -> if k < 0 then k else when_called c k) k (take (outer 0 calls) calls)
+  if at < 0 then k else at
+
+-- The scene in which the value made at step k was made. If that was inside the runtime or
+-- the vocabulary, we tell of the call that asked for it, and offer to look inside.
+making_of : Int -> Scene
+making_of k =
+  let at = asked_by k
+  if at == k then scene_at k
+  else
+    let s = scene_at at
+    let d = deed k
+    let value = show_word d.gave (recorded_length ())
+    { s with story = [("Here", 0), (words_of s, 2), ("gave", 0), (value ^ ".", 1)], inside = k, about_value = value }
+
+-- the words of the source that a scene is about
+words_of : Scene -> String
+words_of (s : Scene) = match find (\(_, look) -> look == 2) s.story with
+  | Some (w, _) -> w
+  | None -> "a call"
+
+-- does this piece of source build something: a constructor, a list, a pair, a record?
+builds s =
+  let c = if s == "" then 0 else str_at s 0
+  is_upper c || c == '[' || c == '(' || c == '{' || str_search s " :: " 0 > 0
+
+-- The variables of a function that have had a value by step k. Those still alive come
+-- first; of the others we look for the last time their homes were theirs.
+vars_at : Maybe Global -> Int -> List Call -> Int -> String -> List Var
+vars_at g pc calls k words = match g with
+  | None -> []
+  | Some (h : Global) ->
+    let sp = (head calls).call_sp
+    let began = when_called (head calls) k
+    let unit_of a = if a <= routine_base || peek a >>> 27 == o_mark then a else unit_of (a - 1)
+    let mine = unit_of pc
+    let (alive, others) = partition (\(Place _ _ _ a b) -> pc >= a && pc < b) h.places
+    let first_of ps seen = match ps with
+      | [] -> []
+      | (Place n t w a b as p) :: r -> if mem_str n seen then first_of r seen else p :: first_of r (n :: seen)
+    let value (Place n t w _ _) at =
+      let v = if w > 0 then reg_then w at else word_then (sp - 1 - w) at
+      let words_of_it = match repr t with
+        | TCon "Int" _ -> show_word v at
+        | _ -> show_value_in (\a -> word_then a at) 44 t v
+      { var_name = n, var_text = words_of_it, var_home = w, var_step = at, mentioned = has_word n words }
+    -- the last step of this very call at which a variable was alive
+    let last_alive a b k tries =
+      let at = last_within a b k
+      if at <= began || tries == 0 then 0 - 1
+      else if reg_then r_sp at == sp then at
+      else last_alive a b at (tries - 1)
+    let now_dead (Place n t w a b as p) =
+      if a <= mine || a >= b || unit_of a != mine then None
+      else
+        let at = last_alive a b k 30
+        if at >= 0 then Some (value p at) else None
+    let living = first_of alive []
+    let names = map (\(Place n _ _ _ _) -> n) living
+    let all = map (\p -> value p k) living ++ filter_map now_dead (first_of others names)
+    let (near, far) = partition (\(v : Var) -> v.mentioned) all
+    near ++ far
+
+-- is this name one of the words of a text?
+has_word : String -> String -> Bool
+has_word n s =
+  let go i =
+    let j = str_search s n i
+    let e = j + str_len n
+    j >= 0 && ((not (j > 0 && is_ident (str_at s (j - 1))) && not (e < str_len s && is_ident (str_at s e))) || go (j + 1))
+  go 0
+
+-- a scene without a step: something told, perhaps about a definition
+told_scene : List (String, Int) -> Maybe Global -> Scene
+told_scene story g = { no_scene with story = story, whose = g, moment_of = recorded_moment () }
+
+-- ---------------------------------------------------------------- the world's part
+
+from_outside a = (a >= 70 && a < 256) || (a >= 0xDFF000 && a < picture)
+
+-- what the world meant by what it wrote at address a, in the recorded frame
+world_story : Int -> List (String, Int)
+world_story a =
+  let (kind, b, c) = event_then ((a - door_events) / 4)
+  let what =
+    if a < door_time then "This is the size of your window."
+    else if a == door_time then "This is the time that had passed since you came."
+    else if a < door_events then "This is what your clock said."
+    else if a >= 0xDFF000 then "These words were said from outside."
+    else str_concat ["You ", deed_words kind b c, "."]
+  [("This came from outside.", 1), (what, 0), ("Here the chain of causes leaves this world and enters yours.", 0)]
+
+-- event e of the recorded moment: its kind and two of its numbers
+event_then : Int -> (Int, Int, Int)
+event_then e =
+  let w i = word_then (door_events + 4 * e + i) 0
+  (w 0, w 1, w 2)
+
+outside_scene : Int -> Scene
+outside_scene a = { told_scene (world_story a) None with outside_event = if a >= door_events && a < 256 then (a - door_events) / 4 else 0 - 1 }
+
+-- The story ended with something you did: what if you had not?
+suppose_without : Scene -> Unit
+suppose_without (s : Scene) =
+  recall_moment s
+  let (kind, a, b) = event_then s.outside_event
+  let first = last inquiry.scenes
+  suppose_not s.moment_of s.outside_event kind a b (first.moment_of + 1) (way_back_here ())
+
+-- the top-level value kept at this address
+value_in_slot : Int -> Maybe Global
+value_in_slot a = if a < 0x100 || a >= routine_base then None else find (\(g : Global) -> g.slot == a && g.arity == 0) (vec_list (!the_world).ids)
+
+-- ---------------------------------------------------------------- asking
+
+type Inquiry = {
+  -- 0 nothing is asked; 1, 2 a frame is being recorded; 3 scenes are shown
+  mut stage : Int,
+  mut point_x : Int,
+  mut point_y : Int,
+  mut scenes : List Scene,
+  -- something that takes a while, done after saying so
+  mut slow : Maybe (Unit -> Unit),
+  mut slow_shown : Bool,
+  mut pointing : Bool,
+  -- the world goes on asking by itself; and all scenes are shown, not only the last
+  mut telling : Bool,
+  mut as_story : Bool,
+  -- the frame being recorded is to be taken apart (see Anatomy), not asked about
+  mut to_dissect : Bool,
+  -- the whole story is wanted at once
+  mut tell_all : Bool,
+  -- what is being followed bit by bit (see below): where the bits were, before which step, and
+  -- the last call that was told of
+  mut trail : Maybe (Bits, Int, Int),
+  -- how to get back to where we came from, if that was not the plain
+  mut back_from : Maybe (Unit -> Unit)
+}
+
+inquiry : Inquiry
+inquiry = { stage = 0, point_x = 0, point_y = 0, scenes = [], slow = None, slow_shown = False, pointing = False, telling = False, as_story = False, to_dissect = False, tell_all = False, trail = None, back_from = None }
+
+-- Ask why a point of the window is as it is. The next frame is recorded; the one after
+-- that can read the recording.
+ask_why : Int -> Int -> Unit
+ask_why x y =
+  inquire 0 0 0
+  inquiry.stage <- 1
+  inquiry.point_x <- x
+  inquiry.point_y <- y
+  inquiry.pointing <- False
+  keep_moving 200
+
+-- The same for something drawn in this part of the window in this colour, and the whole story.
+-- (Only what can be seen can be asked about: the part may reach beyond the window.)
+tell_why : Int -> Int -> Int -> Int -> Int -> Unit
+tell_why x0 y0 x1 y1 colour =
+  let w = screen_w ()
+  let left = max 0 x0
+  let top = max 0 y0
+  let right = min w x1
+  let bottom = min (screen_h ()) y1
+  if left >= right || top >= bottom then trouble := "What you ask about is outside the window. Bring it in first."
+  else
+    -- the point that comes nearest to the colour
+    let part c sh = (c >>> sh) .&. 255
+    let away c = abs (part c 0 - part colour 0) + abs (part c 8 - part colour 8) + abs (part c 16 - part colour 16)
+    let go x y best bx by = if y >= bottom then (bx, by)
+      else if x >= right then go left (y + 1) best bx by
+      else
+        let d = away (peek (picture + y * w + x))
+        if d < best then go (x + 1) y d x y else go (x + 1) y best bx by
+    let (x, y) = go left top 9999 left top
+    ask_why x y
+    inquiry.tell_all <- True
+
+-- the world goes on asking by itself from here
+tell_all_of_it : Unit -> Unit
+tell_all_of_it () =
+  inquiry.as_story <- True
+  inquiry.telling <- True
+  inquiry.tell_all <- False
+  inquiry.trail <- None
+  hints_followed := []
+
+show_scene (s : Scene) = inquiry.scenes <- s :: inquiry.scenes
+
+-- about a point of the recorded picture
+ask_point : Int -> Int -> Unit
+ask_point x y =
+  inquiry.point_x <- x
+  inquiry.point_y <- y
+  let (k, _) = stored_before (picture + y * screen_w () + x) (recorded_length ())
+  inquiry.scenes <- []
+  inquiry.telling <- False
+  inquiry.as_story <- False
+  inquiry.trail <- None
+  show_scene (if k < 0 then told_scene [("Nothing was painted here.", 0)] None else scene_at k)
+
+slowly f =
+  inquiry.slow <- Some f
+  inquiry.slow_shown <- False
+  keep_moving 100
+
+-- make sure the recording is the one a scene belongs to
+recall_moment : Scene -> Unit
+recall_moment (s : Scene) = if recorded_moment () != s.moment_of then inquire 7 s.moment_of 0
+
+-- why does a variable have its value?
+ask_var : Scene -> Var -> Unit
+ask_var (s : Scene) (v : Var) =
+  let k = v.var_step
+  let o = if v.var_home > 0 then maker v.var_home k else keeper ((head s.callers).call_sp - 1 - v.var_home) k
+  ask_origin o k v.var_name
+
+ask_origin : Origin -> Int -> String -> Unit
+ask_origin o k name = match o with
+  | By j -> show_scene (making_of j)
+  | Held a -> ask_word a k
+  | Nobody -> show_scene (told_scene [(name, 2), ("was already so when this frame began.", 0)] None)
+
+-- why does a word of memory have its value?
+ask_word : Int -> Int -> Unit
+ask_word a k =
+  let (j, _) = stored_before a k
+  if j >= 0 then show_scene (scene_at j)
+  else if from_outside a then show_scene (outside_scene a)
+  else match value_in_slot a with
+    | Some (g : Global) -> show_scene (named_value g)
+    | None -> slowly (\() ->
+      inquire 6 a 0
+      let found = heard 0
+      if found == 1 then
+        let (j, _) = stored_before a (recorded_length ())
+        show_scene (if j >= 0 then scene_at j else outside_scene a)
+      else show_scene (older_than_us found))
+
+named_value : Global -> Scene
+named_value (g : Global) = told_scene [(g.gname, 2), ("is a name for a value. It was worked out from this definition when the world began:", 0)] (Some g)
+
+-- nothing has changed it since we came: for certain (0), or as far as can be told
+older_than_us : Int -> Scene
+older_than_us found = told_scene [("It has been so since before you came.", 1), (if found == 0 then "No frame since then has changed it: it was made with the world." else "As far as the marks of history tell, it was made with the world.", 0)] None
+
+-- about the call that brought us into the function at place n of the callers
+ask_caller : Scene -> Int -> Unit
+ask_caller (s : Scene) n =
+  let k = fold (\k (c : Call) -> if k < 0 then k else when_called c k) s.seen_at (take n s.callers)
+  if k >= 0 then show_scene (scene_at k)
+
+leave_inquiry () =
+  inquiry.stage <- 0
+  inquiry.scenes <- []
+  inquiry.slow <- None
+  inquiry.pointing <- False
+  inquiry.telling <- False
+  inquiry.as_story <- False
+  curtain := None
+  keep_moving 100
+  match inquiry.back_from with
+    | Some f ->
+      inquiry.back_from <- None
+      f ()
+    | None -> ()
+
+-- a way back to what is being asked now
+way_back_here : Unit -> Unit -> Unit
+way_back_here () =
+  let q = inquiry
+  let scenes = q.scenes
+  let x = q.point_x
+  let y = q.point_y
+  let story = q.as_story
+  let from = q.back_from
+  q.telling <- False
+  \() ->
+    q.stage <- 3
+    q.scenes <- scenes
+    q.point_x <- x
+    q.point_y <- y
+    q.as_story <- story
+    q.back_from <- from
+    curtain := Some paint_inquiry
+
+-- ---------------------------------------------------------------- bits followed back
+--
+-- What is only moved about can be followed exactly: from a register to the word it was loaded
+-- from, to the store that put it there, to the register that held it then; and through masks and
+-- shifts as well. So it can be found out of a letter in the window where it came from, through
+-- every text it was copied into, down to the key that was struck.
+
+-- some bits of a register or of a word of memory: the lowest of them, and how many
+type Bits = InReg Int Int Int | InWord Int Int Int
+
+-- One instruction further back: they were only moved, and were in another place before that step;
+-- or they were worked out at a step; or they have been in a word since before this frame; or
+-- nothing is known.
+type Back = Moved Bits Int | Worked Int | Since Int | Lost
+
+one_back : Bits -> Int -> Back
+one_back bits k = match bits with
+  | InWord a low many ->
+    let (j, _) = stored_before a k
+    if j >= 0 then Moved (InReg (field (deed j).instr 23) low many) j
+    else if is_stack a then Lost else Since a
+  | InReg r low many ->
+    let (j, _) = set_before r k
+    if r == 0 || j < 0 then Lost
+    else
+      let w = (deed j).instr
+      let op = w >>> 27
+      let ra = field w 19
+      let rb = field w 15
+      let plus = signed_low w 15
+      let a = reg_then ra j
+      let b = reg_then rb j + plus
+      let shift = b .&. 31
+      let all = if many == 32 then 0 - 1 else (1 << many) - 1
+      let part v = (v >>> low) .&. all
+      let from_a low = Moved (InReg ra low many) j
+      let from_b = if plus == 0 then Moved (InReg rb low many) j else Worked j
+      if op == o_ld then Moved (InWord ((a + b) .&. 0xffffff) low many) j
+      -- (a move from the allocation register is the making of a new thing)
+      else if op == o_add && rb == 0 && plus == 0 && ra != r_hp then from_a low
+      else if op == o_add && ra == 0 && rb != 0 then from_b
+      else if op == o_or && part b == 0 then from_a low
+      else if op == o_or && part a == 0 then from_b
+      else if op == o_and && part b == all then from_a low
+      else if op == o_and && part a == all then from_b
+      else if op == o_shr && low + shift + many <= 32 then from_a (low + shift)
+      else if op == o_shl && low >= shift then from_a (low - shift)
+      else Worked j
+
+-- the block of memory that word a belonged to at step k: where it begins, and its header
+block_of : Int -> Int -> (Int, Int)
+block_of a k =
+  let go p n = if n == 0 then (0, 0)
+    else
+      let h = word_then p k
+      if h >= 0 && h < 0x80000 && h >>> 10 >= a - p then (p, h) else go (p - 1) (n - 1)
+  go (a - 1) 520
+
+-- Follow bits back to the next thing worth telling, and tell it: that a letter came into another
+-- text, that something was made of it, or how it was made itself. `told`: the last call that was
+-- told of; -2 if something must be told in any case.
+follow_bits : Bits -> Int -> Int -> Unit
+follow_bits bits k told =
+  let q = inquiry
+  let last_one = match (head q.scenes).whose with
+    | Some (g : Global) -> g.gname
+    | None -> ""
+  let last_words = words_of (head q.scenes)
+  let ends s =
+    q.trail <- None
+    show_scene s
+  let go bits k = match one_back bits k with
+    | Lost -> ends (told_scene [("That was already so when this frame began.", 0)] None)
+    | Worked j ->
+      let w = (deed j).instr
+      let one = if field w 15 == 0 then field w 19 else if field w 19 == 0 then field w 15 else 0
+      -- the vocabulary makes letters of numbers: there it is the number that matters
+      if one != 0 && w >>> 27 < o_ld && asked_by j != j then go (InReg one 0 32) j else ends (making_of j)
+    | Since a ->
+      if from_outside a then ends (outside_scene a)
+      else (match value_in_slot a with
+        | Some g -> ends (named_value g)
+        | None ->
+          if a >= routine_base && a < end_of_code then ends (written_in_code a)
+          else slowly (\() ->
+            inquire 6 a 0
+            let found = heard 0
+            if found == 1 then follow_bits bits (recorded_length ()) (0 - 2) else ends (older_than_us found)))
+    | Moved b j -> (match bits with
+      | InWord a _ _ when not (is_stack a) ->
+        let at = asked_by j
+        if at == told then go b j
+        else
+          let (p, h) = block_of a j
+          let s = scene_at at
+          let maker = match s.whose with
+            | Some (g : Global) -> g.gname
+            | None -> ""
+          -- (what is done by the same words as before is not worth telling again)
+          if p > 0 && h .&. 255 == tag_text && not (str_eq maker last_one && str_eq (words_of s) last_words) then
+            q.trail <- Some (b, j, at)
+            let text = one_line (quoted (text_in (\a -> word_then a (recorded_length ())) p)) 50
+            show_scene { s with story = [("The letter came into", 0), (text, 1), ("by", 0), (words_of s, 2)], about_value = text }
+          else if told == 0 - 2 || (at == j && h .&. 255 < tag_array && not (str_eq maker last_one)) then
+            q.trail <- Some (b, j, at)
+            show_scene s
+          else go b j
+      | _ -> go b j)
+  go bits k
+
+-- a word that stands in the code: part of a text in some definition
+written_in_code : Int -> Scene
+written_in_code a = match global_at a with
+  | None -> told_scene [("It stands so in the code.", 0)] None
+  | Some (g : Global) ->
+    -- the whole text, and where the definition has it
+    let (p, h) = block_of a (recorded_length ())
+    let words = if p > 0 && h .&. 255 == tag_text then quoted (cast (ptr p) : String) else ""
+    let at = if words == "" then 0 - 1 else str_search g.source words 0
+    { told_scene [("It is written so in the source of", 0), (g.gname ^ ".", 2)] (Some g) with lit_span = if at < 0 then 0 else span at (at + str_len words) }
+
+-- a point of a letter: say which it is, and follow it
+follow_letter : Scene -> Unit
+follow_letter (t : Scene) =
+  let named n = find (\(v : Var) -> str_eq v.var_name n) t.at_hand
+  match (named "k", named "s") with
+    | (Some k, Some s) ->
+      let letter = match parse_int k.var_text with
+        | Some c -> chr c
+        | None -> "?"
+      let told = { t with story = [("It is a part of the letter", 0), (str_concat ["‘", letter, "’"], 1), ("in", 0), (one_line s.var_text 50, 1)], about_value = s.var_text }
+      inquiry.scenes <- told :: tail inquiry.scenes
+      inquiry.trail <- Some (if k.var_home > 0 then InReg k.var_home 0 8 else InWord ((head t.callers).call_sp - 1 - k.var_home) 0 8, k.var_step, 0 - 1)
+    | _ -> ()
+
+-- The code of a question was made of its words. So the story goes on with those: with the last
+-- letter, for that was mostly the last to be written.
+follow_question : Scene -> Global -> Unit
+follow_question (s : Scene) (g : Global) =
+  let text = g.source
+  let i = str_len text - 1
+  let asked = str_sub text (min (i + 1) 7) (max 0 (i - 6))
+  show_scene (told_scene [("That is the code of what was asked,", 0), (one_line asked 60 ^ ".", 2), ("How did the last letter of that come there?", 0)] None)
+  inquiry.trail <- Some (InWord ((addr text .&. 0x7fffffff) + 1 + (i >> 2)) ((i .&. 3) << 3) 8, s.seen_at, 0 - 1)
+
+-- ---------------------------------------------------------------- the whole story
+--
+-- The world can go on asking by itself. Mostly it is enough to follow the value in
+-- question: of several variables, the one that holds it, or holds it within. Where that
+-- is not enough, whoever wrote the source can help: a remark of the form
+--   -- why: name
+-- says which variable matters in what follows; in quotes, it says how the story ends.
+
+-- the last such remark in a definition before some place
+hint_before : Global -> Int -> String
+hint_before (g : Global) at =
+  let mark = "-- why: "
+  let go i found =
+    let j = str_search g.source mark i
+    if j < 0 || j > at then found else go (j + 1) j
+  let j = go 0 (0 - 1)
+  if j < 0 then "" else
+    let a = j + str_len mark
+    str_sub g.source a (str_index g.source '\n' a - a)
+
+-- a value without its quotes, or the part of it that is shown
+bare s =
+  let n = str_len s
+  if n < 2 || str_at s 0 != '"' then s
+  else if str_at s (n - 1) == '"' then str_sub s 1 (n - 2)
+  else if ends_with "…" s then str_sub s 1 (n - 2)
+  else str_sub s 1 (n - 1)
+
+end_of_story words = show_scene (told_scene words None)
+
+-- the next question, given all that has been told
+go_on_asking : List Scene -> Unit
+go_on_asking scenes = match inquiry.trail with
+  | Some (bits, k, told) -> follow_bits bits k told
+  | None -> go_on_by_names scenes
+
+go_on_by_names : List Scene -> Unit
+go_on_by_names scenes =
+  let s = head scenes
+  let named n = find (\(v : Var) -> str_eq v.var_name n) s.at_hand
+  -- follow the author's hint
+  let by_hint h other =
+    if starts_with "'" h then
+      inquiry.telling <- False
+      end_of_story [(str_sub h 1 (str_len h - 2), 0)]
+    else match named h with
+      | Some v -> ask_var s v
+      | None -> other ()
+  if s.seen_at < 0 then
+    inquiry.telling <- False
+    where_written scenes
+  else if length scenes > 30 then
+    inquiry.telling <- False
+    end_of_story [("And so on.", 0)]
+  else if length scenes == 1 then
+    -- a point: who, among those that asked for it, can tell what it is about?
+    let hinted = find_map (\(n, _, _) ->
+      let c = nth s.callers n
+      match source_of c.call_pc with
+        | Some (g, sp) when hint_before g (span_start sp) != "" -> Some n
+        | _ -> None) (caller_lines s.callers)
+    match hinted with
+      | Some n ->
+        ask_caller s n
+        (match (head inquiry.scenes).whose with
+          | Some (g : Global) when str_eq g.gname "text_part" -> follow_letter (head inquiry.scenes)
+          | _ -> ())
+      | None -> (match find (\(v : Var) -> str_eq v.var_name "c") s.at_hand with
+        | Some v -> ask_var s v
+        | None -> by_value s)
+  else
+    let h = match s.whose with
+      | Some g -> hint_before g (span_start s.lit_span)
+      | None -> ""
+    let onward () =
+      if s.put_away >= 0 then ask_origin (maker s.put_away s.seen_at) s.seen_at "this"
+      else if s.read_from >= 0 then ask_word s.read_from s.seen_at
+      else by_value s
+    -- each hint is good for one step: what it leads to lies behind the same remark
+    let key = h ^ (match s.whose with
+      | Some g -> " in " ^ g.gname
+      | None -> "")
+    if h != "" && not (mem_str key !hints_followed) then
+      hints_followed := key :: !hints_followed
+      by_hint h onward
+    else onward ()
+
+hints_followed : Ref (List String)
+hints_followed = ref []
+
+-- Among the variables in the words themselves, the one that holds the value; or, if that is a
+-- text that was put together, the longest that is a part of it.
+by_value : Scene -> Unit
+by_value (s : Scene) =
+  let want = bare s.about_value
+  let near = filter (\(v : Var) -> v.mentioned && not (starts_with "⟨" v.var_text)) s.at_hand
+  let holds = filter (\(v : Var) -> want != "" && str_search v.var_text want 0 >= 0 && not (starts_with "{" v.var_text)) near
+  let is_text = starts_with "\"" s.about_value
+  let parts = filter (\(v : Var) -> is_text && bare v.var_text != "" && str_search want (bare v.var_text) 0 >= 0) near
+  let plain = filter (\(v : Var) -> not (starts_with "{" v.var_text)) near
+  let shortest vs = fold (\(a : Var) (b : Var) -> if str_len b.var_text < str_len a.var_text then b else a) (head vs) vs
+  let longest vs = fold (\(a : Var) (b : Var) -> if str_len b.var_text > str_len a.var_text then b else a) (head vs) vs
+  if holds != [] then ask_var s (shortest holds)
+  else if parts != [] then ask_var s (longest parts)
+  else if plain != [] then ask_var s (head plain)
+  else if near != [] then ask_var s (head near)
+  else
+    let stop () =
+      inquiry.telling <- False
+      end_of_story [("This was worked out from what stands in the source, and from nothing else.", 0)]
+    match s.whose with
+      | Some (g : Global) when g.gid == 0 && s.seen_at >= 0 ->
+        let key = "the question at " ^ str_hex g.entry
+        if mem_str key !hints_followed then stop ()
+        else
+          hints_followed := key :: !hints_followed
+          follow_question s g
+      | _ -> stop ()
+
+-- when a story ends in something older than our visit: does it stand in the source?
+where_written : List Scene -> Unit
+where_written scenes =
+  let long = find (\(s : Scene) -> str_at (s.about_value ^ " ") 0 == '"' && str_len s.about_value > 5) scenes
+  let is_old = match (head scenes).story with
+    | (w, _) :: _ -> str_eq w "It has been so since before you came."
+    | [] -> False
+  match long with
+    | Some s when is_old ->
+      let words = bare s.about_value
+      -- in the texts first, then in the code
+      let (texts, code) = partition (\(n, _) -> ends_with ".txt" n) (stored_sources ())
+      (match find (\(_, text) -> has_words text words) (texts ++ code) with
+        | Some (n, _) -> end_of_story [("These words were written by whoever made this place. They stand in", 0), ((if ends_with ".txt" n then "the book, " else "the chapter on ") ^ n ^ ":", 1), (words, 2)]
+        | None -> ())
+    | _ -> ()
+
+-- do these words stand in a text, however its lines are broken?
+has_words : String -> String -> Bool
+has_words text words =
+  let n = str_len text
+  let m = str_len words
+  let same_at i j = j == m || (let_space (str_at text (i + j)) == str_at words j && same_at i (j + 1))
+  let go i = i + m <= n && (same_at i 0 || go (i + 1))
+  m > 0 && go 0
+
+let_space c = if c == '\n' then ' ' else c
+
+-- ---------------------------------------------------------------- one instruction by light
+
+-- Set the stones as the machine was before step k, and let light do what it did then.
+relive : Show -> Int -> Unit
+relive (s : Show) k =
+  let sky = s.sky_of
+  let d = deed k
+  let w = d.instr
+  let op = w >>> 27
+  let before = itbl ()
+  itbl_set before (d.deed_pc .&. 0xffffff) w
+  if op == o_ld || op == o_st then itbl_set before (reached w k) (word_then (reached w k) k)
+  rest_stones sky
+  sky.outside <- { fetch_word = \a -> (match itbl_get before a with
+    | Some v -> v
+    | None -> peek a), store_word = \a v -> itbl_set before a v }
+  set_light_pc sky d.deed_pc
+  for r = 1 to 15 do set_light_reg sky r (reg_then r k)
+  let rd = field w 23
+  let agreement v want = if v == want then ", as it did then ✓" else ", but then it was " ^ show_hex want
+  let outcome () =
+    if op == o_st then
+      let v = sky.outside.fetch_word d.stored_at
+      str_concat [show_hex v, " was put into word ", str_hex d.stored_at, agreement v d.gave]
+    else if op == o_bz || op == o_bnz || rd == 0 then "light goes on at " ^ str_hex (light_pc sky)
+    else
+      let v = light_reg sky rd
+      str_concat ["r", str_int rd, " holds ", show_hex v, agreement v d.gave]
+  s.patience <- 120000
+  send_light s (show_instruction w d.deed_pc) { finished = \() -> not (in_month sky), outcome = outcome }
+
+show_hex v = if v >= 0 && v < 100000 then str_int v else str_hex v
+
+-- ---------------------------------------------------------------- the panel
+
+-- The whole window: the picture as it was, the point in question, and the scene.
+paint_inquiry : Unit -> Unit
+paint_inquiry () =
+  let q = inquiry
+  match q.scenes with
+    | [] -> leave_inquiry ()
+    | s :: _ ->
+      recall_moment s
+      ask ask_past (s.moment_of + 1) 0 0
+      on_glass (\() ->
+        let x = px q.point_x
+        let y = py q.point_y
+        hoop x y (u 11) (u 2) night 200
+        hoop x y (u 9) (u 2) gold 256
+        if q.as_story then paint_story (rev q.scenes) else paint_scene s)
+      (match q.slow with
+        | Some f ->
+          if q.slow_shown then
+            q.slow <- None
+            f ()
+          else q.slow_shown <- True
+          keep_moving 100
+        | None -> if q.telling then
+            go_on_asking q.scenes
+            keep_moving 100)
+      if struck k_escape || struck k_back then step_back ()
+      if input.pressed && not input.taken && not input.covered then
+        input.taken <- True
+        ask_point input.mx input.my
+
+step_back () =
+  inquiry.telling <- False
+  match inquiry.scenes with
+    | _ :: (_ :: _ as r) -> inquiry.scenes <- r
+    | _ -> leave_inquiry ()
+
+-- lay out words of several looks; returns the pieces and the last baseline
+set_story : List (String, Int) -> Int -> Int -> Int -> (List Piece, Int)
+set_story parts x0 x1 y =
+  let words (t, look) = mapi (\i w -> Word w look "" True) (filter (\w -> str_len w > 0) (split_at_spaces t))
+  set_words (concat_map words parts) x0 x1 y (u 16) (u 23) bone []
+
+paint_scene : Scene -> Unit
+paint_scene (s : Scene) =
+  let q = inquiry
+  let w = min (u 580) (px (screen_w ()))
+  let h = py (screen_h ())
+  let x = if px q.point_x > px (screen_w ()) / 2 then 0 else px (screen_w ()) - w
+  let left = x + u 22
+  let right = x + w - u 22
+  box x 0 (x + w) h (rgb 19 23 30) 250
+  box (if x == 0 then w else x - one) 0 (if x == 0 then w + one else x) h panel_edge 256
+  write "why?" left (u 38) (u 26) 110 gold
+  if s.tint != 0 then
+    rounded (left + u 78) (u 20) (left + u 108) (u 40) (u 4) bone 80
+    rounded (left + u 79) (u 21) (left + u 107) (u 39) (u 4) s.tint 256
+  if button "leave" (right - u 52) (u 18) then leave_inquiry ()
+  if length q.scenes > 1 && button "back" (right - u 104) (u 18) then step_back ()
+  if s.seen_at >= 0 && button "see it in its moment" (left + u 120) (u 18) then dissect s.seen_at (way_back_here ())
+  let mut y = u 72
+  let heading t =
+    write t left (y + u 12) (u 12) 120 faint
+    y <- y + u 20
+  -- a line that can be asked about; True when it is clicked
+  let line_of_text name value colour =
+    let here = over (left - u 6) y (right + u 6) (y + u 21)
+    if here then rounded (left - u 6) y (right + u 6) (y + u 21) (u 4) (rgb 40 46 58) 256
+    write name left (y + u 16) (u 14) 100 (if here then gold else colour)
+    let at = left + max (u 96) (text_width name (u 14) + u 14)
+    clipped (sx at >> 8) 0 (sx right >> 8) (screen_h ()) (\() -> write value at (y + u 16) (u 14) 100 moss)
+    let hit = click_in (left - u 6) y (right + u 6) (y + u 21)
+    y <- y + u 22
+    hit
+  let (ps, last) = set_story s.story left right y
+  ignore (paint_pieces (rev ps) 0 0)
+  y <- last + u 22
+  (match s.whose with
+    | Some g ->
+      write (if g.gid == 0 then "in what was written there" else str_concat ["in ", g.gname, ", a definition in the chapter on ", g.home]) left (y + u 4) (u 12) 100 faint
+      y <- y + u 14
+      y <- y + paint_code s g left y (right - left)
+    | None -> ())
+  if s.seen_at >= 0 then
+    if s.since != [] then
+      heading "because"
+      iter (\(t, yes) ->
+        write (if yes then "✓" else "✗") left (y + u 15) (u 14) 100 (if yes then moss else rust)
+        clipped 0 0 (sx right >> 8) (screen_h ()) (\() -> write t (left + u 20) (y + u 15) (u 14) 100 bone)
+        y <- y + u 20) (last_few 5 s.since)
+      y <- y + u 8
+    if s.at_hand != [] then
+      heading "with  (ask about any of them)"
+      iter (\(v : Var) -> if line_of_text v.var_name v.var_text (if v.mentioned then bone else faint) then ask_var s v) (take 9 s.at_hand)
+      y <- y + u 8
+    if s.read_from >= 0 && line_of_text "it was read from memory" "who put it there?" sky then ask_word s.read_from s.seen_at
+    if s.put_away >= 0 && line_of_text "where did this value come from?" "" sky then ask_origin (maker s.put_away s.seen_at) s.seen_at "this"
+    if s.inside >= 0 && line_of_text "look inside the call" "" sky then show_scene (scene_at s.inside)
+    heading "asked for by"
+    let room = (h - u 48 - y) / u 22
+    iter (\(n, name, words) -> if line_of_text name words bone then ask_caller s n) (take room (caller_lines s.callers))
+  -- what can be done from here
+  let foot = h - u 34
+  box x (foot - u 10) (x + w) h (rgb 19 23 30) 256
+  (match q.slow with
+    | Some _ -> write "living through the past again…" left (foot + u 15) (u 14) 100 gold
+    | None ->
+      if s.outside_event >= 0 && button "what if you had not?" left foot then suppose_without s
+      if s.seen_at >= 0 && button "the whole story" (right - u 110) foot then tell_all_of_it ()
+      if s.seen_at >= 0 && button "let light do this instruction" left foot then
+        (match !the_henge with
+          | Some t ->
+            relive t s.seen_at
+            q.back_from <- None
+            leave_inquiry ()
+            t.going <- True
+            t.pace <- 20 << 16
+            go_to_thing "henge"
+          | None -> ())
+      match s.whose with
+        | Some g -> if tbl_has stones g.gname && button "go to the source" (left + (if s.seen_at >= 0 then u 218 else 0)) foot then
+            q.back_from <- None
+            leave_inquiry ()
+            fly_to_stone g.gname
+        | None -> ())
+  if over x 0 (x + w) h then cover ()
+
+-- all that has been found out, from the first question to the last
+paint_story : List Scene -> Unit
+paint_story scenes =
+  let q = inquiry
+  let w = min (u 640) (px (screen_w ()))
+  let h = py (screen_h ())
+  let x = if px q.point_x > px (screen_w ()) / 2 then 0 else px (screen_w ()) - w
+  let left = x + u 22
+  let right = x + w - u 22
+  box x 0 (x + w) h (rgb 19 23 30) 250
+  box (if x == 0 then w else x - one) 0 (if x == 0 then w + one else x) h panel_edge 256
+  write "why?" left (u 38) (u 26) 110 gold
+  if button "leave" (right - u 52) (u 18) then leave_inquiry ()
+  let n = length scenes
+  -- each scene in its own words; the last ones, if there is no room for all
+  let set i (s : Scene) =
+    let place = match s.whose with
+      | Some (g : Global) when s.seen_at >= 0 -> "   in " ^ called_in_words g
+      | _ -> ""
+    let (ps, last) = set_story (s.story ++ [(place, 4)]) (left + u 24) right 0
+    (i, s, ps, last + u 28)
+  let all = mapi set scenes
+  let room = h - u 130
+  let fit xs used got = match xs with
+    | [] -> got
+    | (i, s, ps, high) :: r -> if used + high > room then got else fit r (used + high) ((i, s, ps, high) :: got)
+  let mut y = u 76
+  iter (\(i, s, ps, high) ->
+    let here = over (left - u 6) (y - u 18) (right + u 6) (y + high - u 20)
+    if here then rounded (left - u 6) (y - u 18) (right + u 6) (y + high - u 20) (u 4) (rgb 36 42 53) 256
+    write (str_int (i + 1)) left y (u 13) 100 faint
+    ignore (paint_pieces (rev ps) 0 y)
+    if click_in (left - u 6) (y - u 18) (right + u 6) (y + high - u 20) then
+      q.telling <- False
+      q.as_story <- False
+      q.scenes <- drop (n - 1 - i) q.scenes
+    y <- y + high) (fit (rev all) 0 [])
+  let foot = h - u 34
+  (match q.slow with
+    | Some _ -> write "living through the past again…" left (foot + u 15) (u 14) 100 gold
+    | None ->
+      if q.telling then write "…" left (foot + u 15) (u 18) 100 gold
+      else
+        write "Click any of these to look at it more closely." left (foot + u 15) (u 13) 100 faint
+        -- (not `q.scenes`: whoever has just left has none any more)
+        let s = last scenes
+        if s.outside_event >= 0 && button "what if you had not?" (right - u 146) foot then suppose_without s)
+  if over x 0 (x + w) h then cover ()
+
+last_few n xs = drop (length xs - n) xs
+
+go_to_thing name = match find_thing name with
+  | Some t ->
+    let (x, y, w, h) = readable_part t
+    fly_to_rect x y w h
+  | None -> ()
+
+-- how a definition is called; what was only asked, or written for the moment, has no name
+called_in_words : Global -> String
+called_in_words (g : Global) = if g.gid == 0 then "what was written" else g.gname
+
+-- The callers worth mentioning: place, name, and the words of the call. Those that only
+-- pass work along (the vocabulary and the runtime) are left out.
+caller_lines : List Call -> List (Int, String, String)
+caller_lines calls =
+  let one n (c : Call) = if n == 0 then None
+    else match source_of c.call_pc with
+      | Some (g, sp) -> if mem_str g.home ["prelude", "runtime"] then None else Some (n, called_in_words g, one_line (text_of_span g sp) 60)
+      | None -> None
+  filter_map id (mapi one calls)
+
+-- the part of a definition around the words in question, with these lit; returns its height
+paint_code : Scene -> Global -> Int -> Int -> Int -> Int
+paint_code s g x y width = snd (paint_code_within 13 s g x y width)
+
+-- the same with so many lines at most; returns the number of the first of them as well
+paint_code_within : Int -> Scene -> Global -> Int -> Int -> Int -> (Int, Int)
+paint_code_within most (s : Scene) (g : Global) x y width =
+  let size = u 13
+  let lead = u 18
+  let src = g.source
+  let a = span_start s.lit_span
+  let b = a + span_len s.lit_span
+  let total = count_lines src
+  let (first_lit, _) = line_of src a
+  let show = min total most
+  let from = clamp 0 (total - show) (first_lit - (most - 3) / 2)
+  let start = line_start src from
+  let stop = if from + show >= total then str_len src else line_start src (from + show) - 1
+  if s.code_view == [] then
+    s.code_view <- code_pieces (str_sub src start (stop - start)) 0 0 size lead
+  let h = lead * show + u 12
+  rounded (x - u 8) y (x + width + u 8) (y + h) (u 5) (rgb 13 16 21) 256
+  clipped (sx (x - u 8) >> 8) (sy y >> 8) (sx (x + width + u 8) >> 8) (sy (y + h) >> 8) (\() ->
+    if b > a then
+      for r = from to from + show - 1 do
+        let ls = line_start src r
+        let le = str_index src '\n' ls
+        let skip i = if i < le && str_at src i == ' ' then skip (i + 1) else i
+        let p = max a (skip ls)
+        let e = min b le
+        if p < e && ls < str_len src then
+          let top = y + lead * (r - from) + u 6
+          rounded (x + text_units src ls p * size / em - u 2) top (x + text_units src ls e * size / em + u 2) (top + lead) (u 3) (rgb 78 66 34) 256
+    ignore (paint_pieces s.code_view x (y + u 1)))
+  (from, h + u 14)
+
+-- ---------------------------------------------------------------- how to ask
+
+set_up_why : Unit -> Unit
+set_up_why () =
+  let look () =
+    let q = inquiry
+    if q.stage == 1 then
+      -- this frame is the one that is recorded
+      q.stage <- 2
+      keep_moving 200
+    else if q.stage == 2 then
+      q.stage <- 3
+      if q.to_dissect then
+        q.to_dissect <- False
+        dissect (0 - 1) (\() -> ())
+      else
+        ask_point q.point_x q.point_y
+        if q.tell_all then tell_all_of_it ()
+        curtain := Some paint_inquiry
+      keep_moving 200
+    if input.pressed && (q.pointing || input.button == 2) && not input.taken then
+      input.taken <- True
+      input.press_owned <- True
+      ask_why input.mx input.my
+  let over_all () =
+    on_glass (\() ->
+      let x = px (screen_w ()) - u 58
+      if button (if inquiry.pointing then "point" else "why?") x (u 12) then inquiry.pointing <- not inquiry.pointing)
+    if inquiry.pointing then paint_note "Click on anything to ask why it is as it is." (input.mx + 16) (input.my + 18)
+    if typed 'w' || typed '?' then ask_why input.mx input.my
+  overlays := { olabel = "why", first_look = look, paint_over = over_all } :: !overlays

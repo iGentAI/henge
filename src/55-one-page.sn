@@ -1,0 +1,79 @@
+-- One page: the instruction set as the logic has it, put to work.
+--
+-- In A day the instruction set is written down in the logic, so that something can be proved
+-- of it. Those are definitions, and definitions can be worked out: give them words, and the
+-- rules of the kernel lead to what comes of them. This chapter does that, to compare it with
+-- the page called Mirror (see Witness).
+
+-- everything by which a word that is known can be worked out
+working_laws : List Thm
+working_laws = concat [
+  set_laws, [plus_def, minus_def, at_least_def, stretched_def, stored_def, up_def, down_def, amount_def, and_word_def, or_word_def, xor_word_def, sum_def, carry_def, upd_def, halts_def, takes_long_def],
+  [product_def, division_def, summed_def, sum_sign_def, reduced_def, diff_sign_def, moved_up_def, fits_def, remains_def], step_defs,
+  sums_defs, carried_defs, pairs_defs, turned_over_defs, top_turned_defs, bumped_defs, some_defs, taken_defs, dropped_defs, same_defs, zeros_defs, less_by_defs, pred_defs, cut_defs, place_defs, first_defs, rest_defs,
+  map_defs, append_defs, iter_defs, add_defs, fst_defs, snd_defs, list_free, num_free]
+
+-- the lowest n bits of a word, as the logic writes words: the lowest first
+bits_of : Int -> Int -> List Bool
+bits_of n w = map (\i -> (w >>> i) .&. 1 == 1) (range 0 (n - 1))
+
+write_bits bs = str_concat ["[", join ", " (map (\b -> if b then "T" else "F") bs), "]"]
+
+write_word w = write_bits (bits_of 32 w)
+
+-- the way to a register or to a word of the memory: the highest bit first
+write_way n w = write_bits (rev (bits_of n w))
+
+-- a list of truth values as a number, the first the lowest bit
+word_from : Term -> Int
+word_from t = match list_of t with
+  | Some bs -> foldr (\b n -> 2 * n + (if same_term b tru then 1 else if same_term b fls then 0 else fail ("this is no bit: " ^ show_term b))) bs 0
+  | None -> fail ("this is no word: " ^ one_line (show_term t) 200)
+
+-- what a term of the logic comes to, worked out from its definitions
+worked_out : String -> HTy -> Term
+worked_out s ty =
+  let t = read_as [] [] s ty
+  -- (a product takes many steps)
+  let usual = !most_rewriting
+  most_rewriting := 100000000
+  let r = try simplify (laws working_laws) t with
+    | e ->
+      most_rewriting := usual
+      raise e
+  most_rewriting := usual
+  match r with
+    | Some e -> right_of e
+    | None -> t
+
+-- Where the logic and the mirror differ after instruction w, which stands at place 0 of the
+-- mirror's memory; the word that may be loaded is `there`. Empty if nowhere.
+logic_differs : Mirror -> Int -> Int -> String
+logic_differs (m : Mirror) w there =
+  let op = w >>> 27
+  let d = field w 23
+  let before = map (\r -> m.regs.[r]) (range 0 15)
+  let reach = (m.regs.[field w 19] + m.regs.[field w 15] + signed_low w 15) .&. 0xffffff
+  -- the memories as the logic has them: functions from ways to words
+  let function_of ways = foldr (\(way, v) rest -> str_concat ["(upd ", way, " ", write_word v, " ", rest, ")"]) ways "(λq. zeros 32)"
+  let g = function_of (filter (\(_, v) -> v != 0) (mapi (\r v -> (write_way 4 r, v)) before))
+  let u = function_of [(write_way 24 reach, there)]
+  let i = write_word w
+  let at = by_chance 0x10000 * 1024
+  m.pc <- at
+  m.mem.[0] <- w
+  let mask = len m.mem - 1
+  if op == 15 || op == 16 then m.mem.[reach .&. mask] <- (if reach .&. mask == 0 then w else there)
+  step_mirror m
+  let list_ty_of = list_ty bool_ty
+  let out = ref []
+  let say what x y = if x != y then out := str_concat [what, ": logic ", str_hex x, ", page ", str_hex y] :: !out
+  let p = write_word at
+  say "P" (word_from (worked_out (str_concat ["next_p ", i, " ", p, " ", g]) list_ty_of)) m.pc
+  let register r = word_from (worked_out (str_concat ["next_g ", i, " ", p, " ", g, " ", u, " ", write_way 4 r]) list_ty_of)
+  -- (a word that would be loaded from where the instruction stands is not comparable)
+  if not (op == 15 && reach .&. mask == 0) then say ("r" ^ str_int d) (register d) m.regs.[d]
+  let other = by_chance 16
+  if other != d then say ("r" ^ str_int other) (register other) m.regs.[other]
+  if op == 16 && reach .&. mask != 0 then say "the memory" (word_from (worked_out (str_concat ["next_u ", i, " ", g, " ", u, " ", write_way 24 reach]) list_ty_of)) m.mem.[reach .&. mask]
+  join "; " !out

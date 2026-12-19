@@ -1,0 +1,639 @@
+-- The Plain: one flat place where everything is.
+--
+-- Positions on the plain are in 1/256 unit; at zoom 1 a unit is a pixel. The view
+-- says which part of the plain the window shows. Nothing here keeps a tree of
+-- widgets: each frame, every visible thing is asked to paint itself, and while
+-- painting it may look at the mouse and act. So the reason for every pixel is a
+-- chain of calls that starts in `frame`.
+
+-- ---------------------------------------------------------------- input
+
+type Key = Key Int Int Int
+
+type Input = {
+  mut mx : Int, mut my : Int,
+  mut held : Bool, mut pressed : Bool, mut released : Bool, mut button : Int,
+  mut wheel : Int, mut pan_x : Int, mut pan_y : Int,
+  mut keys : List Key, mut mods : Int,
+  mut taken : Bool, mut press_x : Int, mut press_y : Int, mut moved : Bool, mut press_owned : Bool,
+  mut waiting : List (Int, Int, Int, Int),
+  mut spoken : List String,
+  -- a text that was put in at once, for whoever is being written in
+  mut pasted : String,
+  -- the mouse is over something on the glass, and means nothing to the plain
+  mut covered : Bool,
+  -- the mouse has moved since the last frame
+  mut moved_now : Bool,
+  -- what the mouse has hold of, until it is let go
+  mut grasp : String
+}
+
+input : Input
+input = { mx = 0, my = 0, held = False, pressed = False, released = False, button = 0, wheel = 0, pan_x = 0, pan_y = 0, keys = [], mods = 0, taken = False, press_x = 0, press_y = 0, moved = False, press_owned = False, waiting = [], spoken = [], pasted = "", covered = False, moved_now = False, grasp = "" }
+
+m_shift = 1
+m_ctrl = 2
+m_alt = 4
+
+-- Take the events the world left for us. A press and a release never land in the
+-- same frame, so that everything sees both.
+read_events : Unit -> Unit
+read_events () =
+  let n = peek door_count
+  let get i = (peek (door_events + 4 * i), peek (door_events + 4 * i + 1), peek (door_events + 4 * i + 2), peek (door_events + 4 * i + 3))
+  input.waiting <- input.waiting ++ map get (range 0 (n - 1))
+  poke door_count 0
+  input.pressed <- False
+  input.released <- False
+  input.wheel <- 0
+  input.pan_x <- 0
+  input.pan_y <- 0
+  input.keys <- []
+  input.pasted <- ""
+  input.taken <- False
+  input.covered <- False
+  input.moved_now <- False
+  if not input.held then input.grasp <- ""
+  let go es = match es with
+    | [] -> input.waiting <- []
+    | (kind, a, b, c) :: rest ->
+      if kind == 1 then
+        if a != input.mx || b != input.my then input.moved_now <- True
+        input.mx <- a
+        input.my <- b
+        if input.held && abs (a - input.press_x) + abs (b - input.press_y) > 6 then input.moved <- True
+        go rest
+      else if kind == 2 then
+        if input.released then input.waiting <- es
+        else
+          input.mx <- a
+          input.my <- b
+          input.button <- c .&. 15
+          input.mods <- c >> 4
+          input.held <- True
+          input.pressed <- True
+          input.moved <- False
+          input.press_owned <- False
+          input.press_x <- a
+          input.press_y <- b
+          go rest
+      else if kind == 3 then
+        if input.pressed then input.waiting <- es
+        else
+          input.mx <- a
+          input.my <- b
+          input.held <- False
+          input.released <- True
+          go rest
+      else
+        (if kind == 4 then
+          input.mx <- a
+          input.my <- b
+          input.wheel <- input.wheel + c
+        else if kind == 5 then
+          input.keys <- input.keys ++ [Key a b c]
+          input.mods <- c
+        else if kind == 6 then input.mods <- c
+        else if kind == 8 then
+          input.pan_x <- input.pan_x + a
+          input.pan_y <- input.pan_y + b
+        else if kind == 9 then input.spoken <- input.spoken ++ [cast a ^ ""]
+        else if kind == 11 then input.pasted <- input.pasted ^ cast a
+        else if kind == 10 then trouble := (if a == 1 then "After that no picture could be made any more. So it has not happened." else "That would not have come to an end. So it has not happened."))
+        go rest
+  go input.waiting
+
+-- keys by their number in the browser
+k_enter = 13
+k_escape = 27
+k_space = 32
+k_left = 37
+k_up = 38
+k_right = 39
+k_down = 40
+k_back = 8
+k_delete = 46
+k_tab = 9
+k_home = 36
+k_end = 35
+k_page_up = 33
+k_page_down = 34
+
+-- was this key struck, with no one having used it? Uses it.
+struck : Int -> Bool
+struck code = if exists (\(Key c _ _) -> c == code) input.keys then
+    input.keys <- filter (\(Key c _ _) -> c != code) input.keys
+    True
+  else False
+
+-- ---------------------------------------------------------------- the view
+
+type View = { mut vx : Int, mut vy : Int, mut zoom : Int }
+
+view : View
+view = { vx = 0 - 700 * 256, vy = 0 - 450 * 256, zoom = 65536 }
+
+one = 256
+
+screen_w () = peek door_width
+
+screen_h () = peek door_height
+
+-- plain to screen, in 1/256 pixel
+sx x = mulq (x - view.vx) view.zoom
+
+sy y = mulq (y - view.vy) view.zoom
+
+size_of n = mulq n view.zoom
+
+-- screen pixels to plain
+px x = view.vx + ratio (x << 8) view.zoom
+
+py y = view.vy + ratio (y << 8) view.zoom
+
+-- does the window show any of this rectangle of the plain?
+visible x0 y0 x1 y1 = x1 > view.vx && y1 > view.vy && x0 < px (screen_w ()) && y0 < py (screen_h ())
+
+-- is the mouse in this rectangle of the plain?
+over x0 y0 x1 y1 = not input.covered && inside (px input.mx) (py input.my) x0 y0 x1 y1
+
+inside x y x0 y0 x1 y1 = x >= x0 && x < x1 && y >= y0 && y < y1
+
+-- a press here that nothing else has used; uses it
+press_in : Int -> Int -> Int -> Int -> Bool
+press_in x0 y0 x1 y1 = if input.pressed && not input.taken && over x0 y0 x1 y1 then
+    input.taken <- True
+    input.press_owned <- True
+    True
+  else False
+
+-- a click: pressed and released here without dragging, by a press that nothing
+-- else claimed
+click_in : Int -> Int -> Int -> Int -> Bool
+click_in x0 y0 x1 y1 = if input.released && not input.moved && not input.taken && not input.press_owned && over x0 y0 x1 y1 && inside (px input.press_x) (py input.press_y) x0 y0 x1 y1 then
+    input.taken <- True
+    True
+  else False
+
+-- ---------------------------------------------------------------- powers of two
+
+-- 2^x and log2 x, 16 fractional bits
+exp2 : Int -> Int
+exp2 x =
+  let n = x >> 16
+  let f = x .&. 0xffff
+  let m = 65536 + mulq f (45426 + mulq f (15743 + mulq f (3638 + mulq f 729)))
+  if n >= 0 then m << min n 14 else m >> min (0 - n) 31
+
+log_2 : Int -> Int
+log_2 x =
+  let whole x n = if x >= 131072 then whole (x >> 1) (n + 1) else if x < 65536 then whole (x << 1) (n - 1) else (x, n)
+  let (m, n) = whole (max 1 x) 0
+  let bits m bit acc = if bit == 0 then acc
+    else
+      let s = mulq m m
+      if s >= 131072 then bits (s >> 1) (bit >> 1) (acc .|. bit) else bits s (bit >> 1) acc
+  (n << 16) + bits m 32768 0
+
+-- ---------------------------------------------------------------- moving the view
+
+least_zoom = 240
+most_zoom = 3000000
+
+-- a flight from one view to another: centres, zooms as powers of two, and time
+type Flight = { fx0 : Int, fy0 : Int, fz0 : Int, fx1 : Int, fy1 : Int, fz1 : Int, dip : Int, began : Int, lasts : Int }
+
+flight : Ref (Maybe Flight)
+flight = ref None
+
+-- views to return to with Escape
+trail : Ref (List (Int, Int, Int))
+trail = ref []
+
+centre_x () = px (screen_w () / 2)
+
+centre_y () = py (screen_h () / 2)
+
+set_view cx cy zoom =
+  view.zoom <- clamp least_zoom most_zoom zoom
+  view.vx <- cx - ratio ((screen_w () / 2) << 8) view.zoom
+  view.vy <- cy - ratio ((screen_h () / 2) << 8) view.zoom
+
+-- fly so that the point cx, cy is in the middle at the given zoom
+fly_view : Int -> Int -> Int -> Unit
+fly_view cx cy zoom =
+  let (x0, y0, zoom0) = here_on_plain ()
+  let z0 = log_2 zoom0
+  let z1 = log_2 (clamp least_zoom most_zoom zoom)
+  -- far trips rise higher: compare the distance with what the window shows
+  let far = max (abs (cx - x0)) (abs (cy - y0)) >> 8
+  let span = max 1 (min (ratio (screen_w ()) zoom0) (ratio (screen_w ()) (max 1 zoom)))
+  let rise = if far > span then clamp 0 (9 << 16) (log_2 (ratio far span)) else 0
+  flight := Some { fx0 = x0, fy0 = y0, fz0 = z0, fx1 = cx, fy1 = cy, fz1 = z1, dip = rise, began = now (), lasts = 420 + (rise >> 16) * 130 + min 500 (abs (z1 - z0) >> 9) }
+
+remember_view () = trail := take 40 (here_on_plain () :: !trail)
+
+-- The middle of the window on the plain, and how close we are. While something is
+-- painted on the glass, the view is that of the glass; what counts is the one behind it.
+here_on_plain : Unit -> (Int, Int, Int)
+here_on_plain () =
+  let (x, y, z) = if !on_the_glass then (!glass_x, !glass_y, !glass_zoom) else (view.vx, view.vy, view.zoom)
+  (x + ratio ((screen_w () / 2) << 8) z, y + ratio ((screen_h () / 2) << 8) z, z)
+
+-- fly so that a rectangle of the plain fills the window, with some room around it
+fly_to_rect : Int -> Int -> Int -> Int -> Unit
+fly_to_rect x y w h =
+  remember_view ()
+  let zx = ratio ((screen_w () * 15 / 16) << 8) (max 256 w)
+  let zy = ratio ((screen_h () * 14 / 16) << 8) (max 256 h)
+  fly_view (x + w / 2) (y + h / 2) (min zx zy)
+
+-- slow at both ends
+ease t = mulq (mulq t t) (196608 - 2 * t)
+
+advance_flight : Unit -> Unit
+advance_flight () = match !flight with
+  | None -> ()
+  | Some f ->
+    let t = clamp 0 65536 (ratio (now () - f.began) f.lasts)
+    let e = ease t
+    let z = f.fz0 + mulq (f.fz1 - f.fz0) e - mulq f.dip (sine (t >> 1))
+    -- move mostly while high up
+    let m = if f.dip > 65536 then ease e else e
+    set_view (f.fx0 + mulq (f.fx1 - f.fx0) m) (f.fy0 + mulq (f.fy1 - f.fy0) m) (exp2 z)
+    if t >= 65536 then flight := None
+
+-- zoom by a power of two about a point of the window
+zoom_about x y dz =
+  let wx = px x
+  let wy = py y
+  view.zoom <- clamp least_zoom most_zoom (exp2 (log_2 view.zoom + dz))
+  view.vx <- wx - ratio (x << 8) view.zoom
+  view.vy <- wy - ratio (y << 8) view.zoom
+
+panning = ref False
+last_x = ref 0
+last_y = ref 0
+
+-- Let unused input move the view. This happens after painting, because only then
+-- is it known what was unused; if the view moved, another frame is due.
+navigate : Unit -> Unit
+navigate () =
+  let before = (view.vx, view.vy, view.zoom)
+  steer ()
+  if (view.vx, view.vy, view.zoom) != before then keep_moving 1
+
+steer : Unit -> Unit
+steer () =
+  if input.pressed && not input.taken then
+    panning := True
+    flight := None
+    last_x := input.mx
+    last_y := input.my
+  if !panning then
+    view.vx <- view.vx - ratio ((input.mx - !last_x) << 8) view.zoom
+    view.vy <- view.vy - ratio ((input.my - !last_y) << 8) view.zoom
+    last_x := input.mx
+    last_y := input.my
+    if not input.held then panning := False
+  if input.wheel != 0 then
+    flight := None
+    zoom_about input.mx input.my (0 - input.wheel * 180)
+  if input.pan_x != 0 || input.pan_y != 0 then
+    flight := None
+    view.vx <- view.vx + ratio (input.pan_x << 8) view.zoom
+    view.vy <- view.vy + ratio (input.pan_y << 8) view.zoom
+  let step dx dy = fly_view (centre_x () + ratio ((dx * screen_w () / 3) << 8) view.zoom) (centre_y () + ratio ((dy * screen_h () / 3) << 8) view.zoom) view.zoom
+  if struck k_up then step 0 (0 - 1)
+  if struck k_down then step 0 1
+  if struck k_page_up then step 0 (0 - 2)
+  if struck k_page_down then step 0 2
+  if typed '+' || typed '=' then fly_view (centre_x ()) (centre_y ()) (view.zoom * 2)
+  if typed '-' then fly_view (centre_x ()) (centre_y ()) (view.zoom / 2)
+  if struck k_escape then go_back ()
+
+-- was this character typed, with no one having used it? Uses it.
+typed : Int -> Bool
+typed ch = if exists (\(Key _ c _) -> c == ch) input.keys then
+    input.keys <- filter (\(Key _ c _) -> c != ch) input.keys
+    True
+  else False
+
+go_back () = match !trail with
+  | (x, y, z) :: r ->
+    trail := r
+    fly_view x y z
+  | [] -> ()
+
+-- ---------------------------------------------------------------- colours
+
+night = rgb 14 17 22
+panel = rgb 23 27 34
+panel_edge = rgb 48 55 66
+bone = rgb 226 221 208
+faint = rgb 138 142 146
+gold = rgb 240 196 110
+sky = rgb 122 176 214
+moss = rgb 150 190 130
+rust = rgb 222 130 96
+lilac = rgb 186 160 220
+stone_grey = rgb 92 98 106
+
+-- ---------------------------------------------------------------- painting on the plain
+
+box x0 y0 x1 y1 c a = rect ((sx x0 + 128) >> 8) ((sy y0 + 128) >> 8) ((sx x1 + 128) >> 8) ((sy y1 + 128) >> 8) c a
+
+rounded x0 y0 x1 y1 r c a = round_rect (sx x0) (sy y0) (sx x1) (sy y1) (size_of r) c a
+
+-- a line whose width does not fall below a hair
+stroke x0 y0 x1 y1 width c a = line (sx x0) (sy y0) (sx x1) (sy y1) (max 256 (size_of width)) c a
+
+spot x y r c a = disc (sx x) (sy y) (size_of r) c a
+
+hoop x y r width c a = ring (sx x) (sy y) (size_of r) (max 256 (size_of width)) c a
+
+frame_box x0 y0 x1 y1 c a =
+  let a0 = (sx x0 + 128) >> 8
+  let b0 = (sy y0 + 128) >> 8
+  let a1 = (sx x1 + 128) >> 8
+  let b1 = (sy y1 + 128) >> 8
+  rect a0 b0 a1 (b0 + 1) c a
+  rect a0 (b1 - 1) a1 b1 c a
+  rect a0 b0 (a0 + 1) b1 c a
+  rect (a1 - 1) b0 a1 b1 c a
+
+-- Words on the plain: size in 1/256 unit, baseline at y. Too small to read, they
+-- become a bar; smaller still, nothing.
+write_part : String -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Unit
+write_part s i j x y size weight c a =
+  let z = size_of size
+  let y1 = sy y
+  if y1 + z > 0 && y1 - z < screen_h () << 8 then
+    if z >= 900 then text_part s i j (sx x) y1 z weight c a
+    else if z > 200 then
+      let w = text_units s i j * size / em
+      let top = (y1 - z / 2) >> 8
+      rect (sx x >> 8) top ((sx (x + w) >> 8)) (max (top + 1) (y1 >> 8)) c (a * min 110 (z / 8) >> 8)
+
+write s x y size weight c = write_part s 0 (str_len s) x y size weight c 256
+
+write_centred s x y size weight c = write s (x - text_width s size / 2) y size weight c
+
+-- ---------------------------------------------------------------- the glass
+--
+-- Panels that stay put are painted on the glass between us and the plain. There, a
+-- unit is a point of the screen and 0, 0 its upper left corner.
+
+on_glass : (Unit -> a) -> Unit
+on_glass f =
+  let (x, y, z) = (view.vx, view.vy, view.zoom)
+  -- (one panel may be painted within another)
+  if not !on_the_glass then
+    glass_x := x
+    glass_y := y
+    glass_zoom := z
+  let within = !on_the_glass
+  on_the_glass := True
+  -- what is on the glass keeps its size
+  let moving = !in_motion
+  in_motion := False
+  let covered = input.covered
+  let back () =
+    on_the_glass := within
+    in_motion := moving
+    view.vx <- x
+    view.vy <- y
+    view.zoom <- z
+    input.covered <- covered || input.covered
+  view.vx <- 0
+  view.vy <- 0
+  view.zoom <- peek door_scale * 256
+  input.covered <- False
+  (try ignore (f ()) with
+    | e ->
+      back ()
+      raise e)
+  back ()
+
+-- the view of the plain behind the glass, for what is painted on it
+on_the_glass = ref False
+glass_x = ref 0
+glass_y = ref 0
+glass_zoom = ref 65536
+
+-- Let something look at the mouse and the keys without being seen: where no point may be
+-- painted, painting costs next to nothing.
+unseen : (Unit -> a) -> Unit
+unseen f =
+  let x0 = peek clip_x0
+  let y0 = peek clip_y0
+  let x1 = peek clip_x1
+  let y1 = peek clip_y1
+  set_clip 0 0 0 0
+  (try ignore (f ()) with
+    | e ->
+      set_clip x0 y0 x1 y1
+      raise e)
+  set_clip x0 y0 x1 y1
+
+-- said by a panel when the mouse is over it, after its own buttons have looked
+cover : Unit -> Unit
+cover () =
+  if input.pressed then input.taken <- True
+  input.covered <- True
+
+-- A slider from x to x + w, at height y, with a value from 0 to 65536; returns the
+-- value the mouse gives it.
+slider : String -> Int -> Int -> Int -> Int -> Int
+slider name x y w value =
+  if press_in (x - 8 * one) (y - 9 * one) (x + w + 8 * one) (y + 9 * one) then input.grasp <- name
+  let mine = str_eq input.grasp name
+  let v = if mine then clamp 0 65536 (ratio (px input.mx - x) w) else value
+  let k = x + mulq v w
+  box x (y - one) (x + w) (y + one) panel_edge 256
+  box x (y - one) k (y + one) gold 160
+  spot k y (6 * one) (if mine || over (x - 8 * one) (y - 9 * one) (x + w + 8 * one) (y + 9 * one) then gold else bone) 256
+  if mine then keep_moving 100
+  v
+
+-- ---------------------------------------------------------------- things
+
+-- Something on the plain: a rectangle, and how to paint what is in it.
+type Thing = { label : String, mut tx : Int, mut ty : Int, mut tw : Int, mut th : Int, paint : Thing -> Unit }
+
+things : Ref (List Thing)
+things = ref []
+
+place : Thing -> Unit
+place t = things := !things ++ [t]
+
+thing name x y w h f = { label = name, tx = x * one, ty = y * one, tw = w * one, th = h * one, paint = f }
+
+fly_to (t : Thing) = fly_to_rect t.tx t.ty t.tw t.th
+
+find_thing name = find (\(t : Thing) -> str_eq t.label name) !things
+
+-- painted over the plain, in screen coordinates; asked for input before it
+type Overlay = { olabel : String, first_look : Unit -> Unit, paint_over : Unit -> Unit }
+
+overlays : Ref (List Overlay)
+overlays = ref []
+
+-- frames are wanted until this time, even without input
+restless_until = ref 0
+
+keep_moving ms = restless_until := max !restless_until (now () + ms)
+
+-- When this is set, nothing moves of its own accord: for taking pictures, and for
+-- whoever likes it quiet.
+stillness = ref False
+
+-- an error caught while painting, shown at the bottom of the window
+trouble : Ref String
+trouble = ref ""
+
+safely : String -> (Unit -> a) -> Unit
+safely what f = try ignore (f ()) with
+  | Fail m -> trouble := str_concat [what, ": ", m]
+  | _ -> trouble := what
+
+-- what to do when the world speaks (see Editing)
+listen : Ref (String -> Unit)
+listen = ref (\s -> ())
+
+-- Is somebody writing just now? And let it be no more. (See Editing as well.)
+is_writing : Ref (Unit -> Bool)
+is_writing = ref (\() -> False)
+
+stop_writing : Ref (Unit -> Unit)
+stop_writing = ref (\() -> ())
+
+-- When there is a curtain, it takes the whole window and nothing else is painted.
+curtain : Ref (Maybe (Unit -> Unit))
+curtain = ref None
+
+-- One frame: read input, move, paint everything.
+frame : Unit -> Unit
+frame () =
+  read_events ()
+  if input.pressed then trouble := ""
+  no_clip ()
+  let words = input.spoken
+  input.spoken <- []
+  iter (!listen) words
+  (match !curtain with
+    | Some f -> safely "curtain" f
+    | None -> paint_plain ())
+  no_clip ()
+  -- whoever clicks on nothing in particular has done with writing
+  if input.released && not (input.moved || input.taken || input.press_owned) then (!stop_writing) ()
+  if not (str_eq !trouble "") then text !trouble (20 << 8) ((screen_h () - 20) << 8) (14 << 8) 100 rust
+
+-- how close we were when the last picture was painted
+zoom_before = ref 0
+
+paint_plain : Unit -> Unit
+paint_plain () =
+  advance_flight ()
+  in_motion := view.zoom != !zoom_before
+  zoom_before := view.zoom
+  rect 0 0 (screen_w ()) (screen_h ()) night 256
+  iter (\(o : Overlay) -> safely o.olabel o.first_look) !overlays
+  let show (t : Thing) = if visible t.tx t.ty (t.tx + t.tw) (t.ty + t.th) then safely t.label (\() -> t.paint t)
+  iter show !things
+  navigate ()
+  no_clip ()
+  iter (\(o : Overlay) -> safely o.olabel o.paint_over) !overlays
+
+-- is anything going on that needs another frame soon?
+restless () = not (is_none !flight) || now () < !restless_until || input.waiting != [] || working ()
+
+-- How much background work is done between two frames (see spend). Nobody can say beforehand
+-- how long that takes, for it depends on the work and on the browser; so it is found out: less
+-- if a frame came late, more if there was time left.
+work_share = ref 200000
+
+least_share = 20000
+most_share = 1000000
+
+share_work : Int -> Unit
+share_work took =
+  if took > 40 then work_share := max least_share (!work_share * 2 / 3)
+  else if took < 30 then work_share := min most_share (!work_share * 5 / 4)
+
+-- Something has failed that every picture needs: somebody has changed it for the worse. Nothing that is
+-- painted here could be relied upon to say so. But the world outside can say it, and it knows the way
+-- back to before that change (see `giveUp` in the host).
+no_picture : Exn -> Unit
+no_picture e = ask ask_stopped (addr (match e with
+  | Fail m -> m
+  | _ -> "stopped")) 0 0
+
+run_plain : Unit -> Unit
+run_plain () =
+  (try frame () with
+    | e -> no_picture e)
+  poke door_writing (if (!is_writing) () then 1 else 0)
+  let before = now ()
+  let going_on = restless ()
+  ask (if going_on then ask_frame else ask_wait) 0 0 0
+  if going_on && working () then share_work (now () - before)
+  work_awhile !work_share
+  run_plain ()
+
+-- ---------------------------------------------------------------- work in the background
+--
+-- A second stack runs long work. It is interrupted inside make_room, which any
+-- program that allocates calls every few thousand words.
+
+task : Ref (Maybe (Unit -> Unit))
+task = ref None
+
+task_name = ref ""
+
+working () = not (is_none !task)
+
+other_stack_top = 0xC7FFF0
+
+-- begin work in the background; only one piece of work at a time
+start_task : String -> (Unit -> Unit) -> Unit
+start_task name f = if not (working ()) then
+    task := Some f
+    task_name := name
+    -- a frame for swap_stack to return into: no handler, then task_body
+    poke (other_stack_top - 1) 0
+    poke (other_stack_top - 2) (peek (addr task_body + 1))
+    poke cell_other_stack (other_stack_top - 2)
+    poke cell_other_base other_stack_top
+
+task_body : Unit -> Unit
+task_body () =
+  (match !task with
+    | Some f -> safely !task_name f
+    | None -> ())
+  task := None
+  poke cell_budget 0
+  switch_stacks ()
+
+-- Work that makes nothing new is never interrupted there. It must say itself how much it
+-- has done, and pauses here in time. As making something costs some fifteen instructions
+-- for each word, that is the unit: so many words might have been made meanwhile.
+spend : Int -> Unit
+spend n =
+  let t = peek cell_work + n
+  poke cell_work t
+  let budget = peek cell_budget
+  if budget != 0 && t - budget >= 0 then
+    poke cell_budget 0
+    switch_stacks ()
+
+-- said by background work where it would like a frame to be painted
+pause_work : Unit -> Unit
+pause_work () = spend !work_share
+
+-- let the background work run until it has made about n words
+work_awhile : Int -> Unit
+work_awhile n = if working () then
+    poke cell_budget (peek cell_work + n .|. 1)
+    switch_stacks ()
+    if not (working ()) then poke cell_other_stack 0

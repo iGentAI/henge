@@ -1,0 +1,79 @@
+-- Mirror: the instruction set, told in Sarsen.
+--
+-- A machine that the machine can hold in its hand. It is the plainest statement
+-- of what Bluestone means, and the measure for the machine made of stones.
+
+type Mirror = { regs : Array Int, mut pc : Int, mem : Array Int, mut steps : Int, mut stopped : Bool }
+
+new_mirror : Int -> Mirror
+new_mirror size = { regs = words 16, pc = 0, mem = words size, steps = 0, stopped = False }
+
+op_names = ["ADD", "SUB", "MUL", "MULH", "DIV", "REM", "AND", "OR", "XOR", "SHL", "SHR", "SAR", "EQ", "LT", "LTU", "LD", "ST", "JR", "JAL", "BZ", "BNZ", "LUI", "HALT"]
+
+field w at = (w >>> at) .&. 15
+
+signed_low w n = (w << (32 - n)) >> (32 - n)
+
+flag b = if b then 1 else 0
+
+-- what the fifteen arithmetic instructions compute
+compute_op : Int -> Int -> Int -> Int
+compute_op op a b = match op with
+  | 0 -> a + b
+  | 1 -> a - b
+  | 2 -> a * b
+  | 3 -> mulh a b
+  | 4 -> if b == 0 then 0 - 1 else udiv a b
+  | 5 -> if b == 0 then a else urem a b
+  | 6 -> a .&. b
+  | 7 -> a .|. b
+  | 8 -> a .^. b
+  | 9 -> a << (b .&. 31)
+  | 10 -> a >>> (b .&. 31)
+  | 11 -> a >> (b .&. 31)
+  | 12 -> flag (a == b)
+  | 13 -> flag (a < b)
+  | _ -> flag (ult a b)
+
+-- one instruction
+step_mirror : Mirror -> Unit
+step_mirror (m : Mirror) =
+  let mask = len m.mem - 1
+  let w = m.mem.[m.pc .&. mask]
+  let op = w >>> 27
+  let rd = field w 23
+  let next = m.pc + 1
+  let set r v = if r != 0 then m.regs.[r] <- v
+  m.steps <- m.steps + 1
+  m.pc <- next
+  if op < 18 then
+    let a = m.regs.[field w 19]
+    let b = m.regs.[field w 15] + signed_low w 15
+    if op < 15 then set rd (compute_op op a b)
+    else if op == 15 then set rd m.mem.[(a + b) .&. mask]
+    else if op == 16 then m.mem.[(a + b) .&. mask] <- m.regs.[rd]
+    else
+      set rd next
+      m.pc <- a + b
+  else
+    let off = signed_low w 23
+    if op == 18 then
+      set rd next
+      m.pc <- next + off
+    else if op == 19 then (if m.regs.[rd] == 0 then m.pc <- next + off)
+    else if op == 20 then (if m.regs.[rd] != 0 then m.pc <- next + off)
+    else if op == 21 then set rd (off << 9)
+    else m.stopped <- True
+
+-- an instruction as people write it; pc is where it stands
+show_instruction : Int -> Int -> String
+show_instruction w pc =
+  let op = w >>> 27
+  let r n = "r" ^ str_int n
+  let name = if op < 23 then nth op_names op else if op == 31 then "MARK" else "HALT"
+  if op >= 22 then name
+  else if op >= 18 then str_concat [name, " ", r (field w 23), ", ", if op == 21 then str_hex (signed_low w 23 << 9) else str_int (pc + 1 + signed_low w 23)]
+  else
+    let k = signed_low w 15
+    let last = if k == 0 then r (field w 15) else if field w 15 == 0 then str_int k else str_concat [r (field w 15), if k > 0 then " + " else " - ", str_int (abs k)]
+    str_concat [name, " ", r (field w 23), ", ", r (field w 19), ", ", last]

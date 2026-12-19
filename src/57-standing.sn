@@ -1,0 +1,345 @@
+-- Standing: what still holds when something is changed.
+--
+-- Nothing here is a copy. Colours are made of other colours, pages are set by a function, and the
+-- theorems speak of the functions, the elements and the code that are in use. So when a definition
+-- is changed, all that was made with it has to be made again, or the world would be partly what
+-- it was and partly what it is. Plain values and pages follow at once. Theorems have to be proved
+-- again. That takes a while, and it may fail: then a stone falls, and with it all those that rest
+-- on it. Set right what was changed, and they stand again.
+
+-- ---------------------------------------------------------------- who is touched
+
+-- (see `touched_by` in Living) in an order in which each comes after those that it mentions
+in_order : Tbl Global -> List Global
+in_order t = concat (groups (map snd (tbl_list t)))
+
+-- ---------------------------------------------------------------- plain values
+
+-- Is whatever has this type what it is for ever? (Arrays, references and records of which a part
+-- can be changed are not, nor are functions.) `within`: types we are looking at already.
+plain_type : List String -> Ty -> Bool
+plain_type within t = match repr t with
+  | TGen _ -> True
+  | TCon n ts ->
+    let parts = every (plain_type within) ts
+    if mem_str n ["Int", "String", "Bool"] || mem_str n within then True
+    else if mem_str n ["(,)", "List"] then parts
+    else (match tbl_get (!the_world).types n with
+      | Some (d : Data) when d.data_cons != [] || d.data_fields != [] ->
+        let fine = plain_type (n :: within)
+        parts && not (has_mutable d) && every (\(c : Con) -> every fine c.con_args) d.data_cons && every (\(f : Field) -> fine f.fld_ty) d.data_fields
+      | _ -> False)
+  | _ -> False
+
+-- an array that was made once and is only read
+is_table : Global -> Bool
+is_table (g : Global) = str_search g.source "= array_of " 0 > 0 && (match repr g.gty with
+  | TCon "Array" [a] -> plain_type [] a
+  | _ -> False)
+
+-- Does whoever uses this only look at things that never change? `known`: what was found already.
+only_looks : Tbl Bool -> String -> Bool
+only_looks known name = match tbl_get known name with
+  | Some b -> b
+  | None ->
+    tbl_set known name True
+    let so = match get_global name with
+      | None -> True
+      | Some (g : Global) ->
+        if g.home == "" then not (mem_str name ["peek", "poke", "halt", "alloc", "swap_stack", "stack_pointer", "collect_now", "call_code", "call_mem"])
+        else if g.home == "runtime" || g.home == "prelude" then True
+        else if g.arity == 0 then plain_type [] g.gty || is_table g
+        else every (only_looks known) g.deps
+    tbl_set known name so
+    so
+
+-- The plain values that have to be computed again when these are changed, in order.
+plain_values_touched : List String -> List Global
+plain_values_touched names =
+  let touched = touched_by (all_mentions ()) (\(g : Global) -> not (mem_str g.home proof_chapters)) names
+  let known = tbl ()
+  filter (\(g : Global) -> g.arity == 0 && g.slot > 0 && (plain_type [] g.gty || is_table g) && every (only_looks known) g.deps) (in_order touched)
+
+-- ---------------------------------------------------------------- what is kept
+
+-- Some things are kept although they were made with something that may change: with what, and how
+-- they are made again.
+kept_things : List (List String, Unit -> Unit)
+kept_things = [
+  (["letter_drawings", "make_letter", "make_glyph", "make_reach"], draw_letters_again),
+  (["code_pieces"], set_code_again),
+  (["typeset"], set_pages_again),
+  (["the_law", "the_kit"], small_ones_again),
+  (["struck_stone", "scale"], forget_notes)]
+
+-- ---------------------------------------------------------------- what was proved
+
+-- the chapters in which things are proved
+proof_chapters = ["logic", "theorems", "certainty", "walking", "reading", "meaning", "working", "a-day", "dawn", "the-month", "in-numbers", "always", "one-page", "programs"]
+
+-- and those in which stands what is spoken of: here everything matters, not only values
+spoken_of = ["circuits", "mechanism", "programs", "theorems", "certainty", "walking", "reading", "meaning", "working", "a-day", "dawn", "the-month", "in-numbers", "always", "one-page"]
+
+-- Is this made in the course of proving? (So is the plan of the henge: the proofs read it.)
+is_proving : Global -> Bool
+is_proving (g : Global) = mem_str g.home proof_chapters || str_eq g.gname "the_plan" || (str_eq g.home scratch_chapter && g.arity == 0 && exists (\(l : Lintel) -> l.lintel_born == g.entry) !lintels)
+
+-- what has to be made again, by its name
+to_make_again : Tbl Unit
+to_make_again = tbl ()
+
+-- For values that are not what they should be: a link to what is to blame. For a theorem that has
+-- fallen that is itself, for what was made of it that theorem.
+to_blame : Tbl String
+to_blame = tbl ()
+
+-- of values that cannot be made any more, what went wrong
+why_not_made : Tbl String
+why_not_made = tbl ()
+
+-- whether something was changed since the work was begun
+changed_again = ref False
+
+type Following = { mut about_name : String, mut at_number : Int, mut of_all : Int, mut now_at : String, mut outcome_says : String, mut outcome_good : Bool, mut outcome_at : Int }
+
+following : Following
+following = { about_name = "", at_number = 0, of_all = 0, now_at = "", outcome_says = "", outcome_good = True, outcome_at = 0 }
+
+-- A definition was changed: see to whatever was made with it.
+follow_change : String -> Unit
+follow_change name =
+  let mentions_of = all_mentions ()
+  let touched = touched_by mentions_of (\(g : Global) -> not (mem_str g.home proof_chapters)) [name]
+  let n = !values_followed
+  let is_touched x = str_eq x name || tbl_has touched x
+  iter (\(names, again) -> if exists is_touched names then safely "what is kept" again) kept_things
+  -- the code of these is another now, so what was proved of it says nothing any more
+  let (of_code, others) = partition (\(l : Lintel) -> starts_with "code of " l.lintel_name && is_touched (after_sign l.lintel_name 8)) !lintels
+  if of_code != [] then
+    lintels := others
+    iter (\(l : Lintel) -> match tbl_get stones (after_sign l.lintel_name 8) with
+      | Some (s : Stone) ->
+        s.code_proved <- None
+        s.message <- ""
+      | None -> ()) of_code
+  -- those that read its text, and those that mention it
+  let add (g : Global) = if is_proving g then tbl_set to_make_again g.gname ()
+  iter (\(x, at) -> if str_eq x name then match global_at at with
+      | Some g -> add g
+      | None -> ()) !read_by
+  (match get_global name with
+    | Some (g : Global) ->
+      if g.arity == 0 then add g
+      if mem_str g.home spoken_of then iter add (mentioning mentions_of name)
+      -- the plan is drawn by these two chapters, from the elements up
+      if mem_str g.home ["circuits", "mechanism"] then match tbl_get touched "the_plan" with
+        | Some plan -> add plan
+        | None -> ()
+      -- and these two say where everything stands
+      if mem_str g.home ["ground", "wiring"] then ground_wanted := True
+    | None -> ())
+  let proofs = to_make_again.used > 0
+  if proofs then
+    changed_again := True
+    following.about_name <- name
+  what_follows := str_concat [if n == 0 then "" else if n == 1 then "; one value follows" else str_concat ["; ", str_int n, " values follow"], if proofs then ". Theorems speak of it: they are being proved again …" else ""]
+
+-- Is this still the same thing, or a list of the same things?
+unchanged : Ty -> Int -> Int -> Bool
+unchanged t v w = v == w || (match repr t with
+  | TCon "List" [a] -> v < 0 && w < 0 && unchanged a (peek (v + 1)) (peek (w + 1)) && unchanged t (peek (v + 2)) (peek (w + 2))
+  | TCon "(,)" ts -> every (\(i, a) -> unchanged a (peek (v + 1 + i)) (peek (w + 1 + i))) (mapi (\i a -> (i, a)) ts)
+  | TCon "String" _ -> str_eq (cast v) (cast w)
+  | TCon "Term" _ -> same_term (cast v) (cast w)
+  | TCon "Henge" _ -> same_plan (cast v) (cast w)
+  | TCon "Thm" _ ->
+    let a = (cast v : Thm)
+    let b = (cast w : Thm)
+    same_term (said a) (said b) && length (assumed a) == length (assumed b) && every (\(x, y) -> same_term x y) (zip (assumed a) (assumed b))
+  | _ -> False)
+
+-- The plan has become another, and so will the great circle (see Copies).
+circle_follows : Unit -> Unit
+circle_follows () = ground_wanted := True
+
+-- are all stones wired in the same way in both?
+same_plan : Henge -> Henge -> Bool
+same_plan (a : Henge) (b : Henge) = equal a.works.leads b.works.leads && equal a.works.ray_to b.works.ray_to
+
+-- What does this rest on, by way of functions, that has fallen? A link to what is to blame, or
+-- nothing. `known`: what was found already.
+rests_on_fallen : Tbl String -> Global -> String
+rests_on_fallen known (g : Global) =
+  let of_name n = match tbl_get to_blame n with
+    | Some l -> l
+    | None -> (match tbl_get known n with
+      | Some l -> l
+      | None ->
+        tbl_set known n ""
+        let l = match get_global n with
+          | Some (f : Global) when f.arity > 0 && mem_str f.home proof_chapters -> fold (\found d -> if found != "" then found else of_name d) "" f.deps
+          | _ -> ""
+        tbl_set known n l
+        l)
+  fold (\found d -> if found != "" then found else of_name d) "" g.deps
+
+-- make one value again; `changed`: the names of all that has become something else
+make_again : Tbl Unit -> Tbl String -> Global -> Unit
+make_again changed known (g : Global) =
+  tbl_del to_make_again g.gname
+  if g.arity > 0 then tbl_set changed g.gname ()
+  else
+    let blame = rests_on_fallen known g
+    let (_, blamed) = split_link blame
+    let blame_before = tbl_get to_blame g.gname
+    resting_on := if blame == "" then "" else str_concat [resting_words, "[[", blame, "|", blamed, "]], which ", match tbl_get why_not_made blamed with
+      | Some why when starts_with "def:" blame -> "cannot be worked out any more: " ^ one_line (plain_words why) 300
+      | _ -> "has fallen."]
+    fell_now := []
+    let seen = length !looked_at
+    let mine () = filter (\(l : Lintel) -> l.lintel_born == g.entry || str_eq l.lintel_name g.gname) !lintels
+    (match try_to (\() -> make_value g) with
+      | Got v ->
+        let stands = length !looked_at > seen && !fell_now == []
+        (match !fell_now with
+          | x :: _ -> tbl_set to_blame g.gname (if blame == "" then "theorem:" ^ x else blame)
+          | [] -> if stands || blame == "" then tbl_del to_blame g.gname else tbl_set to_blame g.gname blame)
+        if not (unchanged g.gty (peek g.slot) v) then
+          poke g.slot v
+          tbl_set changed g.gname ()
+          if str_eq g.gname "the_plan" then circle_follows ()
+      | Got_not why ->
+        tbl_set to_blame g.gname (if blame == "" then "def:" ^ g.gname else blame)
+        tbl_set why_not_made g.gname why
+        tbl_set changed g.gname ()
+        iter (\(l : Lintel) -> l.lintel_fell <- if blame == "" then why else !resting_on) (mine ()))
+    resting_on := ""
+    -- (a value that could not be made before kept what it was; that it can be made now is news)
+    match (blame_before, tbl_get to_blame g.gname) with
+      | (None, None) -> ()
+      | (Some a, Some b) when str_eq a b -> ()
+      | _ -> tbl_set changed g.gname ()
+
+-- without the signs that mean something on a page
+plain_words : String -> String
+plain_words s =
+  let b = buf ()
+  for i = 0 to str_len s - 1 do
+    let c = str_at s i
+    if c != '*' && c != '`' then put_char b c
+  buf_str b
+
+-- Make all again that has to be. What comes out as it was before touches nobody else.
+make_all_again : Unit -> Unit
+make_all_again () =
+  changed_again := False
+  -- (what was read of the plan before may not be so any more)
+  forget_work ()
+  let start = map fst (tbl_list to_make_again)
+  let all = touched_by (all_mentions ()) is_proving start
+  iter (\n -> match get_global n with
+    | Some g -> tbl_set all n g
+    | None -> tbl_del to_make_again n) start
+  -- the plan first, for with it the circle can be laid again; it needs none of the others
+  let (plan, others) = partition (\(g : Global) -> str_eq g.gname "the_plan") (in_order all)
+  let order = plan ++ others
+  let changed = tbl ()
+  let known = tbl ()
+  let due (g : Global) = tbl_has to_make_again g.gname || exists (tbl_has changed) g.deps
+  following.of_all <- length order
+  let go gs i = match gs with
+    | [] -> ()
+    | (g : Global) :: rest ->
+      if !changed_again then
+        -- what is still to do is noted, and it begins anew
+        iter (\(o : Global) -> if due o then tbl_set to_make_again o.gname ()) gs
+        make_all_again ()
+      else
+        following.at_number <- i
+        following.now_at <- g.gname
+        if due g then make_again changed known g
+        go rest (i + 1)
+  go order 1
+
+-- The work in the background: after it every theorem either stands, and speaks of what is there
+-- now, or has fallen.
+prove_what_changed : Unit -> Unit
+prove_what_changed () =
+  looked_at := []
+  (try make_all_again () with
+    | e ->
+      forget_work ()
+      raise e)
+  forget_work ()
+  -- what was made now will stay for a while (see Runtime)
+  if length !looked_at > 50 then let_stay ()
+  -- theorems made by hand stand as long as their words mean the same
+  iter (\(l : Lintel) -> if l.lintel_born == 0 then
+      l.lintel_fell <- if every meant_now (constants_in (said l.lintel_thm) []) then "" else "It was proved by hand, of what was there before.") !lintels
+  tell_outcome ()
+
+-- what is kept only for speed
+forget_work : Unit -> Unit
+forget_work () =
+  put_away ()
+  let clear (t : Tbl Thm) =
+    t.slots <- array 16 Empty
+    t.used <- 0
+  let clear_numbered (t : ITbl Thm) =
+    t.islots <- array 16 Empty
+    t.iused <- 0
+  clear worked_out_before
+  clear_numbered kinds_seen
+
+tell_outcome : Unit -> Unit
+tell_outcome () =
+  let f = following
+  let fallen = filter (\(l : Lintel) -> not (still_stands l)) !lintels
+  let n = length fallen
+  let names = map (\(l : Lintel) -> l.lintel_name) (take 4 fallen)
+  f.outcome_good <- n == 0
+  f.outcome_says <- if n == 0 then str_concat ["All theorems that speak of it stand: ", with_commas (length !looked_at), if length !looked_at == 1 then " was" else " were", " looked at again."]
+    else str_concat [str_int n, if n == 1 then " theorem has fallen: " else " theorems have fallen: ", join ", " names, if n > 4 then ", …" else ""]
+  f.outcome_at <- now ()
+  keep_moving 12000
+  match tbl_get stones f.about_name with
+    | Some (s : Stone) when is_none s.editor ->
+      s.message <- f.outcome_says
+      s.message_good <- f.outcome_good
+    | _ -> ()
+
+-- the one that brought down the others, or else any
+first_fallen : Unit -> Maybe Lintel
+first_fallen () =
+  let fallen = filter (\(l : Lintel) -> not (still_stands l)) !lintels
+  match find (\(l : Lintel) -> not (starts_with resting_words l.lintel_fell)) fallen with
+    | Some l -> Some l
+    | None -> if fallen == [] then None else Some (head fallen)
+
+-- at the lower edge of the window: how far it is, and what came of it
+paint_following : Unit -> Unit
+paint_following () =
+  let f = following
+  let right = px (screen_w ()) - u 20
+  let y = py (screen_h ()) - u 16
+  -- (on a ground of its own, so that it can be read whatever lies behind it)
+  let say words colour room =
+    let left = right - text_width words (u 13) - room
+    rounded (left - u 10) (y - u 20) (right + u 10) (y + u 10) (u 6) (rgb 22 27 34) 235
+    write words left y (u 13) 100 colour
+  if working () && str_eq !task_name "theorems" then say (str_concat ["proving again:  ", f.now_at, "   ", with_commas f.at_number, " of ", with_commas f.of_all]) faint 0
+  else if f.outcome_says != "" && now () - f.outcome_at < 12000 then
+    if f.outcome_good then say f.outcome_says moss 0
+    else
+      say f.outcome_says rust (u 60)
+      if button "why?" (right - u 46) (y - u 16) then match first_fallen () with
+        | Some l -> open_proof l
+        | None -> ()
+
+set_up_standing : Unit -> Unit
+set_up_standing () =
+  left_to_others := is_proving
+  values_touched := plain_values_touched
+  when_changed := follow_change :: !when_changed
+  let look () = if to_make_again.used > 0 && not (working ()) then start_task "theorems" prove_what_changed
+  overlays := !overlays ++ [{ olabel = "standing", first_look = look, paint_over = \() -> on_glass paint_following }]

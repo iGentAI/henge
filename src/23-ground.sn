@@ -1,0 +1,386 @@
+-- Ground: giving every stone its place.
+--
+-- A wire is the way light takes from a side of one stone to a side of another:
+-- straight lines, and at each bend a stone that always turns light the same way.
+-- Lines may cross anywhere but at a stone (see Wiring). The plan:
+--
+--   in the middle, the stones of control;
+--   around them the nine registers, each a circle of 31 cells;
+--   around those, in two rings, the forty necklaces and the sixteen words of R.
+--
+-- The control stones are placed by annealing: start anywhere, try small changes,
+-- accept what shortens the wires and, less and less often, what does not.
+
+side_of_ground = 1800
+
+middle = 900
+
+-- Where each stone stands, how far it is turned, and for each side the way its
+-- doorstep turns light (1 sunwise, 2 widdershins). Wires are numbered, shortest
+-- first: each comes from a way out of a stone or from a ray (-1 - number), goes to
+-- a way in or to an exit (-1 - number), and has a path: where its bends are in
+-- `bends`, as position << 8 | count. A bend is cell number << 2 | way.
+type Ground = {
+  works_of : Works,
+  px_of : Array Int, py_of : Array Int, turned : Array Int, steps_of : Array Int,
+  -- for each way in, the way out that leads to it
+  feeds : Array Int,
+  -- places on the edge for rays and exits: cell number << 2 | heading
+  ray_spot : Array Int, exit_spot : Array Int,
+  mut wire_from : Array Int, mut wire_to : Array Int, mut path_of : Array Int, mut wire_length : Array Int,
+  -- the wire that starts at each way out, and after those at each ray
+  wire_at : Array Int,
+  mut bends : Array Int, mut bends_used : Int,
+  mut ring_centres : List (String, Int, Int, Int)
+}
+
+-- headings: 0 west, 1 north, 2 east, 3 south (a side, seen from the stone)
+step_x = array_of 0 [0 - 1, 0, 1, 0]
+step_y = array_of 0 [0, 0 - 1, 0, 1]
+
+sunwise h = (h + 1) .&. 3
+
+widdershins h = (h + 3) .&. 3
+
+turn_by way h = if way == 1 then sunwise h else widdershins h
+
+-- a generator of numbers for annealing; the plan is the same every time
+chance_state = ref 1
+
+chance n =
+  chance_state := !chance_state * 1664525 + 1013904223
+  urem (!chance_state >>> 7) n
+
+-- ---------------------------------------------------------------- circles
+
+-- registers stand wide, because so many wires pass between their stones
+is_register name faces = faces == 2 || name == "P"
+
+ring_radius name faces k = if is_register name faces then 79 else max 12 (k * 61 / 32)
+
+-- stand a row of cells in a circle of radius r around x, y, beginning at an angle
+set_row : Ground -> List Int -> Int -> Int -> Int -> Int -> Int -> Unit
+set_row (g : Ground) cells faces r x y angle =
+  let k = length cells
+  iteri (\i s ->
+    let a = angle + (i * 65536 + 32768) / k
+    let put s r =
+      g.px_of.[s] <- x + ((r * cosine a + 32768) >> 16)
+      g.py_of.[s] <- y + ((r * sine a + 32768) >> 16)
+    put s r
+    if faces == 2 then put (s + 1) (r + 9)) cells
+
+-- angle of the direction from a circle's centre to the middle of everything
+facing x y = turn_of (middle - x) (middle - y)
+
+-- the angle whose cosine and sine are proportional to x and y
+turn_of : Int -> Int -> Int
+turn_of x y =
+  let best a step = if step == 0 then a
+    else
+      let score b = x * (cosine b >> 8) + y * (sine b >> 8)
+      let here = score a
+      if score (a + step) > here then best (a + step) step
+      else if score (a - step) > here then best (a - step) step
+      else best a (step / 2)
+  best 0 16384 .&. 0xffff
+
+-- the places for circles: nine around the middle, then two rings
+register_places = map (\i -> ring_place 9 i 500 0) (range 0 8)
+
+outer_places = map (\i -> ring_place 26 i 668 0) (range 0 25) ++ map (\i -> ring_place 30 i 808 0) (range 0 29)
+
+ring_place n i r a0 =
+  let a = a0 + i * 65536 / n
+  (middle + ((r * cosine a) >> 16), middle + ((r * sine a) >> 16))
+
+-- ---------------------------------------------------------------- annealing
+
+-- Everything annealing needs, in plain arrays. Tiles are the elements of control;
+-- `links` lists for each tile the stones it is wired to.
+type Anneal = { tiles : Array Int, at_site : Array Int, site_x : Array Int, site_y : Array Int, holder : Array Int, link_from : Array Int, links : Array Int, tile_of : Array Int }
+
+cost_at : Anneal -> Ground -> Int -> Int -> Int -> Int
+cost_at (m : Anneal) (g : Ground) t x y =
+  let mut sum = 0
+  for i = m.link_from.[t] to m.link_from.[t + 1] - 1 do
+    let s = m.links.[i]
+    let dx = g.px_of.[s] - x
+    let dy = g.py_of.[s] - y
+    sum <- sum + (if dx < 0 then 0 - dx else dx) + (if dy < 0 then 0 - dy else dy)
+  sum
+
+-- put tile t on site k
+put_tile : Anneal -> Ground -> Int -> Int -> Unit
+put_tile (m : Anneal) (g : Ground) t k =
+  let s = m.tiles.[t]
+  m.at_site.[t] <- k
+  m.holder.[k] <- t
+  g.px_of.[s] <- m.site_x.[k]
+  g.py_of.[s] <- m.site_y.[k]
+  if s + 1 < len g.px_of && m.tile_of.[s + 1] == t then
+    g.px_of.[s + 1] <- m.site_x.[k]
+    g.py_of.[s + 1] <- m.site_y.[k]
+
+cost_here (m : Anneal) (g : Ground) t = if t < 0 then 0 else cost_at m g t m.site_x.[m.at_site.[t]] m.site_y.[m.at_site.[t]]
+
+anneal : Anneal -> Ground -> Int -> Int -> Unit
+anneal (m : Anneal) (g : Ground) rounds heat0 =
+  let nt = len m.tiles
+  let ns = len m.site_x
+  for r = 0 to rounds - 1 do
+    let heat = heat0 * (rounds - r) / rounds
+    for i = 1 to nt do
+      let t = chance nt
+      let from = m.at_site.[t]
+      -- nearby sites as it cools
+      let reach = max 12 (ns * (rounds - r) / rounds)
+      let k = clamp 0 (ns - 1) (from + chance (2 * reach) - reach)
+      let u = m.holder.[k]
+      if u != t then
+        let before = cost_here m g t + cost_here m g u
+        put_tile m g t k
+        if u >= 0 then put_tile m g u from else m.holder.[from] <- 0 - 1
+        let after = cost_here m g t + cost_here m g u
+        let worse = after - before
+        if worse > 0 && (heat == 0 || chance 1000 > 1000 * heat / (heat + worse * 4)) then
+          put_tile m g t from
+          if u >= 0 then put_tile m g u k else m.holder.[k] <- 0 - 1
+
+-- ---------------------------------------------------------------- doorsteps
+
+-- Light leaving a stone by a side and light entering by it use the same line, in
+-- opposite directions. A turning stone beside it, the doorstep, parts them: what
+-- leaves turns one way, what enters came from the other.
+doorstep (g : Ground) s side =
+  let h = (side + g.turned.[s]) .&. 3
+  (g.px_of.[s] + step_x.[h], g.py_of.[s] + step_y.[h], h)
+
+-- a way out: the cell of its doorstep and the heading in which light goes on
+leaving : Ground -> Int -> (Int, Int)
+leaving (g : Ground) port =
+  let s = port >> 2
+  let side = port .&. 3
+  let (x, y, h) = doorstep g s side
+  (cell x y, turn_by g.steps_of.[port] h)
+
+-- a way in: the cell of its doorstep and the heading in which light comes
+arriving : Ground -> Int -> (Int, Int)
+arriving (g : Ground) port =
+  let s = port >> 2
+  let (x, y, h) = doorstep g s (port .&. 3)
+  -- it must head against h after the turn
+  let back = (h + 2) .&. 3
+  (cell x y, if g.steps_of.[port] == 1 then widdershins back else sunwise back)
+
+-- ---------------------------------------------------------------- the survey
+
+-- a ground on which nothing has its place yet, with room for so many bends
+blank_ground : Works -> Int -> Ground
+blank_ground (w : Works) room =
+  let n = w.net
+  let count = n.size_of_net
+  let g = { works_of = w, px_of = words count, py_of = words count, turned = words count, steps_of = words (4 * count), feeds = words (4 * count), ray_spot = words n.rays.count, exit_spot = words n.exits.count, wire_from = words 0, wire_to = words 0, path_of = words 0, wire_length = words 0, wire_at = array (4 * count + n.rays.count) (0 - 1), bends = words room, bends_used = 0, ring_centres = [] }
+  for i = 0 to 4 * count - 1 do g.feeds.[i] <- 0 - 1
+  for i = 0 to 4 * count - 1 do if w.leads.[i] >= 0 then g.feeds.[w.leads.[i]] <- i
+  g
+
+-- The elements that annealing has to place: the first stone of each, which tile every stone
+-- belongs to (or -1), where the links of each tile begin, and the links: the stones it is wired
+-- to.
+tiles_and_links : Works -> (Int -> Bool) -> (List Int, Array Int, Array Int, Array Int)
+tiles_and_links (w : Works) is_free =
+  let n = w.net
+  let count = n.size_of_net
+  let starts = vec_list n.elements
+  let free = filter is_free starts
+  let nt = length free
+  let tile_of = array count (0 - 1)
+  let mut t = 0
+  iter (\(s, e) -> if is_free s then
+      for i = s to e - 1 do tile_of.[i] <- t
+      t <- t + 1) (zip starts (tail starts ++ [count]))
+  let count_links = words (nt + 1)
+  let each_link f = for i = 0 to 4 * count - 1 do
+    let j = w.leads.[i]
+    if j >= 0 then
+      let a = tile_of.[i >> 2]
+      let b = tile_of.[j >> 2]
+      if a >= 0 && a != b then f a (j >> 2)
+      if b >= 0 && a != b then f b (i >> 2)
+  each_link (\a s -> count_links.[a] <- count_links.[a] + 1)
+  let link_from = words (nt + 1)
+  for i = 1 to nt do link_from.[i] <- link_from.[i - 1] + count_links.[i - 1]
+  let fill = words (nt + 1)
+  blit link_from 0 fill 0 (nt + 1)
+  let all_links = words link_from.[nt]
+  each_link (\a s ->
+    all_links.[fill.[a]] <- s
+    fill.[a] <- fill.[a] + 1)
+  (free, tile_of, link_from, all_links)
+
+survey : Works -> (String -> Unit) -> Ground
+survey (w : Works) tell =
+  let n = w.net
+  let count = n.size_of_net
+  let g = blank_ground w 150000
+  chance_state := 1
+  -- 1. circles. The month stands in the very middle.
+  let placed = words count
+  let outer = ref outer_places
+  let registers = ref register_places
+  let take_place r = match !r with
+    | p :: rest ->
+      r := rest
+      p
+    | [] -> fail "no place left for a circle"
+  let centres = ref []
+  let stand (name, faces, cells) =
+    let (x, y) = if name == "month" then (middle, middle) else if is_register name faces then take_place registers else take_place outer
+    let r = ring_radius name faces (length cells)
+    centres := (name, x, y, r) :: !centres
+    set_row g cells faces r x y (facing x y)
+    iter (\s -> for f = 0 to faces - 1 do placed.[s + f] <- 1) cells
+  iter stand (rev n.rows)
+  -- 2. tiles of control
+  let (free, tile_of, link_from, all_links) = tiles_and_links w (\s -> placed.[s] == 0)
+  let nt = length free
+  -- sites in rows, going out from the middle, clear of the circles
+  let clear x y = every (\(_, cx, cy, r) ->
+    let dx = x - cx
+    let dy = y - cy
+    dx * dx + dy * dy > (r + 26) * (r + 26)) !centres
+  let far x y = (x - middle) * (x - middle) + (y - middle) * (y - middle)
+  let sites = concat_map (\j -> filter_map (\i ->
+    let x = middle + i * 27 + (if j .&. 1 == 0 then 0 else 13)
+    let y = middle + j * 22
+    if far x y < 590 * 590 && clear x y then Some (x, y) else None) (range (0 - 24) 24)) (range (0 - 30) 30)
+  let near_first = sort (\(x, y) (a, b) -> far x y - far a b) sites
+  if length near_first < nt then fail (str_concat ["not enough room: ", str_int nt, " tiles, ", str_int (length near_first), " sites"])
+  let ns = min (length near_first) (nt * 5 / 4)
+  -- number the used sites along rows, so that close numbers are close places
+  let used = sort (\(x, y) (a, b) -> if y / 66 != b / 66 then y - b else x - a) (take ns near_first)
+  let m = { tiles = array_of 0 free, at_site = words nt, site_x = array_of 0 (map fst used), site_y = array_of 0 (map snd used), holder = array ns (0 - 1), link_from = link_from, links = all_links, tile_of = tile_of }
+  for i = 0 to nt - 1 do put_tile m g i (i * ns / nt)
+  let total () = fold (\sum i -> sum + cost_here m g i) 0 (range 0 (nt - 1))
+  tell (str_concat [str_int nt, " tiles on ", str_int ns, " sites, wires ", str_int (total () / 2)])
+  for pass = 1 to 3 do
+    anneal m g (if pass == 1 then 900 else 450) (if pass == 1 then 400 else 100)
+    exchange_circles g m n centres
+  tell (str_concat ["after annealing, wires ", str_int (total () / 2)])
+  -- 3. turn each element the best way, then spread its two stones apart
+  for pass = 1 to 2 do settle_turns g w tile_of m
+  choose_doorsteps g w
+  g.ring_centres <- !centres
+  choose_spots g w
+  lay_wires g w tell
+  g
+
+-- Let circles of the same kind change places if that shortens their wires.
+exchange_circles : Ground -> Anneal -> Net -> Ref (List (String, Int, Int, Int)) -> Unit
+exchange_circles (g : Ground) (m : Anneal) (n : Net) centres =
+  let rows = array_of ("", 0, []) n.rows
+  let k = len rows
+  let place = array k (0, 0)
+  let find_place i =
+    let (name, _, cells) = rows.[i]
+    let s = head cells
+    let near (best, bd) (_, x, y, _) =
+      let d = abs (g.px_of.[s] - x) + abs (g.py_of.[s] - y)
+      if d < bd then ((x, y), d) else (best, bd)
+    fst (fold near ((0, 0), 0x7fffffff) !centres)
+  for i = 0 to k - 1 do place.[i] <- find_place i
+  let kind i =
+    let (name, faces, _) = rows.[i]
+    if name == "month" then 0 else if is_register name faces then 1 else 2
+  let w = g.works_of
+  -- wires between the first and last cells and whatever is not a circle
+  let cost i =
+    let (_, faces, cells) = rows.[i]
+    let stone s =
+      let mut sum = 0
+      for p = 4 * s to 4 * s + 3 do
+        let j = w.leads.[p]
+        if j >= 0 && m.tile_of.[j >> 2] >= 0 then sum <- sum + abs (g.px_of.[s] - g.px_of.[j >> 2]) + abs (g.py_of.[s] - g.py_of.[j >> 2])
+      sum
+    let first = head cells
+    let back = filter_map (\side -> if g.feeds.[4 * first + side] >= 0 then Some (g.feeds.[4 * first + side] >> 2) else None) (range 0 3)
+    fold (\a s -> a + stone s) 0 [last cells, last cells + faces - 1] + fold (\a s -> a + abs (g.px_of.[s] - g.px_of.[first]) + abs (g.py_of.[s] - g.py_of.[first])) 0 back
+  let put i (x, y) =
+    let (name, faces, cells) = rows.[i]
+    place.[i] <- (x, y)
+    set_row g cells faces (ring_radius name faces (length cells)) x y (facing x y)
+  for round = 1 to 6 do
+    for i = 0 to k - 1 do
+      for j = i + 1 to k - 1 do
+        if kind i == kind j && kind i > 0 then
+          let before = cost i + cost j
+          let a = place.[i]
+          let b = place.[j]
+          put i b
+          put j a
+          if cost i + cost j >= before then
+            put i a
+            put j b
+  centres := map (\i ->
+    let (name, faces, cells) = rows.[i]
+    let (x, y) = place.[i]
+    (name, x, y, ring_radius name faces (length cells))) (range 0 (k - 1))
+
+-- Turn each element so that its sides face what they are wired to. A pair of
+-- stones stands across its site, six cells to each side.
+settle_turns : Ground -> Works -> Array Int -> Anneal -> Unit
+settle_turns (g : Ground) (w : Works) tile_of (m : Anneal) =
+  let count = w.net.size_of_net
+  let cost s r =
+    let mut sum = 0
+    for side = 0 to 3 do
+      let h = (side + r) .&. 3
+      let x = g.px_of.[s] + 5 * step_x.[h]
+      let y = g.py_of.[s] + 5 * step_y.[h]
+      let toward p = if p >= 0 then sum <- sum + abs (g.px_of.[p >> 2] - x) + abs (g.py_of.[p >> 2] - y)
+      toward w.leads.[4 * s + side]
+      toward g.feeds.[4 * s + side]
+    sum
+  let best s f =
+    let go r best_r best_c = if r == 4 then best_r
+      else
+        let c = f r
+        if c < best_c then go (r + 1) r c else go (r + 1) best_r best_c
+    go 0 0 0x7fffffff
+  for s = 0 to count - 1 do
+    let t = tile_of.[s]
+    if t < 0 then g.turned.[s] <- best s (cost s)
+    else if m.tiles.[t] == s then
+      let k = m.at_site.[t]
+      let x = m.site_x.[k]
+      let y = m.site_y.[k]
+      let pair = s + 1 < count && tile_of.[s + 1] == t
+      let pose r =
+        let h = r .&. 3
+        if pair then
+          g.px_of.[s] <- x - 6 * step_x.[h]
+          g.py_of.[s] <- y - 5 * step_y.[h]
+          g.px_of.[s + 1] <- x + 6 * step_x.[h]
+          g.py_of.[s + 1] <- y + 5 * step_y.[h]
+          g.turned.[s + 1] <- best (s + 1) (cost (s + 1))
+        g.turned.[s] <- best s (cost s)
+      let score r =
+        pose r
+        cost s g.turned.[s] + (if pair then cost (s + 1) g.turned.[s + 1] else 0)
+      pose (best s score)
+
+-- For each side decide whether its doorstep turns light sunwise or widdershins.
+choose_doorsteps : Ground -> Works -> Unit
+choose_doorsteps (g : Ground) (w : Works) =
+  let count = w.net.size_of_net
+  for p = 0 to 4 * count - 1 do
+    let s = p >> 2
+    let h = ((p .&. 3) + g.turned.[s]) .&. 3
+    -- how well does heading k lead from here towards stone q?
+    let pull k q = if q < 0 then 0 else step_x.[k] * (g.px_of.[q >> 2] - g.px_of.[s]) + step_y.[k] * (g.py_of.[q >> 2] - g.py_of.[s])
+    let a = sunwise h
+    let b = widdershins h
+    let score_a = pull a w.leads.[p] + pull b g.feeds.[p]
+    let score_b = pull b w.leads.[p] + pull a g.feeds.[p]
+    g.steps_of.[p] <- if score_a >= score_b then 1 else 2

@@ -1,0 +1,489 @@
+-- Notation: reading and writing statements.
+--
+-- Nothing here needs to be believed: the kernel checks every term it is given. What is
+-- read is first a tree without types; types are found as in Sarsen, by unification.
+
+-- ---------------------------------------------------------------- types
+
+num_ty = TyOp "Num" []
+
+list_ty a = TyOp "List" [a]
+
+pair_ty a b = TyOp "×" [a, b]
+
+show_hty : HTy -> String
+show_hty t =
+  let go p t = match t with
+    | TyVar a -> a
+    | TyOp "→" [a, b] -> paren (p > 0) (str_concat [go 1 a, " → ", go 0 b])
+    | TyOp "×" [a, b] -> paren (p > 1) (str_concat [go 2 a, " × ", go 2 b])
+    | TyOp n [] -> n
+    | TyOp n ts -> paren (p > 2) (join " " (n :: map (go 3) ts))
+  go 0 t
+
+-- ---------------------------------------------------------------- words
+
+-- a statement cut into words: names, numbers and signs
+cut_words : String -> List String
+cut_words s =
+  let n = str_len s
+  let name i = if i < n && is_ident (str_at s i) then name (i + 1) else i
+  -- the number of an older meaning belongs to the name, as in rev·1
+  let with_number e = if e + 1 < n && str_at s e == '·' && is_digit (str_at s (e + 1)) then name (e + 1) else e
+  let go i = if i >= n then []
+    else
+      let c = str_at s i
+      if c == ' ' || c == '\n' then go (i + 1)
+      -- a name in quotes is one word, with its quotes
+      else if c == '“' then
+        let e = with_number (min n (str_index s '”' i + 1))
+        str_sub s i (e - i) :: go e
+      else if is_ident c && c != '\'' then
+        let e = with_number (name i)
+        str_sub s i (e - i) :: go e
+      else
+        let two = i + 1 < n && (c == ':' || c == '+' || c == '[') && str_at s (i + 1) == (if c == '[' then ']' else c)
+        let e = with_number (if two then i + 2 else i + 1)
+        str_sub s i (e - i) :: go e
+  go 0
+
+-- is this word an older name, with its number?
+has_number : String -> Bool
+has_number x = str_search x "·" 0 > 0
+
+type Words = { mut rest : List String }
+
+peek_word (w : Words) = match w.rest with
+  | x :: _ -> x
+  | [] -> ""
+
+next_word : Words -> String
+next_word (w : Words) = match w.rest with
+  | x :: r ->
+    w.rest <- r
+    x
+  | [] -> fail "the statement breaks off"
+
+take_word w s = if str_eq (peek_word w) s then
+    ignore (next_word w)
+    True
+  else False
+
+need_word w s = if not (take_word w s) then fail (str_concat ["expected ", s, " but found ", if peek_word w == "" then "the end" else peek_word w])
+
+read_type : Words -> HTy
+read_type w =
+  let atom () =
+    let x = next_word w
+    if str_eq x "(" then
+      let t = read_type w
+      need_word w ")"
+      t
+    else if is_upper (str_at x 0) then TyOp x []
+    else TyVar x
+  let starts () =
+    let x = peek_word w
+    str_eq x "(" || (x != "" && is_ident (str_at x 0))
+  let args acc = if starts () then args (atom () :: acc) else rev acc
+  let applied () =
+    let x = peek_word w
+    if x != "" && is_upper (str_at x 0) then
+      ignore (next_word w)
+      TyOp x (args [])
+    else atom ()
+  let product () =
+    let a = applied ()
+    if take_word w "×" then pair_ty a (product ()) else a
+  let a = product ()
+  if take_word w "→" then fun_ty a (read_type w) else a
+
+hty : String -> HTy
+hty s = read_type { rest = cut_words s }
+
+-- ---------------------------------------------------------------- trees without types
+
+type Pre = PName String | PApp Pre Pre | PLam String (Maybe HTy) Pre | PAs2 Pre HTy
+
+-- signs between two things: strength, whether they lean right, and their constant
+sign_table : List (String, (Int, Bool, String))
+sign_table = [
+  ("⇔", (1, False, "=")), ("⇒", (2, True, "⇒")), ("∨", (3, True, "∨")), ("∧", (4, True, "∧")),
+  ("=", (6, False, "=")), ("≠", (6, False, "≠")), ("≤", (6, False, "≤")), ("<", (6, False, "<")),
+  ("::", (7, True, "::")), ("++", (7, True, "append")), ("⊕", (8, True, "⊕")), ("+", (8, False, "+")),
+  ("*", (9, False, "*")), ("∘", (10, False, "∘"))]
+
+pre2 f a b = PApp (PApp (PName f) a) b
+
+-- the sign a constant is written with
+sign_of c = if str_eq c "append" then "++" else c
+
+read_pre : Words -> Int -> Pre
+read_pre w least =
+  let left = read_prefix w
+  let go left = match assoc (peek_word w) sign_table with
+    | Some (k, right, c) when k >= least ->
+      ignore (next_word w)
+      let b = read_pre w (if right then k else k + 1)
+      go (pre2 c left b)
+    | _ -> left
+  go left
+
+read_prefix : Words -> Pre
+read_prefix w =
+  let x = peek_word w
+  if str_eq x "∀" || str_eq x "∃" || str_eq x "λ" then
+    ignore (next_word w)
+    let binder body (v, ty) = if str_eq x "λ" then PLam v ty body else PApp (PName x) (PLam v ty body)
+    let vars acc =
+      if take_word w "." then acc
+      else if take_word w "(" then
+        let v = next_word w
+        need_word w ":"
+        let t = read_type w
+        need_word w ")"
+        vars ((v, Some t) :: acc)
+      else vars ((next_word w, None) :: acc)
+    let vs = vars []
+    let body = read_pre w 1
+    fold binder body vs
+  else if str_eq x "¬" then
+    ignore (next_word w)
+    PApp (PName "¬") (read_pre w 5)
+  else if str_eq x "if" then
+    ignore (next_word w)
+    let c = read_pre w 1
+    need_word w "then"
+    let a = read_pre w 1
+    need_word w "else"
+    let b = read_pre w 1
+    PApp (pre2 "if" c a) b
+  else
+    let starts () =
+      let y = peek_word w
+      y != "" && (str_eq y "(" || str_eq y "[" || str_eq y "[]" || str_at y 0 == '“' || has_number y || (is_ident (str_at y 0) && not (mem_str y ["then", "else"])))
+    let args f = if starts () then args (PApp f (read_part w)) else f
+    args (read_part w)
+
+read_part : Words -> Pre
+read_part w =
+  let x = next_word w
+  if str_eq x "(" then
+    -- a sign in brackets is its constant
+    match assoc (peek_word w) sign_table with
+      | Some (_, _, c) ->
+        ignore (next_word w)
+        need_word w ")"
+        PName c
+      | None ->
+        let a = read_pre w 1
+        let b = if take_word w ":" then PAs2 a (read_type w) else if take_word w "," then pre2 "," a (read_pre w 1) else a
+        need_word w ")"
+        b
+  else if str_eq x "[" then
+    let go () =
+      let a = read_pre w 1
+      if take_word w "," then pre2 "::" a (go ())
+      else
+        need_word w "]"
+        pre2 "::" a (PName "[]")
+    go ()
+  else if is_digit (str_at x 0) then (match parse_int x with
+    | Some n ->
+      let build k = if k == 0 then PName "0" else PApp (PName "Suc") (build (k - 1))
+      build n
+    | None -> fail (x ^ " is not a number"))
+  else if has_number x || is_ident (str_at x 0) || str_eq x "[]" || str_at x 0 == '“' then PName x
+  else fail ("unexpected " ^ x)
+
+types_written : Pre -> List HTy
+types_written p = match p with
+  | PName _ -> []
+  | PApp f a -> types_written f ++ types_written a
+  | PLam _ ann b -> (match ann with
+    | Some t -> t :: types_written b
+    | None -> types_written b)
+  | PAs2 a t -> t :: types_written a
+
+-- ---------------------------------------------------------------- words and what they mean
+--
+-- For the kernel a name means one thing for ever. But here definitions can be changed, and then
+-- what is said of them should be said of what they are now. So a word gets another name in the
+-- kernel each time it gets another meaning: rev at first, then rev·2, rev·3. What was proved
+-- with an old one stays true, of the old one. The kernel knows nothing of this, and need not.
+
+-- what a word has meant: its name in the kernel, and the theorems that say what it is
+type Sense = Sense String (List Thm)
+
+-- of each word all that it has meant so far; what it means now comes first
+senses : Tbl (List Sense)
+senses = tbl ()
+
+senses_of : String -> List Sense
+senses_of c = match tbl_get senses c with
+  | Some l -> l
+  | None -> []
+
+-- The name that a word has in the kernel now. A word with a number is one of its older names.
+now_called : String -> String
+now_called c = match senses_of c with
+  | Sense k _ :: _ -> k
+  | [] -> if ends_with "·1" c then str_sub c 0 (str_len c - 2) else c
+
+-- A name of the kernel as it is written: if the word means this now, just the word.
+as_written : String -> String
+as_written k =
+  let i = str_search k "·" 0
+  let c = if i < 0 then k else str_sub k 0 i
+  if str_eq (now_called c) k then c else if i < 0 then k ^ "·1" else k
+
+-- does a name of the kernel stand for what the word means now?
+meant_now : String -> Bool
+meant_now k = not (has_number (as_written k))
+
+-- Let a word have this meaning from now on. `told k` is what has to be so of the name k, and
+-- `make k` makes it so. If the word has meant the same before, it means that again.
+give_sense : String -> (String -> List Term) -> (String -> List Thm) -> List Thm
+give_sense c told make =
+  let before = senses_of c
+  let fits (Sense k ths) =
+    let es = told k
+    length es == length ths && every (\(th, e) -> same_term (said th) e) (zip ths es)
+  match find fits before with
+    | Some (Sense _ ths as s) ->
+      tbl_set senses c (s :: filter (\o -> not (same o s)) before)
+      ths
+    | None ->
+      let k = if before == [] then c else str_concat [c, "·", str_int (length before + 1)]
+      let ths = make k
+      tbl_set senses c (Sense k ths :: before)
+      ths
+
+-- a word for a term
+name_for : String -> Term -> Thm
+name_for c t = head (give_sense c (\k -> [eq_term (Const k (type_of t)) t]) (\k -> [define k t]))
+
+-- a word for a function that is told by equations; in these it goes by the word itself
+equations_for : String -> HTy -> List Term -> List Thm
+equations_for f ty eqs =
+  let told k = map (said_of f k) eqs
+  give_sense f told (\k -> define_by k ty (told k))
+
+-- the same said of another constant
+said_of : String -> String -> Term -> Term
+said_of c k t = if str_eq c k then t else match t with
+  | Const d ty -> if str_eq c d then Const k ty else t
+  | App f x -> App (said_of c k f) (said_of c k x)
+  | Lam x ty b -> Lam x ty (said_of c k b)
+  | _ -> t
+
+-- a type made in these ways, unless it is there already
+made_by : String -> List String -> List (String, List HTy) -> Unit
+made_by name vars ways = match tbl_get shapes name with
+  | Some (s : Shape) when s.shape_vars == vars && s.makers == ways -> ()
+  | _ -> datatype name vars ways
+
+-- ---------------------------------------------------------------- finding types
+
+-- Unknown types are variables whose names begin with ?. What is known of them is kept in
+-- a table.
+meta_count = ref 0
+
+give_types : List (String, HTy) -> List Term -> Pre -> HTy -> Term
+give_types more known p want =
+  let found = tbl ()
+  let fresh () =
+    meta_count := !meta_count + 1
+    TyVar ("?" ^ str_int !meta_count)
+  let walk t = match t with
+    | TyVar a -> (match tbl_get found a with
+      | Some u -> walk u
+      | None -> t)
+    | _ -> t
+  let full t = match walk t with
+    | TyOp n ts -> TyOp n (map full ts)
+    | u -> u
+  let inside a t = match walk t with
+    | TyVar b -> str_eq a b
+    | TyOp _ ts -> exists (inside a) ts
+  let is_meta a = str_at a 0 == '?'
+  let bind_meta x t = if inside x t then False
+    else
+      tbl_set found x t
+      True
+  let join_types a b =
+    let a = walk a
+    let b = walk b
+    match (a, b) with
+      | (TyVar x, TyVar y) when str_eq x y -> True
+      | (TyVar x, _) when is_meta x -> bind_meta x b
+      | (_, TyVar y) when is_meta y -> bind_meta y a
+      | (TyOp n xs, TyOp m ys) -> str_eq n m && length xs == length ys && every (\(x, y) -> join_types x y) (zip xs ys)
+      | _ -> False
+  let instance t =
+    let s = map (\a -> (a, fresh ())) (ty_vars t [])
+    ty_subst s t
+  let names = ref (map (\v -> match v with
+    | Named x ty -> (x, ty)
+    | _ -> ("", bool_ty)) known)
+  let index x bound = match bound with
+    | [] -> None
+    | (y, ty) :: r -> if str_eq x y then Some (0, ty) else (match index x r with
+      | Some (i, t) -> Some (i + 1, t)
+      | None -> None)
+  let go bound p = match p with
+    | PName x -> (match index x bound with
+      | Some (i, ty) -> (Bound i, ty)
+      | None -> (match assoc x more with
+        | Some ty -> (Const x ty, ty)
+        | None ->
+          let k = if str_eq x "≠" then "=" else now_called x
+          (match tbl_get con_types k with
+          | Some g ->
+            let ty = instance g
+            (Const (if str_eq x "≠" then x else k) ty, ty)
+          | None -> (match assoc x !names with
+            | Some ty -> (Named x ty, ty)
+            | None ->
+              let ty = fresh ()
+              names := (x, ty) :: !names
+              (Named x ty, ty)))))
+    | PApp f a ->
+      let (f2, tf) = go bound f
+      let (a2, ta) = go bound a
+      let r = fresh ()
+      if not (join_types tf (fun_ty ta r)) then fail (str_concat ["the types do not fit: ", show_hty (full tf), " applied to ", show_hty (full ta)])
+      (App f2 a2, r)
+    | PLam x ann b ->
+      let ty = match ann with
+        | Some t -> t
+        | None -> fresh ()
+      let (b2, tb) = go ((x, ty) :: bound) b
+      (Lam x ty b2, fun_ty ty tb)
+    | PAs2 a t ->
+      let (a2, ta) = go bound a
+      if not (join_types ta t) then fail ("this does not have type " ^ show_hty t)
+      (a2, t)
+  let (t, ty) = go [] p
+  if not (join_types ty want) then fail (str_concat ["this has type ", show_hty (full ty), " but should have ", show_hty (full want)])
+  -- What is still unknown can be any type. Name these a, b, c and so on, but not like
+  -- the type variables that somebody has written.
+  let written = fold (\s ty -> ty_vars ty s) (fold (\s v -> ty_vars_in v s) (ty_vars want []) known) (types_written p ++ map snd more)
+  let count = ref 0
+  let another () =
+    let k = !count
+    count := k + 1
+    let l = chr ('a' + k % 26) ^ (if k < 26 then "" else str_int (k / 26))
+    if mem_str l written then another () else l
+  let settle t = match walk t with
+    | TyVar a when is_meta a ->
+      let l = another ()
+      tbl_set found a (TyVar l)
+      TyVar l
+    | TyOp n ts -> TyOp n (map settle ts)
+    | u -> u
+  let finish t = match t with
+    | Named x ty -> Named x (settle ty)
+    | Const "≠" ty -> Const "≠" (settle ty)
+    | Const c ty -> Const c (settle ty)
+    | App (App (Const "≠" ty) a) b -> App (Const "¬" (fun_ty bool_ty bool_ty)) (App (App (Const "=" (settle ty)) (finish a)) (finish b))
+    | App f a ->
+      let g = finish f
+      App g (finish a)
+    | Lam n ty b ->
+      let u = settle ty
+      Lam n u (finish b)
+    | _ -> t
+  finish t
+
+-- read a statement; `known` are free variables whose types are fixed already
+read_statement : List Term -> String -> Term
+read_statement known s = read_as [] known s bool_ty
+
+read_as : List (String, HTy) -> List Term -> String -> HTy -> Term
+read_as more known s want =
+  let w = { rest = cut_words s }
+  let p = read_pre w 1
+  if w.rest != [] then fail (str_concat ["unexpected ", peek_word w, " in ", s])
+  give_types more known p want
+
+-- a term of any type
+term_of : String -> Term
+term_of s =
+  meta_count := !meta_count + 1
+  read_as [] [] s (TyVar ("?" ^ str_int !meta_count))
+
+statement s = read_statement [] s
+
+-- ---------------------------------------------------------------- writing
+
+show_term : Term -> String
+show_term t = print_term [] 0 t
+
+num_of : Term -> Maybe Int
+num_of t =
+  let go t n = match t with
+    | Const "0" _ -> Some n
+    | App (Const "Suc" _) u -> go u (n + 1)
+    | _ -> None
+  go t 0
+
+list_of : Term -> Maybe (List Term)
+list_of t = match t with
+  | Const "[]" _ -> Some []
+  | App (App (Const "::" _) x) r -> (match list_of r with
+    | Some xs -> Some (x :: xs)
+    | None -> None)
+  | _ -> None
+
+print_term : List String -> Int -> Term -> String
+print_term bound p t = match t with
+  | Named x _ -> x
+  | Bound i -> if i < length bound then nth bound i else "?"
+  | Const k _ ->
+    let c = as_written k
+    if sign_of c == c && is_none (assoc c sign_table) then c else str_concat ["(", sign_of c, ")"]
+  | Lam _ _ _ -> print_binder "λ" bound p t
+  | App (Const "∀" _) (Lam _ _ _ as b) -> print_binder "∀" bound p b
+  | App (Const "∃" _) (Lam _ _ _ as b) -> print_binder "∃" bound p b
+  | App (Const "¬" _) (App (App (Const "=" ty) a) b) when not (says_bool ty) -> paren (p > 6) (str_concat [print_term bound 7 a, " ≠ ", print_term bound 7 b])
+  | App (Const "¬" _) a -> paren (p > 5) ("¬" ^ print_term bound 5 a)
+  | App (App (App (Const "if" _) c) a) b -> paren (p > 0) (str_concat ["if ", print_term bound 0 c, " then ", print_term bound 0 a, " else ", print_term bound 0 b])
+  | App (App (Const "," _) a) b -> str_concat ["(", print_term bound 0 a, ", ", print_term bound 0 b, ")"]
+  | App (App (Const k0 ty) a) b when not (is_none (assoc (sign_of (as_written k0)) sign_table)) ->
+    let w = sign_of (as_written k0)
+    let c = if str_eq w "=" && says_bool ty then "⇔" else w
+    (match (list_of t, assoc c sign_table) with
+    | (Some xs, _) -> str_concat ["[", join ", " (map (print_term bound 0) xs), "]"]
+    | (_, Some (k, right, _)) ->
+      let l = if right then k + 1 else k
+      let r = if right then k else k + 1
+      paren (p > k) (str_concat [print_term bound (if k == 6 || k == 1 then k + 1 else l) a, " ", c, " ", print_term bound r b])
+    | _ -> "?")
+  | App f a -> (match num_of t with
+    | Some n -> str_int n
+    | None -> paren (p > 11) (str_concat [print_term bound 11 f, " ", print_term bound 12 a]))
+
+says_bool ty = match ty with
+  | TyOp _ [a, _] -> a == bool_ty
+  | _ -> False
+
+print_binder : String -> List String -> Int -> Term -> String
+print_binder sign bound p t =
+  -- a name that nothing around or inside goes by
+  let inside = frees t []
+  let fresh x bound = if mem_str x bound || exists (\v -> match v with
+      | Named y _ -> str_eq x y
+      | _ -> False) inside then fresh (x ^ "'") bound else x
+  let go bound t names = match t with
+    | Lam x _ b ->
+      let y = fresh x bound
+      let bound2 = y :: bound
+      (match b with
+        | App (Const c _) (Lam _ _ _ as inner) when str_eq c sign -> go bound2 inner (y :: names)
+        | Lam _ _ _ when str_eq sign "λ" -> go bound2 b (y :: names)
+        | _ -> str_concat [sign, join " " (rev (y :: names)), ". ", print_term bound2 0 b])
+    | _ -> "?"
+  paren (p > 0) (go bound t [])
+
+show_thm : Thm -> String
+show_thm th = str_concat [if assumed th == [] then "" else join ", " (map show_term (assumed th)) ^ " ", "⊢ ", show_term (said th)]

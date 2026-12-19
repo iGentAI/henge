@@ -1,0 +1,584 @@
+-- The month: how light multiplies and divides.
+--
+-- Some instructions take a day for each bit of a word. While such long work is under way a
+-- mark travels through the month, one stone a day, and what the dawn would take away is left
+-- where it is. On the last day the mark comes out, and the result goes to its register. Here
+-- it is shown what becomes of the words in a day, what becomes of them in all the days
+-- together, and that this is the product, or the quotient and what remains.
+
+-- ---------------------------------------------------------------- one day of multiplying
+--
+-- A and X together hold a number of 64 bits. If the lowest bit of X is 1, B is added to A;
+-- then both move down by one place. What enters A above is the sign of the sum, for which A
+-- has no place of its own.
+
+summed_def =
+  plus_def
+  equation_of (name_for "summed" (term_of "λx a b. if x then plus a b F else a")) 3
+
+sum_sign_def =
+  place_defs
+  pairs_defs
+  carried_defs
+  equation_of (name_for "sum_sign" (term_of "λx a b. if x then (place 31 a ⊕ place 31 b) ⊕ carried (pairs a b) F else place 31 a")) 3
+
+-- on the last day, whose bit of X counts as less than nothing, B is taken away instead
+reduced_def =
+  if_defs
+  minus_def
+  equation_of (name_for "reduced" (term_of "λx a b. if x then minus a b else a")) 3
+
+diff_sign_def =
+  if_defs
+  not_defs
+  place_defs
+  xor_defs
+  at_least_def
+  equation_of (name_for "diff_sign" (term_of "λx a b. if x then (¬(place 31 a ⊕ place 31 b)) ⊕ at_least a b else place 31 a")) 3
+
+long_premises = "length (c rA) = 32 ⇒ length (c rB) = 32 ⇒ length (c rX) = 32 ⇒ c rG1 = zeros 32 ⇒ c rG2 = zeros 32 ⇒ ¬f fC1 ⇒ ¬f fC2 ⇒ ¬f fS ⇒ ¬f fT"
+
+not_empty = theorem "not_empty" "length l = Suc n ⇒ l ≠ []" [induction "l", rewrite size_laws, rewrite list_free]
+
+xor_other = tautology "(¬p) ⊕ p ⇔ T"
+
+xor_other_back = tautology "p ⊕ (¬p) ⇔ T"
+
+-- what is needed to work out a day of long work
+long_laws : List Thm
+long_laws = concat [
+  [not_empty, xor_other, xor_other_back, adder_works, minus_works, hand_copied, lone_copied, hand_flips, lone_flips, wheel_turns, compose_def, either_def, still_def, upd_idle, stands_def, place_first, plus_length, minus_length, length_rest, sum_back, sum_back_first],
+  upd_laws, seen_defs, tapped_defs, first_defs, rest_defs, append_defs, size_laws, pred_defs, order_laws, list_free, circle_free, flag_free]
+
+one_day_part = "“one day of long work”"
+
+multiply_works = theorem "multiply_works" (str_concat [long_premises, " ⇒ ¬place 29 (c rI) ⇒ ", one_day_part, " (stands c f s m) = stands (upd rA (rest (summed (first (c rX)) (c rA) (c rB)) ++ [sum_sign (first (c rX)) (c rA) (c rB)]) (upd rX (rest (c rX) ++ [first (summed (first (c rX)) (c rA) (c rB))]) (upd rG2 (if first (c rX) then carries (pairs (c rA) (c rB)) F else zeros 32) c))) (upd fC2 (first (c rX) ∧ carried (pairs (c rA) (c rB)) F) (upd fT (first (c rX)) f)) s m"]) [
+  unpack, rewrite [means "one day of long work", summed_def, sum_sign_def], split_on "first (c rX)", using long_laws, using long_laws]
+
+-- The last of these days: the bit of X is that of the sign, so B is taken away instead.
+multiply_ends = theorem "multiply_ends" (str_concat [long_premises, " ⇒ ¬place 29 (c rI) ⇒ ", last_step, " (stands c f s m) = stands (upd rA (rest (reduced (first (c rX)) (c rA) (c rB)) ++ [diff_sign (first (c rX)) (c rA) (c rB)]) (upd rX (rest (c rX) ++ [first (reduced (first (c rX)) (c rA) (c rB))]) (upd rG2 (if first (c rX) then carries (turned_over (pairs (c rA) (c rB))) T else zeros 32) c))) (upd fC2 (first (c rX) ∧ at_least (c rA) (c rB)) (upd fT (first (c rX)) f)) s m"]) [
+  unpack, rewrite [reduced_def, diff_sign_def], split_on "first (c rX)", using long_laws, using long_laws]
+
+-- what is done on the last day before the result goes to its register
+last_step : String
+last_step = match in_words (right_of (means "last day of long work")) with
+  | ("∘", [_, f]) -> str_concat ["(", show_term f, ")"]
+  | _ -> fail "last_step"
+
+-- ---------------------------------------------------------------- one day of dividing
+--
+-- A holds what remains so far, and X first the number to be divided, its highest bits going
+-- into A one after another; behind them the bits of the quotient come in. A is moved up by one
+-- place and takes the next bit. If B fits into it, B is taken away and the new bit is 1;
+-- otherwise it is given back, and the bit is 0. What is moved out of A above counts too: then B
+-- fits for certain.
+
+-- A, moved up, with the next bit
+moved_up_def =
+  taken_defs
+  equation_of (name_for "moved_up" (term_of "λx a. x :: taken 31 a")) 2
+
+-- does B fit?
+fits_def =
+  place_defs
+  or_defs
+  at_least_def
+  moved_up_def
+  equation_of (name_for "fits" (term_of "λx a b. place 31 a ∨ at_least (moved_up x a) b")) 3
+
+remains_def =
+  if_defs
+  plus_def
+  minus_def
+  fits_def
+  equation_of (name_for "remains" (term_of "λx a b. if fits x a b then minus (moved_up x a) b else plus (minus (moved_up x a) b) b F")) 3
+
+dropped_last = theorem "dropped_last" "∀l. length l = Suc n ⇒ dropped n l = [place n l]" [
+  induction "n", rewrite (concat [dropped_defs, [place_first]]), intro, induction "l", rewrite size_laws, rewrite (concat [size_laws, [length_none], first_defs]), unpack, using [],
+  intro, induction "l", rewrite size_laws, rewrite (concat [size_laws, dropped_defs, [place_next], rest_defs]), using []]
+
+again_rounds = theorem "again_rounds" (str_concat ["∀c f k ya yb yg. c rA = map fst ps ++ ya ⇒ c rB = map snd ps ++ yb ⇒ c rG1 = zeros (length ps) ++ yg ⇒ f fC1 = k ⇒ length ps + length ya = 32 ⇒ length ps + length yb = 32 ⇒ length ps + length yg = 32 ⇒ iter (length ps) (", body_of (means "A := A + B again"), ") (stands c f s m) = stands (upd rA (ya ++ sums ps k) (upd rB (yb ++ map snd ps) (upd rG1 (yg ++ carries ps k) c))) (upd fC1 (carried ps k) f) s m"]) [
+  induction "ps",
+  rewrite (concat [iter_defs, map_defs, zeros_defs, length_defs, append_defs, [append_nil], sums_defs, carries_defs, carried_defs]), unpack, using [upd_idle],
+  rewrite (concat [iter_defs, map_defs, zeros_defs, append_defs, size_laws, sums_defs, carries_defs, carried_defs]), unpack,
+  for_all_of ["fst p", "snd p", "k"] (using (concat [[append_assoc, either_def, sum_def, carry_def], action_laws, size_laws, append_defs]))]
+
+again_works = theorem "again_works" "length (c rA) = 32 ⇒ length (c rB) = 32 ⇒ c rG1 = zeros 32 ⇒ “A := A + B again” (stands c f s m) = stands (upd rA (plus (c rA) (c rB) (f fC1)) (upd rG1 (carries (pairs (c rA) (c rB)) (f fC1)) c)) (upd fC1 (carried (pairs (c rA) (c rB)) (f fC1)) f) s m"
+  (rewrite [means "A := A + B again", plus_def] :: whole_words again_rounds "c rA" "c rB" [("s", "s"), ("m", "m")] ["c", "f", "f fC1", "[]", "[]", "[]"])
+
+divide_works =
+  division_def
+  theorem "divide_works" (str_concat [long_premises, " ⇒ “one day of division” (stands c f s m) = stands (upd rA (remains (place 31 (c rX)) (c rA) (c rB)) (upd rX (fits (place 31 (c rX)) (c rA) (c rB) :: taken 31 (c rX)) (upd rG2 (carries (turned_over (pairs (moved_up (place 31 (c rX)) (c rA)) (c rB))) T) (upd rG1 (if fits (place 31 (c rX)) (c rA) (c rB) then zeros 32 else carries (pairs (minus (moved_up (place 31 (c rX)) (c rA)) (c rB)) (c rB)) F) c)))) (upd fC2 (at_least (moved_up (place 31 (c rX)) (c rA)) (c rB)) (upd fC1 (if fits (place 31 (c rX)) (c rA) (c rB) then F else carried (pairs (minus (moved_up (place 31 (c rX)) (c rA)) (c rB)) (c rB)) F) (upd fT (place 31 (c rA)) f))) s m"]) [
+    unpack, rewrite [means "one day of division", remains_def, fits_def, moved_up_def],
+    for_all_of ["place 31 (c rA)", "at_least (place 31 (c rX) :: taken 31 (c rA)) (c rB)"] (using (concat [[turn_steps, dropped_last, again_works, taken_length], long_laws]))]
+
+-- ---------------------------------------------------------------- light passes the month
+--
+-- The month is a row of 32 stones like those of a circle, but no hand closes it. Light that
+-- comes with a mark or without leaves it there; everything moves on by one stone, and what
+-- stood in the last comes out: by one way without a mark, by the other with it.
+
+snap_hand = theorem "snap_hand" "c x = h :: l ⇒ snap (Ring x 0) (Ring x 0) k (stands c f s m) = (h, stands (upd x (k :: l) c) f s m)" [
+  unpack, rewrite [snap_def, set_again], using (concat [[hand_set, stands_def, place_first], seen_defs, first_defs, rest_defs, pair_free])]
+
+month_pass_def =
+  thread_defs
+  hoop_defs
+  equation_of (name_for "month_pass" (term_of "λk v. snap (Ring rMonth 0) (Ring rMonth 0) (fst (thread (hoop 31 rMonth) k v)) (snd (thread (hoop 31 rMonth) k v))")) 2
+
+month_passes = theorem "month_passes" "passes w z l p0 p1 q0 q1 (thread (hoop 31 rMonth)) ⇒ passes w z l q0 q1 r0 r1 (snap (Ring rMonth 0) (Ring rMonth 0)) ⇒ passes w z l p0 p1 r0 r1 month_pass" [
+  rewrite [passes_def, month_pass_def], unpack,
+  spec_only 0 ["c", "v"], spec_only 1 ["fst (thread (hoop 31 rMonth) c v)", "snd (thread (hoop 31 rMonth) c v)"], further [], light_goes]
+
+month_moves = theorem "month_moves" "length (c rMonth) = 32 ⇒ month_pass k (stands c f s m) = (first (c rMonth), stands (upd rMonth (rest (c rMonth) ++ [k]) c) f s m)" [
+  unpack, forward [] list_split, opened, rewrite [month_pass_def],
+  recall [("zs", "rev r"), ("x", "rMonth"), ("g", "h"), ("f", "f"), ("s", "s"), ("m", "m")] hoop_threads,
+  spec_given (0 - 1) ["c", "k", "[]"], given_by (concat [[rev_rev, length_rev, append_nil], list_free]), further [], given_each [],
+  using (concat [[snap_hand, first_of_rest, upd_again, upd_def], first_defs, rest_defs, fst_defs, snd_defs, pair_free])]
+
+enter_marked = theorem "enter_marked" "passes w z l p0 p1 q0 q1 g ⇒ enters w z l p1 q0 q1 (g T)" [
+  rewrite [passes_def, enters_def], unpack, spec_given 0 ["T", "v", "r"], further [], given_each [], using []]
+
+-- ---------------------------------------------------------------- what is done only sometimes
+--
+-- To begin long work light leaves a mark in the month, and says that work is under way. That
+-- is only what it does if there was no mark about to come out, and no work under way before.
+
+does_when_def =
+  imp_defs
+  does_def
+  equation_of (name_for "does_when" (term_of "λw z l p q f (P : (Bit → Bool) → Bool). ∀v r. P v ⇒ calm l r ⇒ turns w z p (state v r) q (state (f v) r)")) 7
+
+when_after = theorem "when_after" "does w z l p q f ⇒ does_when w z l q e g P ⇒ does_when w z l p e (g ∘ f) (λv. P (f v))" [
+  rewrite [does_def, does_when_def, compose_def], unpack, spec_only 0 ["v"], spec_only 1 ["f v"], further [], light_goes]
+
+when_above = theorem "when_above" "does_when w z l p q f P ⇒ does_when w z (Suc l) p q f P" [
+  rewrite [does_when_def], unpack, have "calm l r" [given_by (calm_def :: less_laws), rewrite [calm_def], unpack, impossible []], further [], using []]
+
+when_first = theorem "when_first" "is_gate w (St (Quiet l i) 0) (St (Quiet l (Suc i)) 0) q x y ⇒ does_when w z l q (Into (St (Quiet l (Suc i)) 0) W) f P ⇒ does_when w z (Suc l) (Into (St (Quiet l i) 0) W) x f P" [
+  rewrite [does_when_def], unpack,
+  have "¬r l i" [given_by (calm_def :: less_laws), using []],
+  have "¬r l (Suc i)" [given_by (calm_def :: less_laws), using []],
+  by_law [("n", "state v r"), ("z", "z")] (quiet_single :: state_laws ++ name_laws) gate_one_in_by,
+  given_each [state_quiet],
+  by_law [("x", "T"), ("g", "i")] [] calm_still, spec_only 1 ["v"], further [],
+  by_law [("n", "state (f v) (set_quiet l i T r)"), ("z", "z")] (quiet_single :: set_quiet_def :: state_laws ++ name_laws) gate_one_out_by,
+  given_each [state_quiet, set_quiet_back],
+  forward [] turns_on, forward [] turns_on, using []]
+
+when_second = theorem "when_second" "is_gate w (St (Quiet l i) 0) (St (Quiet l (Suc i)) 0) q x y ⇒ does_when w z l q (Into (St (Quiet l (Suc i)) 0) W) f P ⇒ does_when w z (Suc l) (Into (St (Quiet l i) 0) S) y f P" [
+  rewrite [does_when_def], unpack,
+  have "¬r l i" [given_by (calm_def :: less_laws), using []],
+  have "¬r l (Suc i)" [given_by (calm_def :: less_laws), using []],
+  by_law [("n", "state v r"), ("z", "z")] (quiet_single :: state_laws ++ name_laws) gate_other_in_by,
+  given_each [state_quiet],
+  by_law [("x", "T"), ("g", "Suc i")] [] calm_still, spec_only 1 ["v"], further [],
+  by_law [("n", "state (f v) (set_quiet l (Suc i) T r)"), ("z", "z")] (quiet_single :: set_quiet_def :: state_laws ++ name_laws) gate_other_out_by,
+  given_each [state_quiet, set_quiet_back],
+  forward [] turns_on, forward [] turns_on, using []]
+
+when_now = theorem "when_now" "does_when w z l p q f P ⇒ P v ⇒ turns w z p (state v hush) q (state (f v) hush)" [
+  rewrite [does_when_def], unpack, spec_given 0 ["v", "hush"], given_by [calm_hush], using []]
+
+-- a mark goes into the month; without one light comes to where a bit is asked, and turns it
+month_begins =
+  flip_def
+  theorem "month_begins" "passes w z l p0 p1 (Into (St (Kept b) i) W) q1 g ⇒ asks w z b i x y ⇒ does w z l x q (flip b) ⇒ does_when w z l p1 q (λv. flip b (snd (g T v))) (λv. ¬fst (g T v) ∧ ¬snd (g T v) b)" [
+    rewrite [passes_def, does_when_def, does_def], unpack, spec_only 0 ["T", "v"], spec_only 2 ["snd (g T v)"],
+    by_law [("v", "snd (g T v)"), ("r", "r")] [] bit_asked, further [], given_each [], light_goes]
+
+-- ---------------------------------------------------------------- the reader learns to do this
+
+r_month = ready "month_passes" month_passes
+r_enter_marked = ready "enter_marked" enter_marked
+r_when_after = ready "when_after" when_after
+r_when_above = ready "when_above" when_above
+r_when_first = ready "when_first" when_first
+r_when_second = ready "when_second" when_second
+r_when_now = ready "when_now" when_now
+r_month_begins = ready "month_begins" month_begins
+
+-- the stones of the month, in the order in which light meets them
+month_cells : Unit -> List Int
+month_cells () = match find (\(name, _, _) -> str_eq name "month") the_plan.works.net.rows with
+  | Some (_, _, cells) -> cells
+  | None -> fail "there is no month"
+
+-- the way through the month, and the two ways out: without a mark, and with one
+through_month : Int -> (Thm, Int, Int)
+through_month l =
+  let r = reading ()
+  let cells = month_cells ()
+  let hand = the_plan.p_circle.hand
+  let c = { the_plan.p_circle with circle_name = "month", cells = array_of 0 (take 31 cells), faces = 1, taps = array 32 hand }
+  let first = head cells
+  let (th, q0, q1) = through_hoop r False c (con "rMonth") l 0 (way_of r first 'p') (way_of r first 'q')
+  let (at_last, e0, e1) = through_cell r False (last cells) l None q0 q1
+  (by_ready r_month [] [th, at_last], e0, e1)
+
+calm_at l = inst [(Named "l" num_ty, num l)] calm_hush
+
+-- Light comes to the month at port p, when the bits are as v says.
+pass_month : Conv -> Int -> Term -> (Int, Term, Thm)
+pass_month plain p v =
+  let r = reading ()
+  let (th, q0, q1) = through_month 0
+  let enters = by_ready (if p == way_of r (p >> 2) 'q' then r_enter_marked else r_enter_plain) [] [th]
+  let moved = by_ready_given r_enters_now [("v", v), ("r", con "hush")] [enters, calm_at 0]
+  match plain (said moved) with
+    | None -> fail "pass_month"
+    | Some e -> (match spread (right_of e) with
+      | (_, [_, _, _, _, q, App (App _ v2) _]) ->
+        let out = if same_term q (spot_at r q0) then q0 else if same_term q (spot_at r q1) then q1 else fail ("it cannot be told whether the mark comes out:  " ^ show_term q)
+        (out, v2, eq_mp e moved)
+      | _ -> fail ("pass_month:  " ^ show_term (right_of e)))
+
+long_section : Unit -> Section
+long_section () =
+  let all = ref []
+  itbl_iter (\_ l -> all := l ++ !all) (reading ()).sections
+  match find (\(s : Section) -> str_eq s.section_name "start long work") !all with
+    | Some s -> s
+    | None -> fail "nothing begins long work"
+
+-- the gate whose ways in port p is one of, or -1
+gate_of : Reader -> Int -> Int
+gate_of (r : Reader) p =
+  let b = if p < 0 then 0 else r.base_of.[p >> 2]
+  if p >= 0 && r.kind_of.[b] == gate_kind && p >> 2 == b then b else 0 - 1
+
+-- does light that comes into the gate at b begin long work?
+begins_long : Int -> Bool
+begins_long b =
+  let r = reading ()
+  let q = r.lead.[way_of r b 'q']
+  q == (long_section ()).comes_in || (gate_of r q >= 0 && begins_long (gate_of r q))
+
+-- What light does behind the gate at b, up to its return: begin long work, if it can.
+long_behind : Int -> Thm
+long_behind b =
+  let r = reading ()
+  let q = r.lead.[way_of r b 'q']
+  let raise_to l (th, from) = if from == l then th else raise_to l (by_ready r_when_above [] [th], from + 1)
+  if q == (long_section ()).comes_in then raise_to r.gate_level.[b] (long_itself ())
+  else raise_to r.gate_level.[b] (long_through q)
+
+-- the same through the gate into which port p leads, with its level
+long_through : Int -> (Thm, Int)
+long_through p =
+  let r = reading ()
+  let b = gate_of r p
+  (by_ready (if p == way_of r b 'a' then r_when_first else r_when_second) [] [r.wired.[b], long_behind b], r.gate_level.[b] + 1)
+
+-- The part itself: the operands are fetched, A and X change places, and a mark goes into the
+-- month.
+long_itself : Unit -> (Thm, Int)
+long_itself () =
+  let r = reading ()
+  let s = long_section ()
+  let l = level_between r s.comes_in s.follows
+  let (operands, p) = step_on r s.comes_in l
+  let (change, first) = step_on r p l
+  let (through, q0, _) = through_month l
+  if first != way_of r (head (month_cells ())) 'q' then fail "the mark does not go into the month"
+  let b = q0 >> 2
+  let (turned, e) = step_on r r.lead.[way_of r b 'a'] l
+  if e != s.follows then fail "long work begins otherwise"
+  (by_ready r_when_after [] [operands, by_ready r_when_after [] [change, by_ready r_month_begins [] [through, asks_at r b, turned]]], l)
+
+-- at port p, if the bits are as v says
+long_begun : Conv -> Int -> Term -> (Thm, Term)
+long_begun plain p v =
+  let (th, _) = long_through p
+  match said th with
+    | App (App _ f) when_so -> (match plain (App when_so v) with
+      | Some e when same_term (right_of e) tru -> (by_ready_given r_when_now [("v", v)] [th, from_true e], f)
+      | Some e -> fail ("long work cannot begin:  " ^ show_term (right_of e))
+      | None -> fail "long work cannot begin")
+    | _ -> fail "long_begun"
+
+-- ---------------------------------------------------------------- the first day
+
+change_A_X = theorem "change_A_X" "length (c rA) = 32 ⇒ length (c rX) = 32 ⇒ iter 32 ((((wheel rX ∘ wheel rA) ∘ copy (Ring rA 0) (Ring rX 0)) ∘ copy (Ring rX 0) (Ring rA 0)) ∘ copy (Ring rA 0) (Ring rX 0)) (stands c f s m) = stands (upd rA (c rX) (upd rX (c rA) c)) f s m" [
+  unpack, using two_laws]
+
+first_of_zeros = theorem "first_of_zeros" "¬first (zeros n)" [induction "n", rewrite (zeros_defs ++ first_defs), rewrite (zeros_defs ++ first_defs)]
+
+rest_of_zeros = theorem "rest_of_zeros" "rest (zeros (Suc n)) = zeros n" [rewrite (zeros_defs ++ rest_defs)]
+
+-- the laws by which the days of long work are worked out
+long_day_laws : List Thm
+long_day_laws = concat [[month_moves, change_A_X, first_of_zeros, rest_of_zeros, hand_flips, lone_flips], fst_defs, snd_defs, day_laws]
+
+long_first_day : List Bool -> (Int, Term, Thm)
+long_first_day op =
+  let bit k b = str_concat [if b then "" else "¬", "place ", str_int (31 - k), " i"]
+  let facts = map (\s -> assume (read_statement day_names s)) (morning ++ ["c rMonth = zeros 32"] ++ mapi bit op)
+  to_the_end (reading ()) (simplify (laws (facts ++ long_day_laws))) the_plan.works.ray_to.[0 - 1 - the_plan.heel] the_state
+
+-- ---------------------------------------------------------------- nights in the month
+
+-- What is so at night while long work is under way: as at any night, but P has gone on
+-- already; the instruction i, the words a, b and x stay in their circles; and l stands in the
+-- month.
+month_night_def =
+  circle_shape
+  list_shape
+  flag_shape
+  and_defs
+  length_defs
+  zeros_defs
+  all_def
+  equation_of (name_for "month_night" (term_of (str_concat ["λ(c : Circle → List Bool) (f : Flag → Bool) (s : Circle → List Bool) (m : Circle → List Bool → List Bool) p g u i a b x l. ",
+    join " ∧ " (["c rP = p", "length p = 32", "c rR = [F]", "c rM = [F]", "s rR = zeros 4", "s rM = zeros 24", "m rR = g", "m rM = u", "(∀q. length (g q) = 32)", "(∀q. length (u q) = 32)", "c rMonth = l", "length l = 32", "f fBusy"]
+      ++ concat_map (\(x, v) -> [str_concat ["c ", x, " = ", v], str_concat ["length ", v, " = 32"]]) [("rI", "i"), ("rA", "a"), ("rB", "b"), ("rX", "x")]
+      ++ map (\x -> str_concat ["length (c ", x, ") = 32"]) lesser_scraps)]))) 12
+
+-- what dawn takes away even then
+lesser_scraps = ["rK", "rG1", "rG2", "rG3"]
+
+swept_def =
+  circle_shape
+  list_shape
+  flag_shape
+  and_defs
+  zeros_defs
+  not_defs
+  equation_of (name_for "swept" (term_of (str_concat ["λ(c : Circle → List Bool) (f : Flag → Bool). ",
+    join " ∧ " (map (\x -> str_concat ["c ", x, " = zeros 32"]) lesser_scraps ++ map (\x -> "¬f " ^ x) lone_scraps)]))) 2
+
+-- Rays that are turned away: their photons come and go, and nothing has changed.
+away_law : String -> Int -> Int -> Thm
+away_law name ray many =
+  let p = ray_port ray
+  let spot = show_term (spot_at (reading ()) p)
+  theorem name (str_concat ["henge w z o ⇒ f fBusy ⇒ shines ", if many > 1 then str_concat ["(copies ", str_int many, " (", spot, "))"] else str_concat ["[", spot, "]"], " w z o (stands c f s m) (stands c f s m)"]) [
+    unpack, known (photon_goes p ["f fBusy"]), if many > 1 then by_law [("n", str_int many)] [] train_idles else forward [] shines_one, using []]
+
+-- the rays of dawn while long work is under way
+month_rays : List Dawn_ray
+month_rays =
+  let w = the_plan.works.net
+  map (\((ray, many), (d : Dawn_ray)) -> if not (may_be_turned_away ray) then d
+    else { d with clears = "", ray_law = away_law (str_concat ["ray of ", vec_get w.ray_names ray, " turned away"]) ray many }) (zip the_plan.dawn dawn_rays)
+
+month_dawn_followed : (Thm, Term, Term)
+month_dawn_followed = follow_rays (concat [[given_so "f fBusy"], concat_map night_facts lesser_scraps, upd_laws, circle_free, flag_free]) month_rays
+
+month_dawn = theorem "month_dawn" "henge w z o ⇒ month_night c f s m p g u i a b x l ⇒ (∃c' f'. shines dawn w z o (stands c f s m) (stands c' f' s m) ∧ month_night c' f' s m p g u i a b x l ∧ swept c' f')" [
+  unpack, given_by [month_night_def], opened, name_words lesser_scraps,
+  by_dawn month_dawn_followed, split_goal, using [dawn_def], using (concat [[month_night_def, swept_def], upd_laws, size_laws, zeros_defs, list_free, circle_free, flag_free])]
+
+-- ---------------------------------------------------------------- days in the month
+
+-- What X and A hold, as a pair, after one day of multiplying by b; after the last; and after
+-- one day of dividing by b.
+multiply_step_def =
+  append_defs
+  summed_def
+  sum_sign_def
+  equation_of (name_for "multiply_step" (term_of "λb p. (rest (fst p) ++ [first (summed (first (fst p)) (snd p) b)], rest (summed (first (fst p)) (snd p) b) ++ [sum_sign (first (fst p)) (snd p) b])")) 2
+
+multiply_end_def =
+  append_defs
+  rest_defs
+  first_defs
+  reduced_def
+  diff_sign_def
+  equation_of (name_for "multiply_end" (term_of "λb p. (rest (fst p) ++ [first (reduced (first (fst p)) (snd p) b)], rest (reduced (first (fst p)) (snd p) b) ++ [diff_sign (first (fst p)) (snd p) b])")) 2
+
+divide_step_def =
+  place_defs
+  fits_def
+  remains_def
+  equation_of (name_for "divide_step" (term_of "λb p. (fits (place 31 (fst p)) (snd p) b :: taken 31 (fst p), remains (place 31 (fst p)) (snd p) b)")) 2
+
+-- which of these it is, the instruction says by its bit 29
+day_step_def =
+  place_defs
+  multiply_step_def
+  divide_step_def
+  equation_of (name_for "day_step" (term_of "λi b p. if place 29 i then divide_step b p else multiply_step b p")) 3
+
+day_end_def =
+  if_defs
+  place_defs
+  multiply_end_def
+  divide_step_def
+  equation_of (name_for "day_end" (term_of "λi b p. if place 29 i then divide_step b p else multiply_end b p")) 3
+
+-- What becomes of a word a and an empty one in 31 days and the last: the product of a and b,
+-- its lower word first; and the quotient and what remains.
+product_def =
+  iter_defs
+  zeros_defs
+  multiply_step_def
+  multiply_end_def
+  equation_of (name_for "product" (term_of "λa b. multiply_end b (iter 31 (multiply_step b) (a, zeros 32))")) 2
+
+division_def =
+  iter_defs
+  zeros_defs
+  divide_step_def
+  equation_of (name_for "division" (term_of "λa b. divide_step b (iter 31 (divide_step b) (a, zeros 32))")) 2
+
+step_defs = [multiply_step_def, multiply_end_def, divide_step_def, day_step_def, day_end_def]
+
+month_names : List Term
+month_names = day_names ++ [Named "a" (list_ty bool_ty), Named "b" (list_ty bool_ty), Named "x" (list_ty bool_ty), Named "l" (list_ty bool_ty)]
+
+-- what is known on such a morning; `marked`: does the mark come out today?
+month_morning : Bool -> List String
+month_morning marked = [
+  "c rP = p", "length p = 32", "c rR = [F]", "c rM = [F]", "s rR = zeros 4", "s rM = zeros 24", "m rR = g", "m rM = u",
+  "∀q. length (g q) = 32", "∀q. length (u q) = 32", "f fBusy", "length l = 31", if marked then "c rMonth = T :: l" else "c rMonth = F :: l",
+  "c rI = i", "length i = 32", "c rA = a", "length a = 32", "c rB = b", "length b = 32", "c rX = x", "length x = 32"]
+  ++ map (\x -> str_concat ["c ", x, " = zeros 32"]) lesser_scraps ++ map (\x -> "¬f " ^ x) lone_scraps
+
+moved_up_length = theorem "moved_up_length" "length (moved_up x a) = 32" [rewrite (concat [[moved_up_def, taken_length], size_laws])]
+
+remains_length = theorem "remains_length" "length a = 32 ⇒ length (remains x a b) = 32" [
+  rewrite [remains_def, moved_up_def], unpack, split_on "fits x a b", using (concat [[minus_length, plus_length, taken_length], size_laws]), using (concat [[minus_length, plus_length, taken_length], size_laws])]
+
+-- If bit 29 of the instruction is 1, all this is a division.
+long_divides =
+  division_def
+  theorem "long_divides" "place 29 (c rI) ⇒ “one day of long work” (stands c f s m) = “one day of division” (stands c f s m)" [
+    unpack, rewrite [means "one day of long work"], using (concat [[either_def, stands_def], seen_defs, tapped_defs, order_laws])]
+
+last_divides =
+  division_def
+  theorem "last_divides" (str_concat ["place 29 (c rI) ⇒ ", last_step, " (stands c f s m) = “one day of division” (stands c f s m)"]) [
+    unpack, using (concat [[either_def, stands_def], seen_defs, tapped_defs, order_laws])]
+
+-- and bit 27 tells in which register the result is
+result_goes = theorem "result_goes" "either (Tap rI 27) “R[d] := A unless d = 0” “R[d] := X unless d = 0” (stands c f s m) = (if place 27 (c rI) then “R[d] := A unless d = 0” (stands c f s m) else “R[d] := X unless d = 0” (stands c f s m))" [
+  rewrite (concat [[either_def, stands_def], seen_defs, tapped_defs, order_laws])]
+
+month_day_laws : List Thm
+month_day_laws = concat [[multiply_works, multiply_ends, divide_works, long_divides, last_divides, result_goes, means "last day of long work", remains_length, length_rest, summed_def, reduced_def], pred_defs, first_defs, rest_defs, long_day_laws]
+
+-- a day in the month: does the mark come out? is it a division? does the result lie in A?
+month_day : Bool -> Bool -> Bool -> (Int, Term, Thm)
+month_day marked dividing high =
+  let facts = map (\s -> assume (read_statement month_names s)) (month_morning marked ++ [if dividing then "place 29 i" else "¬place 29 i"] ++ (if not marked then [] else [if high then "place 27 i" else "¬place 27 i"]))
+  to_the_end (reading ()) (simplify (laws (facts ++ month_day_laws))) the_plan.works.ray_to.[0 - 1 - the_plan.heel] the_state
+
+zeros_next = theorem "zeros_next" "zeros n ++ [F] = zeros (Suc n)" [rewrite (zeros_more :: zeros_defs)]
+
+-- to see that the evening of a day in the month is as it should be
+month_evening_laws : List Thm
+month_evening_laws = concat [[month_night_def, remains_length, moved_up_length, length_rest, summed_def, reduced_def, zeros_next], step_defs, fst_defs, snd_defs, pred_defs, first_defs, rest_defs, evening_laws]
+
+-- The day whose case is given, as in `its_day`; `marked`: the mark comes out.
+in_the_month : Bool -> Tactic
+in_the_month marked (Goal given t as g) =
+  let holds s = exists (\th -> same_term (said th) (read_statement month_names s)) given
+  let (_, v, th) = month_day marked (holds "place 29 i") (holds "place 27 i")
+  match spread v with
+    | (_, [c, f, _, m]) ->
+      let goes_so = and_then (known th) (and_then (forward (gone_def :: order_laws) goes_by) (and_then (witness_term c) (witness_term f)))
+      let so = and_then split_goal (perhaps (and_then (rewrite [heel_def]) as_given))
+      and_then (if marked then and_then goes_so (witness_term m) else goes_so) (and_then so (using month_evening_laws)) g
+    | _ -> fail "in_the_month"
+
+month_goes_on = theorem "month_goes_on" "henge w z o ⇒ month_night c f s m p g u i a b x (F :: l) ⇒ swept c f ⇒ (∃c' f'. goes w z o heel (stands c f s m) (stands c' f' s m) ∧ month_night c' f' s m p g u i (snd (day_step i b (x, a))) b (fst (day_step i b (x, a))) (l ++ [F]))" [
+  unpack, given_by (concat [[month_night_def, swept_def], size_laws]), opened, for_all_of ["place 29 i"] (in_the_month False)]
+
+month_ends = theorem "month_ends" "henge w z o ⇒ month_night c f s m p g u i a b x (T :: l) ⇒ swept c f ⇒ l = zeros 31 ⇒ (∃c' f' m'. goes w z o heel (stands c f s m) (stands c' f' s m') ∧ night c' f' s m' p (stored (cut 4 23 i) (if place 27 i then snd (day_end i b (x, a)) else fst (day_end i b (x, a))) g) u)" [
+  unpack, given_by (concat [[month_night_def, swept_def], size_laws]), opened, for_all_of ["place 29 i", "place 27 i"] (in_the_month True)]
+
+-- ---------------------------------------------------------------- how long work begins
+
+takes_long_def =
+  or_defs
+  op_codes
+  equation_of (name_for "takes_long" (term_of "λop. op = MUL ∨ op = MULH ∨ op = DIV ∨ op = REM")) 1
+
+-- the operation whose bits are given
+op_given : List Thm -> Int
+op_given given =
+  let holds k = if exists (\th -> same_term (said th) (read_statement day_names (str_concat ["place ", str_int k, " i"]))) given then 1 else 0
+  fold (\n k -> 2 * n + holds k) 0 [31, 30, 29, 28, 27]
+
+-- to see that an operation is not of the kind that is spoken of
+bit_laws_of_set : List Thm
+bit_laws_of_set = concat [takes_long_def :: set_laws, [code_bits], list_free, first_defs, rest_defs]
+
+first_in_month : Tactic
+first_in_month (Goal given t as g) =
+  let op = op_given given
+  if op < 2 || op > 5 then impossible bit_laws_of_set g
+  else
+    let (_, v, th) = long_first_day (op_bits op)
+    match spread v with
+      | (_, [c, f, _, _]) ->
+        let so = and_then split_goal (perhaps (and_then (rewrite [heel_def]) as_given))
+        and_then (known th) (and_then (forward (gone_def :: order_laws) goes_by) (and_then (witness_term c) (and_then (witness_term f) (and_then so (using month_evening_laws))))) g
+      | _ -> fail "first_in_month"
+
+five_bits = ["place 31 i", "place 30 i", "place 29 i", "place 28 i", "place 27 i"]
+
+month_is_begun = theorem "month_is_begun" "henge w z o ⇒ beyond w z o ⇒ night c f s m p g u ⇒ clean c f ⇒ u (cut 24 0 p) = i ⇒ takes_long (op_of i) ⇒ (∃c' f'. goes w z o heel (stands c f s m) (stands c' f' s m) ∧ month_night c' f' s m (bumped p T) g u i (zeros 32) (b_of i g) (a_of i g) (zeros 31 ++ [T]))" [
+  unpack, given_by [night_def, clean_def], opened,
+  have "length i = 32" [spec_that "∀q. length (u q) = 32" ["cut 24 0 p"], given_each [], using []],
+  for_all_of five_bits first_in_month]
+
+-- ---------------------------------------------------------------- whole days, and all of them
+
+month_first_day = theorem "month_first_day" "henge w z o ⇒ beyond w z o ⇒ night c f s m p g u ⇒ u (cut 24 0 p) = i ⇒ takes_long (op_of i) ⇒ (∃c' f'. shines a_day w z o (stands c f s m) (stands c' f' s m) ∧ month_night c' f' s m (bumped p T) g u i (zeros 32) (b_of i g) (a_of i g) (zeros 31 ++ [T]))" [
+  unpack, forward [] dawn_cleans, opened, forward [] month_is_begun, opened,
+  forward [] shines_one, forward [] shines_then, witness "c''", witness "f''", rewrite [a_day_def], using []]
+
+month_middle_day = theorem "month_middle_day" "henge w z o ⇒ month_night c f s m p g u i a b x (F :: l) ⇒ (∃c' f'. shines a_day w z o (stands c f s m) (stands c' f' s m) ∧ month_night c' f' s m p g u i (snd (day_step i b (x, a))) b (fst (day_step i b (x, a))) (l ++ [F]))" [
+  unpack, forward [] month_dawn, opened, forward [] month_goes_on, opened,
+  forward [] shines_one, forward [] shines_then, witness "c''", witness "f''", rewrite [a_day_def], using []]
+
+month_last_day = theorem "month_last_day" "henge w z o ⇒ month_night c f s m p g u i a b x (T :: l) ⇒ l = zeros 31 ⇒ (∃c' f' m'. shines a_day w z o (stands c f s m) (stands c' f' s m') ∧ night c' f' s m' p (stored (cut 4 23 i) (if place 27 i then snd (day_end i b (x, a)) else fst (day_end i b (x, a))) g) u)" [
+  unpack, forward [] month_dawn, opened, forward [] month_ends, opened,
+  forward [] shines_one, forward [] shines_then, witness "c''", witness "f''", witness "m'", rewrite [a_day_def], using []]
+
+repeated_defs =
+  num_shape
+  append_defs
+  recursive "repeated" "Num → List a → List a" ["repeated 0 d = []", "repeated (Suc n) d = d ++ repeated n d"]
+
+pair_whole = theorem "pair_whole" "(fst p, snd p) = p" [induction "p", rewrite (fst_defs ++ snd_defs)]
+
+-- as long as the mark has n stones before it
+month_middle = theorem "month_middle" "henge w z o ⇒ (∀c f a x l. month_night c f s m p g u i a b x (zeros n ++ (T :: l)) ⇒ (∃c' f'. shines (repeated n a_day) w z o (stands c f s m) (stands c' f' s m) ∧ month_night c' f' s m p g u i (snd (iter n (day_step i b) (x, a))) b (fst (iter n (day_step i b) (x, a))) (T :: (l ++ zeros n))))" [
+  intro, induction "n",
+  rewrite (concat [repeated_defs, zeros_defs, append_defs, iter_defs, shine_defs, fst_defs, snd_defs, [append_nil]]), unpack, witness "c", witness "f", using [],
+  rewrite (concat [repeated_defs, zeros_defs, append_defs, iter_defs]), unpack,
+  forward [] month_middle_day, opened, given_by (append_assoc :: append_defs),
+  spec_given 1 ["c'", "f'", "snd (day_step i b (x, a))", "fst (day_step i b (x, a))", "l ++ [F]"], further [], opened,
+  given_by (concat [[append_assoc, pair_whole], append_defs]), forward [] shines_then, witness "c''", witness "f''", using []]
+
+repeated_turn = theorem "repeated_turn" "repeated n d ++ d = d ++ repeated n d" [induction "n", rewrite (append_nil :: repeated_defs ++ append_defs), using (append_assoc :: repeated_defs)]
+
+days_of_month = theorem "days_of_month" "repeated (Suc (Suc n)) d = d ++ (repeated n d ++ d)" [rewrite (repeated_turn :: repeated_defs)]
+
+dividing_steps =
+  place_defs
+  theorem "dividing_steps" "place 29 i ⇒ day_step i b = divide_step b" [unpack, pointwise, using [day_step_def]]
+
+multiplying_steps =
+  place_defs
+  theorem "multiplying_steps" "¬place 29 i ⇒ day_step i b = multiply_step b" [unpack, pointwise, using [day_step_def]]
+
+-- what long instructions do, as the instruction set says
+long_is_so =
+  bumped_defs
+  stored_def
+  theorem "long_is_so" "takes_long (op_of i) ⇒ next_p i p g = bumped p T ∧ next_u i g u = u ∧ next_g i p g u = stored (cut 4 23 i) (if place 27 i then snd (day_end i (b_of i g) (iter 31 (day_step i (b_of i g)) (a_of i g, zeros 32))) else fst (day_end i (b_of i g) (iter 31 (day_step i (b_of i g)) (a_of i g, zeros 32)))) g" [
+    unpack, for_all_of five_bits (or_else (closing (using (concat [[dividing_steps, multiplying_steps, day_end_def, next_p_def, next_g_def, next_u_def, computes_def, product_def, division_def, code_bits], op_codes, [op_of_def], list_free]))) (impossible bit_laws_of_set))]
+
+-- From a night before such an instruction to the night after it: 33 days.
+month_works = theorem "month_works" "henge w z o ⇒ beyond w z o ⇒ night c f s m p g u ⇒ u (cut 24 0 p) = i ⇒ takes_long (op_of i) ⇒ (∃c' f' m'. shines (repeated 33 a_day) w z o (stands c f s m) (stands c' f' s m') ∧ night c' f' s m' (next_p i p g) (next_g i p g u) (next_u i g u))" [
+  unpack, forward [] month_first_day, opened,
+  by_law [("n", "31"), ("i", "i"), ("b", "b_of i g")] [] month_middle, opened, given_by append_defs,
+  forward [] month_last_day, opened, given_by [pair_whole],
+  forward [] shines_then, recall [("n", "31"), ("d", "a_day")] days_of_month,
+  have "shines (a_day ++ (repeated 31 a_day ++ a_day)) w z o (stands c f s m) (stands c''' f''' s m')" [
+    by_law [("xs", "a_day"), ("ys", "repeated 31 a_day ++ a_day"), ("u", "stands c' f' s m")] [] shines_then, as_given],
+  forward [] long_is_so, opened, witness "c'''", witness "f'''", witness "m'", using []]

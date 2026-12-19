@@ -1,0 +1,54 @@
+-- Sound: stones that ring.
+--
+-- The bluestones of the real henge ring when they are struck. A struck bar sounds with a
+-- few tones that are not whole multiples of each other, and the higher ones die away
+-- sooner; so each note here is a sum of three such tones.
+
+samples_a_second = 22050
+
+-- whether things may be heard
+audible = ref True
+
+-- have an array of samples (-32768 to 32767) played now
+play : Array Int -> Unit
+play a = if !audible && not !stillness then ask ask_sound (addr a + 1) (len a) samples_a_second
+
+-- Add one dying tone to a. A tone is made by turning a hand by the same angle for every
+-- sample: `s` is its height. The frequency is in 1/16 Hertz.
+add_tone : Array Int -> Int -> Int -> Int -> Unit
+add_tone a freq loud life =
+  let n = len a
+  let step = freq * 4096 / samples_a_second
+  let p = addr a + 1
+  let go i phase level = if i < n && level > 40 then
+      poke (p + i) (peek (p + i) + mulq (sine (phase >> 8)) level)
+      -- the level falls by the same part in equal times
+      go (i + 1) ((phase + (step << 8)) .&. 0xffffff) (if i .&. 63 == 0 then level - level * 64 / life else level)
+  go 0 0 loud
+
+-- a struck stone of this pitch
+struck_stone : Int -> Array Int
+struck_stone freq =
+  let a = words (samples_a_second * 6 / 10)
+  add_tone a freq 9000 5200
+  add_tone a (freq * 276 / 100) 4200 2200
+  add_tone a (freq * 540 / 100) 2200 900
+  a
+
+-- Notes of a scale of five tones, from low to high, each made when first needed.
+scale : Array Int
+scale = array_of 0 [2093, 2349, 2637, 3136, 3520, 4186, 4699, 5274, 6272, 7040, 8372, 9397, 10548, 12544, 14080, 16744]
+
+notes : Array (Array Int)
+notes = array 16 (words 0)
+
+-- for when the way stones sound was changed
+forget_notes : Unit -> Unit
+forget_notes () = for i = 0 to 15 do notes.[i] <- words 0
+
+ring_note : Int -> Unit
+ring_note k =
+  let k = clamp 0 15 k
+  if !audible && not !stillness then
+    if len notes.[k] == 0 then notes.[k] <- struck_stone scale.[k]
+    play notes.[k]

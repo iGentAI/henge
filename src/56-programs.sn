@@ -1,0 +1,1007 @@
+-- Programs: what the code in the memory does.
+--
+-- The heel stone says that light does what the instruction set says, whatever the program. Here
+-- programs are looked at: those that the compiler of this world has written. Their words are
+-- read from the memory and followed from instruction to instruction, whatever the registers
+-- hold, and so it is found out what they leave there. What a function means is taken from its
+-- text. Where both agree, it has been proved of this function that its code does what its
+-- source says; and for that nobody needs to trust the compiler.
+
+-- ---------------------------------------------------------------- from here to there
+
+-- some number of instructions lead from p, g and u to p', g' and u'
+reaches_def =
+  runs_defs
+  exists_def
+  equation_of (name_for "reaches" (term_of "λp g u p' g' u'. ∃n. runs n p g u p' g' u'")) 6
+
+runs_on = theorem "runs_on" "∀p g u. runs m p g u q h v ⇒ runs n q h v p' g' u' ⇒ runs (m + n) p g u p' g' u'" [
+  induction "m", rewrite (runs_defs ++ add_defs), unpack, given_each [], using [],
+  rewrite (runs_defs ++ add_defs), unpack, further [], using []]
+
+reaches_on = theorem "reaches_on" "reaches p g u q h v ⇒ reaches q h v p' g' u' ⇒ reaches p g u p' g' u'" [
+  rewrite [reaches_def], unpack, forward [] runs_on, witness "n + n'", using []]
+
+reaches_here = theorem "reaches_here" "reaches p g u p g u" [rewrite [reaches_def], witness "0", rewrite runs_defs]
+
+one_step = theorem "one_step" "u (cut 24 0 p) = i ⇒ ¬halts (op_of i) ⇒ reaches p g u (next_p i p g) (next_g i p g u) (next_u i g u)" [
+  rewrite [reaches_def], unpack, witness "1", rewrite runs_defs, using []]
+
+-- ---------------------------------------------------------------- how functions are called
+--
+-- Whoever calls a function leaves what it works on in registers 1, 2, 3 and so on, and in
+-- register 15 where to go on afterwards. It finds the result in register 1, and registers 12 to
+-- 15 as they were. (See Machine code. Registers are written as the ways to them.)
+
+-- every register holds a word, and register 0 nothing
+fit_def =
+  length_defs
+  zeros_defs
+  and_defs
+  all_def
+  equation_of (name_for "fit" (term_of "λ(g : List Bool → List Bool). (∀q. length (g q) = 32) ∧ g [F, F, F, F] = zeros 32")) 1
+
+kept_def =
+  list_shape
+  and_defs
+  equation_of (name_for "kept" (term_of "λ(g : List Bool → List Bool) (h : List Bool → List Bool). h [T, T, F, F] = g [T, T, F, F] ∧ h [T, T, F, T] = g [T, T, F, T] ∧ h [T, T, T, F] = g [T, T, T, F] ∧ h [T, T, T, T] = g [T, T, T, T]")) 2
+
+-- the way to the next register
+next_way_def =
+  bumped_defs
+  rev_defs
+  equation_of (name_for "next_way" (term_of "λq. rev (bumped (rev q) T)")) 1
+
+-- these words lie in the registers from q on
+placed_defs =
+  next_way_def
+  and_defs
+  recursive "placed" "List (List Bool) → List Bool → (List Bool → List Bool) → Bool" [
+    "placed [] q g = T",
+    "placed (x :: xs) q g = (g q = x ∧ placed xs (next_way q) g)"]
+
+-- `gives u e xs r`: whoever calls the code that begins at e, with the memory as u says, and has
+-- it work on xs, gets r.
+gives_def =
+  imp_defs
+  fit_def
+  kept_def
+  placed_defs
+  reaches_def
+  equation_of (name_for "gives" (term_of "λu e xs r. ∀g. fit g ⇒ placed xs [F, F, F, T] g ⇒ (∃h. reaches e g u (g [T, T, T, T]) h u ∧ h [F, F, F, T] = r ∧ fit h ∧ kept g h)")) 4
+
+-- What code gives, light brings: from the night in which P stands at the beginning of the code
+-- to one in which it stands where the caller wanted to go on, with the result in register 1.
+light_brings = theorem "light_brings" "henge w z o ⇒ beyond w z o ⇒ night c f s m e g u ⇒ gives u e xs r ⇒ g [F, F, F, F] = zeros 32 ⇒ placed xs [F, F, F, T] g ⇒ (∃k c' f' m' h. shines (repeated k a_day) w z o (stands c f s m) (stands c' f' s m') ∧ night c' f' s m' (g [T, T, T, T]) h u ∧ h [F, F, F, T] = r)" [
+  rewrite [gives_def, reaches_def], unpack,
+  have "fit g" [given_by [night_def], rewrite [fit_def], using []],
+  further [], opened, forward [] henge_runs, opened,
+  witness "k", witness "c'", witness "f'", witness "m'", witness "h", using []]
+
+-- ---------------------------------------------------------------- words compared
+--
+-- Code asks in its own way: whether a word holds any 1 at all, and that of a word that was made
+-- by comparing two others. What was really asked is found out with these.
+
+some_zeros = theorem "some_zeros" "¬some (zeros n)" [induction "n", rewrite (some_defs ++ zeros_defs), using (some_defs ++ zeros_defs)]
+
+some_small = theorem "some_small" "some (small q) ⇔ q" [rewrite (small_def :: some_zeros :: some_defs)]
+
+-- whether something is not so, asked of the word that says whether it is
+small_none = theorem "small_none" "small q = zeros 32 ⇔ ¬q" [rewrite (small_def :: zeros_defs ++ list_free)]
+
+some_is = theorem "some_is" "∀n. length l = n ⇒ (some l ⇔ ¬(l = zeros n))" [
+  induction "l", intro, induction "n", rewrite (some_defs ++ zeros_defs), rewrite size_laws,
+  intro, induction "n", rewrite size_laws, rewrite (concat [some_defs, zeros_defs, size_laws, list_free]), unpack, for_all_of ["b"] (using [])]
+
+some_of_word = theorem "some_of_word" "length l = 32 ⇒ (some l ⇔ ¬(l = zeros 32))" [unpack, using [some_is]]
+
+xor_differs = theorem "xor_differs" "∀y. length y = length a ⇒ (some (xor_word a y) ⇔ ¬(a = y))" [
+  rewrite [xor_word_def], induction "a", rewrite (concat [pairs_defs, map_defs, some_defs, length_defs, [length_none]]), unpack, using [],
+  intro, induction "y", rewrite size_laws, rewrite (concat [pairs_defs, map_defs, some_defs, size_laws, word_laws, fst_defs, snd_defs]), unpack, for_all_of ["b", "b'"] (using [])]
+
+word_differs = theorem "word_differs" "length a = 32 ⇒ length b = 32 ⇒ (some (xor_word a b) ⇔ ¬(a = b))" [unpack, using [xor_differs]]
+
+-- less, as numbers with a sign
+below_def =
+  at_least_def
+  top_turned_defs
+  equation_of (name_for "below" (term_of "λa b. ¬at_least (top_turned 31 a) (top_turned 31 b)")) 2
+
+below_back = theorem "below_back" "at_least (top_turned 31 a) (top_turned 31 b) ⇔ ¬below a b" [rewrite [below_def]]
+
+-- ---------------------------------------------------------------- sums in another form
+
+plus_none = theorem "plus_none" "length a = 32 ⇒ plus a (zeros 32) F = a" [
+  have "∀n. length a = n ⇒ sums (pairs a (zeros n)) F = a" [
+    induction "a", rewrite (concat [pairs_defs, sums_defs]),
+    intro, induction "n", rewrite size_laws, rewrite (concat [pairs_defs, sums_defs, zeros_defs, size_laws, word_laws, fst_defs, snd_defs]), unpack, for_all_of ["b"] (using [sum_def, carry_def])],
+  rewrite [plus_def], unpack, using []]
+
+sums_turn = theorem "sums_turn" "∀y k. length y = length a ⇒ sums (pairs y a) k = sums (pairs a y) k" [
+  induction "a", rewrite (concat [length_defs, pairs_defs, sums_defs, [length_none]]), unpack, using (pairs_defs ++ sums_defs),
+  intro, induction "y", rewrite size_laws,
+  rewrite (concat [pairs_defs, sums_defs, size_laws, word_laws, fst_defs, snd_defs]), unpack, for_all_of ["b", "b'", "k"] (using [sum_def, carry_def])]
+
+plus_turn = theorem "plus_turn" "length a = 32 ⇒ length b = 32 ⇒ plus a b k = plus b a k" [rewrite [plus_def], unpack, using [sums_turn]]
+
+plus_turn_low = theorem "plus_turn_low" "length a = 32 ⇒ length b = 32 ⇒ plus a b F = plus b a F" [unpack, using [plus_turn]]
+
+bumped_not = theorem "bumped_not" "bumped l F = l" [induction "l", rewrite bumped_defs, using bumped_defs]
+
+sums_bumped = theorem "sums_bumped" "∀y. length y = length a ⇒ sums (pairs a y) T = sums (pairs a (bumped y T)) F" [
+  induction "a", rewrite (pairs_defs ++ sums_defs),
+  intro, induction "y", rewrite size_laws,
+  rewrite (concat [pairs_defs, sums_defs, size_laws, bumped_defs, word_laws, fst_defs, snd_defs]), unpack, for_all_of ["b", "b'"] (using [sum_def, carry_def, bumped_not])]
+
+-- a number with the other sign
+negated_def =
+  bumped_defs
+  map_defs
+  equation_of (name_for "negated" (term_of "λl. bumped (map (λb. ¬b) l) T")) 1
+
+minus_is_plus = theorem "minus_is_plus" "length a = 32 ⇒ length b = 32 ⇒ minus a b = plus a (negated b) F" [
+  unpack, rewrite [minus_def, plus_def, negated_def], using [turned_over_is, sums_bumped, length_map]]
+
+-- ---------------------------------------------------------------- either way round
+
+-- what is done to each place of two words, if it does not matter which is which
+places_turn : String -> String -> List Thm -> Thm
+places_turn name op defs = theorem name (str_concat ["∀y. length y = length a ⇒ map (λp. fst p ", op, " snd p) (pairs y a) = map (λp. fst p ", op, " snd p) (pairs a y)"]) [
+  induction "a", rewrite (concat [length_defs, pairs_defs, map_defs, [length_none]]), unpack, using (pairs_defs ++ map_defs),
+  intro, induction "y", rewrite size_laws,
+  rewrite (concat [pairs_defs, map_defs, size_laws, word_laws, fst_defs, snd_defs]), unpack, for_all_of ["b", "b'"] (using defs)]
+
+and_places_turn = places_turn "and_places_turn" "∧" []
+
+or_places_turn = places_turn "or_places_turn" "∨" []
+
+xor_places_turn = places_turn "xor_places_turn" "⊕" []
+
+and_turn = theorem "and_turn" "length a = 32 ⇒ length b = 32 ⇒ and_word a b = and_word b a" [rewrite [and_word_def], unpack, using [and_places_turn]]
+
+or_turn = theorem "or_turn" "length a = 32 ⇒ length b = 32 ⇒ or_word a b = or_word b a" [rewrite [or_word_def], unpack, using [or_places_turn]]
+
+xor_turn = theorem "xor_turn" "length a = 32 ⇒ length b = 32 ⇒ xor_word a b = xor_word b a" [rewrite [xor_word_def], unpack, using [xor_places_turn]]
+
+-- A product is the same either way round, for it is right either way; and words that are worth
+-- the same are the same.
+
+-- (for sums of which only truth values decide; what is given does not matter then)
+small_sums : Tactic
+small_sums (Goal _ t) = and_then all_values (rewrite (bit_defs ++ sum_laws ++ num_free)) (Goal [] t)
+
+doubles_same = theorem "doubles_same" "∀n. bit b + (m + m) = bit c + (n + n) ⇒ (b ⇔ c) ∧ m = n" [
+  induction "m",
+  intro, induction "n", small_sums, small_sums,
+  intro, induction "n", small_sums, rewrite (sum_laws ++ num_free), given_by sum_laws, using []]
+
+value_same = theorem "value_same" "∀y. length y = length x ⇒ value x = value y ⇒ x = y" [
+  induction "x", rewrite (length_none :: length_defs), unpack, using [],
+  intro, induction "y", rewrite size_laws,
+  rewrite (concat [value_defs, size_laws, list_free]), unpack, forward [] doubles_same, opened, further [], using []]
+
+same_worth = theorem "same_worth" "value x = value y ⇒ length y = length x ⇒ x = y" [
+  unpack, recall [("x", "x")] value_same, spec_given (0 - 1) ["y"], further [], as_given]
+
+append_same = theorem "append_same" "∀y. length y = length x ⇒ (x ++ v = y ++ w ⇔ x = y ∧ v = w)" [
+  induction "x", rewrite (concat [length_defs, [length_none]]), unpack, using append_defs,
+  intro, induction "y", rewrite size_laws, rewrite (concat [append_defs, size_laws, list_free]), unpack, using [tautology "(p ∧ q) ∧ r ⇔ p ∧ (q ∧ r)"]]
+
+pow_sum = theorem "pow_sum" "pow (m + n) = pow m * pow n" [induction "m", rewrite (concat [pow_defs, add_defs, mul_defs, [add_zero]]), using (concat [pow_defs, add_defs, [add_over_mul]])]
+
+product_worth = theorem "product_worth" "length a = 32 ⇒ length b = 32 ⇒ fst (product a b) ++ (snd (product a b) ++ [place 31 (snd (product b a))]) = fst (product b a) ++ (snd (product b a) ++ [place 31 (snd (product a b))])" [
+  unpack, forward [] product_lengths, opened,
+  recall [("a", "a"), ("b", "b")] product_is_right, recall [("a", "b"), ("b", "a")] product_is_right, further [],
+  have "value (fst (product a b) ++ (snd (product a b) ++ [place 31 (snd (product b a))])) = value (fst (product b a) ++ (snd (product b a) ++ [place 31 (snd (product a b))]))" [
+    rewrite [value_append, value_one], given_by [against_def], using [full_back], by_linear []],
+  forward size_laws same_worth, as_given]
+
+low_turn = theorem "low_turn" "length a = 32 ⇒ length b = 32 ⇒ fst (product a b) = fst (product b a)" [
+  unpack, by_law [("a", "a"), ("b", "b")] [] product_lengths, by_law [("a", "b"), ("b", "a")] [] product_lengths, by_law [("a", "a"), ("b", "b")] [] product_worth, opened,
+  given_each [append_same], opened, as_given]
+
+high_turn = theorem "high_turn" "length a = 32 ⇒ length b = 32 ⇒ snd (product a b) = snd (product b a)" [
+  unpack, by_law [("a", "a"), ("b", "b")] [] product_lengths, by_law [("a", "b"), ("b", "a")] [] product_lengths, by_law [("a", "a"), ("b", "b")] [] product_worth, opened,
+  given_each [append_same], opened, as_given]
+
+-- the highest place of a word, as it is told by its definition
+top_bit : Thm
+top_bit = match simplify (laws place_defs) (read_as [] [] "place 31 l" bool_ty) with
+  | Some e -> sym e
+  | None -> fail "top_bit"
+
+-- ---------------------------------------------------------------- how long products and quotients are
+
+multiply_step_lengths = theorem "multiply_step_lengths" "length (fst p) = 32 ⇒ length (snd p) = 32 ⇒ length (fst (multiply_step b p)) = 32 ∧ length (snd (multiply_step b p)) = 32" [
+  rewrite [multiply_step_def], unpack, using (concat [[summed_length, length_rest], pred_defs, fst_defs, snd_defs, size_laws])]
+
+multiplied_lengths = theorem "multiplied_lengths" "∀p. length (fst p) = 32 ⇒ length (snd p) = 32 ⇒ length (fst (iter n (multiply_step b) p)) = 32 ∧ length (snd (iter n (multiply_step b) p)) = 32" [
+  induction "n", rewrite iter_defs, unpack, using [], rewrite iter_defs, unpack, by_law [("b", "b")] [] multiply_step_lengths, opened, further [], using []]
+
+multiply_step_high = theorem "multiply_step_high" "length (snd p) = 32 ⇒ length (snd (multiply_step b p)) = 32" [
+  rewrite [multiply_step_def], unpack, using (concat [[summed_length, length_rest], pred_defs, fst_defs, snd_defs, size_laws])]
+
+multiplied_high = theorem "multiplied_high" "∀p. length (snd p) = 32 ⇒ length (snd (iter n (multiply_step b) p)) = 32" [
+  induction "n", rewrite iter_defs, rewrite iter_defs, unpack, by_law [("b", "b")] [] multiply_step_high, further [], using []]
+
+multiply_end_lengths = theorem "multiply_end_lengths" "length (fst p) = 32 ⇒ length (snd p) = 32 ⇒ length (fst (multiply_end b p)) = 32" [
+  rewrite [multiply_end_def], unpack, using (concat [[reduced_length, length_rest], pred_defs, fst_defs, snd_defs, size_laws])]
+
+multiply_end_high = theorem "multiply_end_high" "length (snd p) = 32 ⇒ length (snd (multiply_end b p)) = 32" [
+  rewrite [multiply_end_def], unpack, using (concat [[reduced_length, length_rest], pred_defs, fst_defs, snd_defs, size_laws])]
+
+divide_step_lengths = theorem "divide_step_lengths" "length (fst p) = 32 ⇒ length (snd p) = 32 ⇒ length (fst (divide_step b p)) = 32 ∧ length (snd (divide_step b p)) = 32" [
+  rewrite [divide_step_def], unpack, using (concat [[taken_length, remains_length], fst_defs, snd_defs, size_laws])]
+
+divisions_lengths = theorem "divisions_lengths" "∀p. length (fst p) = 32 ⇒ length (snd p) = 32 ⇒ length (fst (iter n (divide_step b) p)) = 32 ∧ length (snd (iter n (divide_step b) p)) = 32" [
+  induction "n", rewrite iter_defs, unpack, using [], rewrite iter_defs, unpack, by_law [("b", "b")] [] divide_step_lengths, opened, further [], using []]
+
+division_lengths = theorem "division_lengths" "length a = 32 ⇒ length b = 32 ⇒ length (fst (division a b)) = 32 ∧ length (snd (division a b)) = 32" [
+  rewrite [division_def], unpack,
+  recall [("n", "31"), ("b", "b")] divisions_lengths, spec_given (0 - 1) ["(a, zeros 32)"], given_by (concat [[zeros_length], fst_defs, snd_defs]), further [], opened,
+  by_law [("b", "b")] [] divide_step_lengths, using []]
+
+-- ---------------------------------------------------------------- words that are written down
+--
+-- A number in a text is a word of 32 bits for the machine. Each gets a name in the logic: the
+-- number in quotes. (Nothing is `zeros 32`.)
+
+word_term : Int -> Term
+word_term w = path_term (bits_of 32 w)
+
+-- “k” is the word for k
+literal_def : Int -> Thm
+literal_def k = name_for (in_quotes (str_int k)) (word_term k)
+
+-- the word for k as it stands in statements; and that its bits are these, from the bits to it
+literal_term : Int -> Term
+literal_term k = if k == 0 then App (con "zeros") (num 32) else left_of (literal_def k)
+
+literal_law : Int -> Thm
+literal_law k = match itbl_get literal_laws k with
+  | Some th -> th
+  | None ->
+    let th = if k != 0 then sym (literal_def k) else sym (match simplify (laws zeros_defs) (literal_term 0) with
+      | Some e -> e
+      | None -> fail "literal_law")
+    itbl_set literal_laws k th
+    th
+
+literal_laws : ITbl Thm
+literal_laws = itbl ()
+
+-- which number a literal stands for
+number_of_literal : Term -> Maybe Int
+number_of_literal t = match t with
+  | Const c _ -> if str_at c 0 == '“' then parse_int (str_sub c 1 (str_len c - 2)) else None
+  | App (Const "zeros" _) n -> (match num_of n with
+    | Some 32 -> Some 0
+    | _ -> None)
+  | _ -> None
+
+-- What can be worked out of words that are written down: for each constant, by its name in the
+-- kernel, what comes of the things it is applied to, if these are known.
+literal_work : Tbl (List Term -> Maybe Term)
+literal_work =
+  [plus_def, minus_def, and_word_def, or_word_def, xor_word_def, below_def, at_least_def, negated_def, small_def]
+  length_defs
+  let word k = literal_term k
+  let of_one f args = match args with
+    | [a] -> (match number_of_literal a with
+      | Some a -> Some (f a)
+      | None -> None)
+    | _ -> None
+  let of_two f args = match args with
+    | [a, b] -> (match (number_of_literal a, number_of_literal b) with
+      | (Some a, Some b) -> Some (f a b)
+      | _ -> None)
+    | _ -> None
+  let sum_of args = match args with
+    | [a, b, Const "F" _] -> of_two (\a b -> word (a + b)) [a, b]
+    | _ -> None
+  let small_of args = match args with
+    | [Const "T" _] -> Some (word 1)
+    | [Const "F" _] -> Some (word 0)
+    | _ -> None
+  table_of (map (\(c, f) -> (now_called c, f)) [
+    ("plus", sum_of),
+    ("minus", of_two (\a b -> word (a - b))),
+    ("and_word", of_two (\a b -> word (a .&. b))),
+    ("or_word", of_two (\a b -> word (a .|. b))),
+    ("xor_word", of_two (\a b -> word (a .^. b))),
+    ("=", of_two (\a b -> truth_term (a == b))),
+    ("below", of_two (\a b -> truth_term (a < b))),
+    ("at_least", of_two (\a b -> truth_term (not (ult a b)))),
+    ("negated", of_one (\a -> word (0 - a))),
+    ("small", small_of),
+    ("length", of_one (\a -> num 32))])
+
+-- What comes of words that are written down can be worked out: another such word, or whether
+-- something is so. What was found is kept.
+literal_conv : Conv
+literal_conv t =
+  let found = match head_name_kind t with
+    | Const c _ -> (match tbl_get literal_work c with
+      | Some f -> f (snd (spread t))
+      | None -> None)
+    | _ -> None
+  match found with
+    | None -> None
+    | Some r ->
+      let e = eq_term t r
+      let key = show_term e
+      (match tbl_get worked_out_before key with
+        | Some th -> Some th
+        | None ->
+          let parts = filter_map number_of_literal (k_literals e [])
+          -- (nobody must help here, or it would never begin)
+          let before = !helper
+          helper := nothing_to_do
+          let th = plainly_so (map (\k -> sym (literal_law k)) parts ++ (negated_def :: below_def :: length_defs ++ working_laws)) e
+          helper := before
+          tbl_set worked_out_before key th
+          Some th)
+
+worked_out_before : Tbl Thm
+worked_out_before = tbl ()
+
+-- Whether two words are equal can be asked either way round. It is said in one way here: what is
+-- written down comes last, and otherwise the two are in order.
+equal_conv : Conv
+equal_conv t = match t with
+  | App (App (Const "=" ty) a) b when is_about_words ty ->
+    -- (what stands in a register stays in front: it is said what that is)
+    let turn = match (a, number_of_literal a, number_of_literal b) with
+      | (App (Named _ _) _, _, _) -> False
+      | (_, Some _, None) -> True
+      | (_, None, None) -> term_before b a
+      | _ -> False
+    if turn then Some (use_at ([("a", list_ty bool_ty)], [(Named "x" (TyVar "a"), a), (Named "y" (TyVar "a"), b)]) equal_back) else None
+  | _ -> None
+
+is_about_words ty = match ty with
+  | TyOp _ [TyOp "List" [TyOp "Bool" []], _] -> True
+  | _ -> False
+
+words_conv : Conv
+words_conv t = or_conv literal_conv equal_conv t
+
+nothing_to_do : Conv
+nothing_to_do t = None
+
+-- the literals in a term
+k_literals : Term -> List Term -> List Term
+k_literals t seen = if not (is_none (number_of_literal t)) then (if has_term t seen then seen else t :: seen)
+  else match t with
+    | App f x -> k_literals x (k_literals f seen)
+    | Lam _ _ b -> k_literals b seen
+    | _ -> seen
+
+-- ---------------------------------------------------------------- what a function means
+--
+-- Taken from its text. A whole number is a word here, as it is for the machine; something true
+-- or false is just that.
+
+type Stands_for = AWord Pre | ATruth Pre
+
+type Translation = { mut unfolding : List String, mut taken_off : List Int }
+
+pre_text : String -> Pre
+pre_text s = read_pre { rest = cut_words s } 1
+
+pre_apply f xs = fold PApp (PName f) xs
+
+-- the definition of a name as it is now, with its type
+definition_of : String -> Maybe (Fn, Ty)
+definition_of name = match get_global name with
+  | Some (g : Global) when g.source != "" -> (match parse_decl (str_sub g.source g.skip (str_len g.source - g.skip)) with
+    | DDef _ _ f -> Some (flatten f, g.gty)
+    | _ -> None)
+  | _ -> (match map parse_decl (texts_defining name) with
+    | [DSig _ t, DDef _ _ f] -> Some (flatten f, t)
+    | _ -> None)
+
+is_bool_type t = match repr t with
+  | TCon "Bool" [] -> True
+  | _ -> False
+
+-- the types of so many arguments, and of what comes of them
+split_type : Ty -> Int -> (List Ty, Ty)
+split_type t n = if n == 0 then ([], repr t) else (match repr t with
+  | TFun a b ->
+    let (ts, r) = split_type b (n - 1)
+    (a :: ts, r)
+  | _ -> fail "it is given more than it takes")
+
+literal_pre : Int -> Pre
+literal_pre k = if k == 0 then pre_text "zeros 32" else
+  ignore (literal_def k)
+  PName (in_quotes (str_int k))
+
+comparisons = ["==", "!=", "<", ">", "<=", ">=", "&&", "||"]
+
+-- does this expression say that something is true or false?
+says_truth : List (String, Stands_for) -> Exp -> Bool
+says_truth env e = match e with
+  | ECon _ c -> str_eq c "True" || str_eq c "False"
+  | EVar _ n _ -> (match assoc n env with
+    | Some (ATruth _) -> True
+    | Some _ -> False
+    | None -> gives_truth n 0)
+  | EOp _ op _ _ _ -> mem_str op comparisons
+  | EIf _ _ a _ -> says_truth env a
+  | ELet _ (PVar v) a b -> says_truth ((v.vname, if says_truth env a then ATruth (PName "T") else AWord (PName "T")) :: env) b
+  | ETyped a _ -> says_truth env a
+  | EApp _ (EVar _ "not" _) _ -> True
+  | EApp _ (EVar _ "ult" _) _ -> True
+  | EApp _ (EVar _ f _) args -> gives_truth f (length args)
+  | _ -> False
+
+gives_truth f n = match definition_of f with
+  | Some (_, ty) -> is_bool_type (snd (split_type ty n))
+  | None -> False
+
+meant : Translation -> List (String, Stands_for) -> Exp -> Stands_for
+meant t env e = if says_truth env e then ATruth (truth_exp t env e) else AWord (word_exp t env e)
+
+-- an expression that gives a whole number, as a word
+word_exp : Translation -> List (String, Stands_for) -> Exp -> Pre
+word_exp (t : Translation) env e =
+  let w = word_exp t env
+  let op2 f a b = pre2 f (w a) (w b)
+  let shifted f a b filled = fold PApp (PName f) [PApp (PName "amount") (w b), filled, w a]
+  match e with
+    | EInt _ k -> literal_pre k
+    | ETyped a _ -> w a
+    | EVar _ n _ -> (match assoc n env with
+      | Some (AWord p) -> p
+      | Some (ATruth p) -> PApp (PName "small") p
+      | None -> unfolded t env n [] word_exp)
+    | EOp _ "+" a b _ -> PApp (op2 "plus" a b) (PName "F")
+    | EOp _ "-" a b _ ->
+      let second = w b
+      (match second with
+        | PName c when str_at c 0 == '“' -> (match parse_int (str_sub c 1 (str_len c - 2)) with
+          | Some k -> t.taken_off <- k :: t.taken_off
+          | None -> ())
+        | _ -> ())
+      pre2 "minus" (w a) second
+    | EOp _ "*" a b _ -> PApp (PName "fst") (op2 "product" a b)
+    | EOp _ ".&." a b _ -> op2 "and_word" a b
+    | EOp _ ".|." a b _ -> op2 "or_word" a b
+    | EOp _ ".^." a b _ -> op2 "xor_word" a b
+    | EOp _ "<<" a b _ -> shifted "up" a b (PName "F")
+    | EOp _ ">>>" a b _ -> shifted "down" a b (PName "F")
+    | EOp _ ">>" a b _ -> shifted "down" a b (PApp (pre_text "place 31") (w a))
+    | EIf _ c a (Some b) -> fold PApp (PName "if") [truth_exp t env c, w a, w b]
+    | ELet _ (PVar v) a b -> word_exp t ((v.vname, meant t env a) :: env) b
+    | EApp _ (EVar _ "udiv" _) [a, b] -> PApp (PName "fst") (op2 "division" a b)
+    | EApp _ (EVar _ "urem" _) [a, b] -> PApp (PName "snd") (op2 "division" a b)
+    | EApp _ (EVar _ "mulh" _) [a, b] -> PApp (PName "snd") (op2 "product" a b)
+    | _ when says_truth env e -> PApp (PName "small") (truth_exp t env e)
+    | EApp _ (EVar _ f _) args -> unfolded t env f args word_exp
+    | _ -> fail "there is something in it that is more than words"
+
+-- an expression that says whether something is so
+truth_exp : Translation -> List (String, Stands_for) -> Exp -> Pre
+truth_exp (t : Translation) env e =
+  let w = word_exp t env
+  let so = truth_exp t env
+  let negated p = PApp (PName "¬") p
+  let below a b = pre2 "below" (w a) (w b)
+  let alike a b = if says_truth env a then pre2 "=" (so a) (so b) else pre2 "=" (w a) (w b)
+  match e with
+    | ECon _ "True" -> PName "T"
+    | ECon _ "False" -> PName "F"
+    | ETyped a _ -> so a
+    | EVar _ n _ -> (match assoc n env with
+      | Some (ATruth p) -> p
+      | Some (AWord p) -> PApp (PName "some") p
+      | None -> unfolded t env n [] truth_exp)
+    | EOp _ "&&" a b _ -> pre2 "∧" (so a) (so b)
+    | EOp _ "||" a b _ -> pre2 "∨" (so a) (so b)
+    | EOp _ "==" a b _ -> alike a b
+    | EOp _ "!=" a b _ -> negated (alike a b)
+    | EOp _ "<" a b _ -> below a b
+    | EOp _ ">" a b _ -> below b a
+    | EOp _ "<=" a b _ -> negated (below b a)
+    | EOp _ ">=" a b _ -> negated (below a b)
+    | EIf _ c a (Some b) -> fold PApp (PName "if") [so c, so a, so b]
+    | ELet _ (PVar v) a b -> truth_exp t ((v.vname, meant t env a) :: env) b
+    | EApp _ (EVar _ "not" _) [a] -> negated (so a)
+    | EApp _ (EVar _ "ult" _) [a, b] -> negated (pre2 "at_least" (w a) (w b))
+    | EApp _ (EVar _ f _) args -> unfolded t env f args truth_exp
+    | _ -> fail "there is something in it that is more than words"
+
+-- another function used here: what it means for these arguments
+unfolded : Translation -> List (String, Stands_for) -> String -> List Exp -> (Translation -> List (String, Stands_for) -> Exp -> Pre) -> Pre
+unfolded (t : Translation) env name args go =
+  if mem_str name t.unfolding then fail (name ^ " uses itself, and not only at its end")
+  match definition_of name with
+    | None -> fail ("nothing is known here of " ^ name)
+    | Some (f, ty) ->
+      if length f.params != length args then fail (name ^ " is given too little or too much")
+      let (types, _) = split_type ty (length args)
+      let one ((p, ty), a) = match p with
+        | PAny -> ("", AWord (PName "T"))
+        | _ -> (param_name p, if is_bool_type ty then ATruth (truth_exp t env a) else AWord (word_exp t env a))
+      let inner = map one (zip (zip f.params types) args)
+      let save = t.unfolding
+      t.unfolding <- name :: save
+      let p = go t inner f.body
+      t.unfolding <- save
+      p
+
+-- ---------------------------------------------------------------- reading code
+
+-- all places one can come to from here without calling anything, in order
+places_from : Int -> List Int
+places_from start =
+  let seen = itbl ()
+  let out = ref []
+  let go a = if is_none (itbl_get seen a) then
+      itbl_set seen a ()
+      out := a :: !out
+      let w = peek a
+      let op = w >>> 27
+      let there = a + 1 + signed_low w 23
+      if op == o_jr then (if field w 23 != 0 then fail "it calls another function")
+      else if op == o_jal then (if field w 23 != 0 then fail "it calls another function" else go there)
+      else if op == o_bz || op == o_bnz then
+        go (a + 1)
+        go there
+      else if op == o_st then fail "it changes the memory"
+      else if op >= o_halt then fail "it stops the machine"
+      else go (a + 1)
+  go start
+  sort (\a b -> a - b) !out
+
+the_memory : Term
+the_memory =
+  list_shape
+  Named "u" (hty "List Bool → List Bool")
+
+the_registers : Term
+the_registers =
+  list_shape
+  Named "g" (hty "List Bool → List Bool")
+
+-- The code of a function: where it begins, what it is called in the logic (and that this is the
+-- word for that place); that each of its words stands where it does, if the memory holds this
+-- code; what each instruction does, as far as it was looked at; and all literals.
+type Listing = { listing_of : String, begins_at : Int, start_def : Thm, code_def : Thm, stands_there : ITbl Thm, steps_seen : ITbl Thm, mut numbers : List Int }
+
+-- A new word of the logic: the name in quotes. If it has meant something else before, it means
+-- this from now on.
+define_fresh : String -> Term -> Thm
+define_fresh name t = name_for (in_quotes name) t
+
+read_listing : String -> Int -> Listing
+read_listing name start =
+  let places = array_of 0 (places_from start)
+  let says a = eq_term (App the_memory (path_term (rev (bits_of 24 a)))) (word_term (peek a))
+  let n = len places
+  let all = all_of (array_of tru (map says (array_list places))) 0 (n - 1)
+  let def = equation_of (define_fresh ("code of " ^ name) (close_over "u" (type_of the_memory) all)) 1
+  let there = itbl ()
+  each_of (eq_mp def (assume (left_of def))) 0 (n - 1) (\i th -> itbl_set there places.[i] th)
+  { listing_of = name, begins_at = start, start_def = define_fresh ("start of " ^ name) (word_term start), code_def = def, stands_there = there, steps_seen = itbl (), numbers = [0] }
+
+-- ---------------------------------------------------------------- one instruction
+
+r_one_step = ready "one_step" one_step
+r_reaches_on = ready "reaches_on" reaches_on
+r_reaches_here = ready "reaches_here" reaches_here
+
+bits_laws : List Thm
+bits_laws = concat [cut_defs, place_defs, first_defs, rest_defs, add_defs, list_free, num_free]
+
+-- what is needed to see what an instruction does, as long as nothing is known of the registers
+step_laws : List Thm
+step_laws = concat [op_codes, [op_of_def, a_of_def, b_of_def, d_of_def, sum_of_def, goal_of_def, next_p_def, next_g_def, next_u_def, computes_def, stored_def, stretched_def], taken_defs, same_defs, zeros_defs, append_defs, bits_laws]
+
+-- the number that a list of 32 truth values stands for
+number_of_bits : Term -> Maybe Int
+number_of_bits t = match list_of t with
+  | Some bs when length bs == 32 && every is_value_of_truth bs -> Some (word_from t)
+  | _ -> None
+
+-- The place to go on at is worked out from the place of the instruction, both known.
+place_conv : Conv
+place_conv t =
+  let is_known l = not (is_none (number_of_bits l))
+  match in_words t with
+    | ("bumped", [l, _]) when is_known l -> simplify (laws working_laws) t
+    | ("plus", [a, b, _]) when is_known a && is_known b -> simplify (laws working_laws) t
+    | _ -> None
+
+-- change the last parts of  reaches p g u p' g' u'
+in_the_end : Conv -> Conv -> Conv -> Thm -> Thm
+in_the_end for_p for_g for_u th = match said th with
+  | App (App (App f p) g) u ->
+    let change c t = match c t with
+      | Some e -> e
+      | None -> refl t
+    let ep = change for_p p
+    let eg = change for_g g
+    eq_mp (mk_comb (mk_comb (ap_term f ep) eg) (change for_u u)) th
+  | _ -> fail "in_the_end"
+
+-- a word of which some places are known (True or False) and the others have names
+word_with : String -> (Int -> Maybe Bool) -> Term
+word_with name known = bits_term (map (\k -> match known k with
+  | Some b -> truth_term b
+  | None -> Named (name ^ str_int k) bool_ty) (range 0 31))
+
+-- what to put for those names to make it the word w
+bits_for : String -> Int -> List (Term, Term)
+bits_for name w = map (\k -> (Named (name ^ str_int k) bool_ty, truth_term ((w >>> k) .&. 1 == 1))) (range 0 31)
+
+bits_term : List Term -> Term
+bits_term ts =
+  let path = list_ty bool_ty
+  let cons = Const "::" (fun_ty bool_ty (fun_ty path path))
+  foldr (\b r -> App (App cons b) r) ts (Const "[]" path)
+
+-- the way to the place that a word is the number of; worked out once, for any word
+way_of_place : Thm
+way_of_place = match simplify (laws bits_laws) (applied (con "cut") [num 24, num 0, word_with "p" (\k -> None)]) with
+  | Some e -> e
+  | None -> fail "way_of_place"
+
+-- What instructions of one kind do, whatever stands in their fields and wherever they stand:
+-- this, too, is worked out only once for each kind.
+kinds_seen : ITbl Thm
+kinds_seen = itbl ()
+
+step_of_kind : Int -> Thm
+step_of_kind op = match itbl_get kinds_seen op with
+  | Some th -> th
+  | None ->
+    let i = word_with "i" (\k -> if k < 27 then None else Some ((op >>> (k - 27)) .&. 1 == 1))
+    let p = Named "p" (list_ty bool_ty)
+    let here = assume (eq_term (App the_memory (applied (con "cut") [num 24, num 0, p])) i)
+    let goes = plainly_so (halts_def :: op_of_def :: bits_laws) (negation (App (con "halts") (App (con "op_of") i)))
+    let seen = simplify (laws step_laws)
+    let th = in_the_end seen seen seen (by_ready_given r_one_step [("g", the_registers)] [here, goes])
+    itbl_set kinds_seen op th
+    th
+
+-- What the instruction at place a does: from there, whatever the registers g hold, to where.
+step_at : Listing -> Int -> Thm
+step_at (c : Listing) a = match itbl_get c.steps_seen a with
+  | Some th -> th
+  | None ->
+    let w = peek a
+    let op = w >>> 27
+    let there = match itbl_get c.stands_there a with
+      | Some th -> th
+      | None -> fail "this is not a place of the code"
+    let here = trans (ap_term the_memory (inst (bits_for "p" a) way_of_place)) there
+    let th = cut_hyp here (inst ((Named "p" (list_ty bool_ty), word_term a) :: take 27 (bits_for "i" w)) (step_of_kind op))
+    -- the number in the instruction is called by its name
+    let k = if op == o_lui then signed_low w 23 << 9 else if op <= o_jr then signed_low w 15 else 0
+    if not (mem_int k c.numbers) then c.numbers <- k :: c.numbers
+    let called = deep [] (rules_conv [rule_of (literal_law k)])
+    let decided = simplify (laws (zeros_defs ++ list_free))
+    let th = in_the_end (if op == o_jr then called else deep [] place_conv) (then_conv (then_conv decided (deep [] place_conv)) called) nothing_to_do th
+    itbl_set c.steps_seen a th
+    th
+
+-- ---------------------------------------------------------------- following code
+
+minus_none = theorem "minus_none" "length a = 32 ⇒ minus a (zeros 32) = a" [rewrite [minus_def], unpack, using [minus_nothing]]
+
+-- nothing is at least x only if x is nothing
+none_at_least = theorem "none_at_least" "length x = 32 ⇒ (at_least (zeros 32) x ⇔ x = zeros 32)" [
+  unpack,
+  have "at_least (zeros 32) x ⇔ ¬(0 < value x)" [by_law [("a", "zeros 32"), ("b", "x")] [zeros_length] at_least_is, given_by [value_zeros], as_given],
+  have "value x = 0 ⇔ x = zeros 32" [recall [("l", "x")] value_none, spec_given (0 - 1) ["32"], further [], as_given],
+  using [], split_on "x = zeros 32", using [value_zeros, not_less_zero],
+  have "value x ≠ 0" [using []], forward [] more_than_nothing, using []]
+
+-- Lengths that do not depend on everything: so one need not look into the depth of a term.
+
+low_length = theorem "low_length" "length a = 32 ⇒ length (fst (product a b)) = 32" [
+  unpack, recall [("n", "31"), ("b", "b")] multiplied_lengths, spec_given (0 - 1) ["(a, zeros 32)"], given_by (concat [[zeros_length], fst_defs, snd_defs]), further [], opened,
+  rewrite [product_def], using (multiply_end_lengths :: fst_defs ++ snd_defs)]
+
+high_length = theorem "high_length" "length (snd (product a b)) = 32" [
+  recall [("n", "31"), ("b", "b")] multiplied_high, spec_given (0 - 1) ["(a, zeros 32)"], given_by (concat [[zeros_length], fst_defs, snd_defs]), further [], rewrite [product_def], using [multiply_end_high]]
+
+down_within = theorem "down_within" "length l = 32 ⇒ length (down (amount b) x l) = 32" [unpack, using [down_length, amount_within]]
+
+up_within = theorem "up_within" "length (up (amount b) x l) = 32" [rewrite [up_length, amount_within]]
+
+-- what is needed to see what the registers hold after some instructions
+what_registers_hold : List Thm
+what_registers_hold = concat [upd_laws, list_free, [top_bit, and_turn, or_turn, xor_turn, plus_turn_low, low_turn, high_turn, plus_nothing, plus_none, minus_none, none_at_least, low_length, high_length, down_within, up_within, some_small, small_none, some_of_word, word_differs, below_back, zeros_length], word_lengths, [small_length, product_lengths, division_lengths, length_either_way, either_way_same]]
+
+literal_length : Int -> Thm
+literal_length k = plainly_so ((if k == 0 then [] else [literal_def k]) ++ zeros_length :: size_laws) (eq_term (App (Const "length" (hty "List Bool → Num")) (literal_term k)) (num 32))
+
+laws_for_code : Listing -> List Thm
+laws_for_code (c : Listing) = map literal_length (filter (\k -> k != 0) c.numbers) ++ what_registers_hold
+
+-- look at both sides of something that may be so or not
+part_ways : Term -> Tactic
+part_ways c (Goal given t) =
+  let law = bool_inst [("p", c), ("q", t)] by_two_cases
+  ([Goal (given ++ [assume c]) t, Goal (given ++ [assume (negation c)]) t], \ths -> mp (mp law (disch c (head ths))) (disch (negation c) (nth ths 1)))
+
+-- From the beginning of the code to where `so_far` ends, and on from there until it is left or
+-- begins again. Wherever it asks something, both ways are followed. `at_end` says what to do
+-- when the caller is reached, `at_start` when it begins again.
+follow_code : Listing -> (Thm -> Tactic) -> (Thm -> Tactic) -> Thm -> List Int -> Tactic
+follow_code (c : Listing) at_end at_start so_far passed (Goal given _ as g) =
+  let tidy = simplify (laws (given ++ laws_for_code c))
+  let now = in_the_end tidy tidy nothing_to_do so_far
+  let (p, gs) = match said now with
+    | App (App (App _ p) gs) _ -> (p, gs)
+    | _ -> fail "follow_code"
+  match p with
+    | App (App (App (Const "if" _) q) _) _ -> and_then (part_ways (last (atoms_in q []))) (follow_code c at_end at_start now passed) g
+    | _ -> (match number_of_bits p with
+      | None -> at_end now g
+      | Some a ->
+        if mem_int a passed then (if a == c.begins_at then at_start now g else fail "it goes round within itself")
+        else follow_code c at_end at_start (by_ready_given r_reaches_on [] [now, inst [(the_registers, gs)] (step_at c a)]) (a :: passed) g)
+
+-- where everything begins
+at_the_start : Listing -> Thm
+at_the_start (c : Listing) =
+  let here = by_ready r_reaches_here [("p", right_of c.start_def), ("g", the_registers), ("u", the_memory)] []
+  match said here with
+    | App (App (App (App (App (App f _) g) u) p) g2) u2 -> eq_mp (fold ap_thm (ap_term f (sym c.start_def)) [g, u, p, g2, u2]) here
+    | _ -> fail "at_the_start"
+
+-- ---------------------------------------------------------------- the theorem about a function's code
+
+-- What is to be shown of a function, in words, and how. `means_law`: what its name means in the
+-- logic. If it calls itself at its end, that is a statement about a result r:
+--   “f” n a b r      within n rounds the text comes to r for a and b
+-- and otherwise simply a function.
+type Claim = { claim_of : String, claim_says : String, claim_tactics : List Tactic, claim_listing : Listing, means_laws : List Thm }
+
+-- a name that is nothing else here
+free_name : String -> String
+free_name x = if tbl_has con_types x || mem_str x ["u", "g", "h", "n", "r", "e", "q"] then free_name (x ^ "'") else x
+
+-- from x - k, as it is written, x + (- k), as it is compiled
+taken_off_law : Int -> Thm
+taken_off_law k =
+  let law = form_of (open_law minus_is_plus) [("a", Named "a" (list_ty bool_ty)), ("b", literal_term k)]
+  let back = match literal_conv (App (con "negated") (literal_term k)) with
+    | Some e -> e
+    | None -> fail "taken_off_law"
+  let th = cut_hyp (literal_length k) law
+  match said th with
+    | App eq (App (App (App plus a) _) f) ->
+      let th = eq_mp (ap_term eq (ap_thm (ap_term (App plus a) back) f)) th
+      -- (for any a that is a word, not for a certain one of which that is assumed)
+      disch (head (assumed th)) th
+    | _ -> fail "taken_off_law"
+
+-- one tactic after another, each for all that the one before has left
+in_turn : List Tactic -> Tactic
+in_turn tacs g = match tacs with
+  | [] -> ([g], head)
+  | [t] -> t g
+  | t :: r -> and_then t (in_turn r) g
+
+-- A theorem that was made from what is given is given as well.
+now_given : Thm -> Tactic
+now_given th (Goal given t) = ([Goal (given ++ [th]) t], head)
+
+-- the last of what is given, as it is for these registers
+for_registers : Term -> Tactic
+for_registers gs (Goal given t) =
+  let th = last given
+  let law = match simplify (laws [gives_def]) (said th) with
+    | Some e -> spec gs (eq_mp e th)
+    | None -> fail "for_registers"
+  ([Goal (given ++ [law]) t], head)
+
+-- To turn a product round one has to know how long its factors are. If these are made of products, and so
+-- on, conditions have conditions so many times over (as in `sine_quarter`, see Ink).
+nested_products = 8
+
+claim_for : String -> Int -> Claim
+claim_for name start =
+  let (f, ty) = match definition_of name with
+    | Some d -> d
+    | None -> fail ("there is no definition of " ^ name)
+  let k = length f.params
+  if k == 0 then fail (name ^ " is no function")
+  let (types, result) = split_type ty k
+  let gives_bool = is_bool_type result
+  let names = map (\p -> free_name (param_name p)) f.params
+  let ways = zip names types
+  let env = map (\(p, (x, ty)) -> (param_name p, if is_bool_type ty then ATruth (PName x) else AWord (PName x))) (zip f.params ways)
+  let tr = { unfolding = [name], taken_off = [] }
+  let again = mem_str name (mentions f)
+  let word = "List Bool"
+  let in_types = map (\ty -> if is_bool_type ty then "Bool" else word) types
+  let code = read_listing name start
+  -- what it means
+  let result_pre env e = if gives_bool then PApp (PName "small") (truth_exp tr env e) else word_exp tr env e
+  let ends mine env e = match e with
+    | EIf _ c a (Some b) -> fold PApp (PName "if") [truth_exp tr env c, ends mine env a, ends mine env b]
+    | ELet _ (PVar v) a b -> ends mine ((v.vname, meant tr env a) :: env) b
+    | ETyped a _ -> ends mine env a
+    | EApp _ (EVar _ g _) args when str_eq g name && length args == k ->
+      let one (ty, a) = if is_bool_type ty then truth_exp tr env a else word_exp tr env a
+      pre_apply mine (PName "n" :: map one (zip types args) ++ [PName "r"])
+    | _ -> pre2 "=" (PName "r") (result_pre env e)
+  let args = join ", " (map (\(x, ty) -> if is_bool_type ty then "small " ^ x else x) ways)
+  let sized = filter_map (\(x, ty) -> if is_bool_type ty then None else Some (str_concat ["length ", x, " = 32"])) ways
+  let applied_to = join " " names
+  let here = print_term [] 12 (left_of code.start_def)
+  let given_code = show_term (left_of code.code_def)
+  let begin_laws = fit_def :: next_way_def :: concat [placed_defs, rev_defs, rev_onto_defs, bumped_defs, bits_laws]
+  if again then
+    let ty = hty (join " → " ("Num" :: in_types ++ [word, "Bool"]))
+    let mine = in_quotes name
+    let of_rounds n = pre_apply mine (n :: map (\x -> PName x) names ++ [PName "r"])
+    let means_it = equations_for mine ty (map (\e -> give_types [(mine, ty)] [] e bool_ty) [pre2 "=" (of_rounds (PName "0")) (PName "F"), pre2 "=" (of_rounds (PApp (PName "Suc") (PName "n"))) (ends mine env f.body)])
+    let says = str_concat [given_code, " ⇒ (∀", applied_to, ". ", mine, " n ", applied_to, " r ⇒ ", str_concat (map (\s -> s ^ " ⇒ ") sized), "gives u ", here, " [", args, "] r)"]
+    let mine_laws = means_it ++ map taken_off_law (filter (\k -> k != 0) tr.taken_off)
+    let all_laws () = mine_laws ++ laws_for_code code
+    let finish now g = in_turn [now_given now, given_each (all_laws ()), witness_term (snd (where_now now)), using (fit_def :: kept_def :: all_laws ())] g
+    -- the text goes on with other arguments, and the code with other registers: what is given of
+    -- fewer rounds tells what comes of that
+    let begin_again now g =
+      let now = in_the_end (rules_conv [rule_of (sym code.start_def)]) nothing_to_do nothing_to_do now
+      let gs = snd (where_now now)
+      in_turn [given_each (all_laws ()), further (all_laws ()), for_registers gs, further (begin_laws ++ all_laws ()), opened, now_given now,
+        given_each (kept_def :: all_laws ()), forward [] reaches_on, witness "h", using (fit_def :: kept_def :: all_laws ())] g
+    { claim_of = name, claim_says = says, claim_listing = code, means_laws = means_it, claim_tactics = [
+      intro, induction "n", rewrite means_it,
+      deeply nested_products (with_help words_conv (in_turn [unpack, rewrite [gives_def], unpack, given_by begin_laws, opened, follow_code code finish begin_again (at_the_start code) []]))] }
+  else
+    let ty = hty (join " → " (in_types ++ [if gives_bool then "Bool" else word]))
+    let whole = foldr (\x b -> PLam x None b) names (if gives_bool then truth_exp tr env f.body else word_exp tr env f.body)
+    let def = equation_of (define_fresh name (give_types [] [] whole ty)) k
+    let means_name = show_term (left_of def)
+    let says = str_concat [given_code, " ⇒ ", str_concat (map (\s -> s ^ " ⇒ ") sized), "gives u ", here, " [", args, "] (", if gives_bool then str_concat ["small (", means_name, ")"] else means_name, ")"]
+    let mine_laws = def :: map taken_off_law (filter (\k -> k != 0) tr.taken_off)
+    let finish now g = in_turn [now_given now, witness_term (snd (where_now now)), using (fit_def :: kept_def :: mine_laws ++ laws_for_code code)] g
+    let round_again now g = fail "it begins again without saying so"
+    { claim_of = name, claim_says = says, claim_listing = code, means_laws = [def], claim_tactics = [
+      deeply nested_products (with_help words_conv (in_turn [unpack, rewrite [gives_def], unpack, given_by begin_laws, opened, follow_code code finish round_again (at_the_start code) []]))] }
+
+-- where a theorem about code has come to: the place, and what the registers hold
+where_now : Thm -> (Term, Term)
+where_now th = match said th with
+  | App (App (App _ p) gs) _ -> (p, gs)
+  | _ -> fail "where_now"
+
+-- where the code of a function begins, if it is running here
+code_of : a -> Int
+code_of f = first_of_code (peek (addr f + 1))
+
+-- If a function was changed, its first instruction leads to the new code: there it begins.
+first_of_code : Int -> Int
+first_of_code a =
+  let w = peek a
+  if w >>> 27 == o_jal && field w 23 == 0 then first_of_code (a + 1 + signed_low w 23) else a
+
+-- ---------------------------------------------------------------- Euclid
+--
+-- The oldest program there is, for words without signs.
+
+euclid : Int -> Int -> Int
+euclid a b = if b == 0 then a else euclid b (urem a b)
+
+euclid_claim : Claim
+euclid_claim =
+  minus_is_plus
+  reaches_on
+  claim_for "euclid" (code_of euclid)
+
+euclid_code = theorem "euclid_code" euclid_claim.claim_says euclid_claim.claim_tactics
+
+-- ---------------------------------------------------------------- what it finds
+
+divides_def =
+  mul_defs
+  exists_def
+  equation_of (name_for "divides" (term_of "λd n. ∃k. n = k * d")) 2
+
+divides_nothing = theorem "divides_nothing" "divides d 0" [rewrite [divides_def], witness "0", rewrite mul_defs]
+
+divides_sum = theorem "divides_sum" "divides d m ⇒ divides d n ⇒ divides d (m + n)" [
+  rewrite [divides_def], unpack, witness "k + k'", using [add_over_mul]]
+
+divides_times = theorem "divides_times" "divides d n ⇒ divides d (q * n)" [
+  rewrite [divides_def], unpack, witness "q * k", using [mul_assoc]]
+
+sum_is_nothing = theorem "sum_is_nothing" "m + n = 0 ⇔ m = 0 ∧ n = 0" [induction "m", rewrite add_defs, rewrite (add_defs ++ num_free)]
+
+equal_back = theorem "equal_back" "x = y ⇔ y = x" [split_goal, using [], using []]
+
+nothing_is_sum = theorem "nothing_is_sum" "0 = m + n ⇔ m = 0 ∧ n = 0" [recall [("x", "0"), ("y", "m + n")] equal_back, using [sum_is_nothing]]
+
+-- what is left when something that is divided is taken away is divided too
+divides_left = theorem "divides_left" "∀k. k * d = m * d + r ⇒ divides d r" [
+  induction "m",
+  rewrite (mul_defs ++ add_defs), unpack, rewrite [divides_def], witness "k", using [],
+  intro, induction "k",
+  rewrite (sum_is_nothing :: nothing_is_sum :: mul_defs), unpack, using [divides_nothing],
+  rewrite mul_defs, unpack,
+  have "k * d = m * d + r" [by_linear []],
+  further [], using []]
+
+-- whatever divides b divides q * b + r if and only if it divides r
+common_step = theorem "common_step" "divides d (q * b + r) ∧ divides d b ⇔ divides d b ∧ divides d r" [
+  split_goal,
+  opened, split_goal, using [], given_by [divides_def], opened,
+  have "k * d = (q * k') * d + r" [by_linear ["q"]], by_law [("d", "d"), ("m", "q * k'"), ("r", "r")] [] divides_left, using [],
+  opened, have "divides d (q * b)" [using [divides_times]], split_goal, using [divides_sum], using []]
+
+value_none = theorem "value_none" "∀n. length l = n ⇒ (value l = 0 ⇔ l = zeros n)" [
+  induction "l", intro, induction "n", rewrite (value_defs ++ zeros_defs), rewrite size_laws,
+  intro, induction "n", rewrite size_laws, rewrite (concat [value_defs, zeros_defs, size_laws, list_free, [sum_is_nothing]]), unpack, for_all_of ["b"] (using (bit_defs ++ num_free))]
+
+less_through = theorem "less_through" "a < b ⇒ b < Suc m ⇒ a < m" [
+  unpack, given_by [less_is], opened, rewrite [less_is], have "m = Suc (a + (k + k'))" [by_linear []], witness "k + k'", using []]
+
+-- However large the numbers are, Euclid comes to an end; and what divides the result is just
+-- what divides both.
+euclid_ends =
+  euclid_claim
+  theorem "euclid_ends" "∀a b. value b < m ⇒ length a = 32 ⇒ length b = 32 ⇒ (∃n r. “euclid” n a b r ∧ length r = 32 ∧ (∀d. divides d (value r) ⇔ divides d (value a) ∧ divides d (value b)))" [
+    induction "m", rewrite less_laws,
+    intro, intro, split_on "b = zeros 32",
+    unpack, witness "1", witness "a", using (concat [euclid_claim.means_laws, [value_zeros, divides_nothing]]),
+    unpack, have "value b ≠ 0" [recall [("l", "b")] value_none, spec_given (0 - 1) ["32"], further [], using []],
+    forward [] division_is_right, forward [] division_lengths, opened, forward [] less_through,
+    spec_given 0 ["b", "snd (division a b)"], given_at (0 - 1) (forward []), opened,
+    witness "Suc n", witness "r", using (common_step :: euclid_claim.means_laws)]
+
+-- The end of the way. In the memory stands the code that the compiler of this world made of the
+-- text of Euclid; in registers 1 and 2 are any two numbers; light goes through the stones, day
+-- by day; and then in register 1 is what is divided by just those that divide both: their
+-- greatest common divisor.
+euclid_by_light = theorem "euclid_by_light" (str_concat ["henge w z o ⇒ beyond w z o ⇒ “code of euclid” u ⇒ night c f s m “start of euclid” g u ⇒ g [F, F, F, F] = zeros 32 ⇒ ",
+  "(∃k c' f' m' h. shines (repeated k a_day) w z o (stands c f s m) (stands c' f' s m') ∧ night c' f' s m' (g [T, T, T, T]) h u ∧ (∀d. divides d (value (h [F, F, F, T])) ⇔ divides d (value (g [F, F, F, T])) ∧ divides d (value (g [F, F, T, F]))))"]) [
+  unpack,
+  have "∀q. length (g q) = 32" [given_by [night_def], using []],
+  recall [("m", "Suc (value (g [F, F, T, F]))")] euclid_ends, spec_given (0 - 1) ["g [F, F, F, T]", "g [F, F, T, F]"], given_by less_laws, further [], opened,
+  forward [] euclid_code,
+  have "placed [g [F, F, F, T], g [F, F, T, F]] [F, F, F, T] g" [rewrite (next_way_def :: concat [placed_defs, rev_defs, rev_onto_defs, bumped_defs, bits_laws])],
+  forward [] light_brings, opened, witness "k", witness "c'", witness "f'", witness "m'", witness "h", using []]
+
+-- ---------------------------------------------------------------- any function of this world
+--
+-- What was done for Euclid can be done for whatever the compiler makes, as long as it only
+-- works with words: it may compare, compute, choose, use others that were copied into it, and
+-- begin again. (What calls, or makes things, or changes the memory, is beyond this so far.)
+
+type Verdict = Shown Lintel | Beyond String | Not_shown String
+
+code_is_right : String -> Verdict
+code_is_right name = match get_global name with
+  | None -> Beyond ("there is nothing called " ^ name)
+  | Some (g : Global) -> (match try_to (\() -> claim_for name g.entry) with
+    | Got_not why -> Beyond why
+    | Got (c : Claim) ->
+      let before = !steps_taken
+      match try_to (\() -> prove c.claim_says c.claim_tactics) with
+        | Got_not why -> if starts_with "it goes round" why then Beyond why else Not_shown why
+        | Got th ->
+          if not (same_term (said th) (statement c.claim_says)) || assumed th != [] then Not_shown "something else was shown"
+          else Shown (new_lintel ("code of " ^ name) c.claim_says th c.claim_tactics (!steps_taken - before) 0))
+
+-- put such a theorem up with the others, in the place of an older one about the same function
+keep_lintel : Lintel -> Unit
+keep_lintel (l : Lintel) = lintels := filter (\(o : Lintel) -> not (str_eq o.lintel_name l.lintel_name)) !lintels ++ [l]
+
+type Outcome a = Got a | Got_not String
+
+-- do it, or say why not
+try_to : (Unit -> a) -> Outcome a
+try_to f = try Got (f ()) with
+  | Fail m -> Got_not m
+  | _ -> Got_not "stopped"

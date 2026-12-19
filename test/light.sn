@@ -1,0 +1,72 @@
+-- Lockstep: the same instructions carried out by light and by the mirror.
+light_seed = ref 7
+
+rand n =
+  light_seed := !light_seed * 1103515245 + 12345
+  (!light_seed >>> 8) % n
+
+interesting = array_of 0 [0, 1, 0 - 1, 2, 31, 32, 33, 0x7fffffff, 0x80000000, 255, 0x12345678, 0 - 1000]
+
+some_value () = if rand 2 == 0 then interesting.[rand 12] else (rand 65536 << 16) .|. rand 65536
+
+light_main u =
+  begin_world ()
+  let h = build_henge the_kit
+  let n = h.works.net
+  let out = ref [str_concat ["stones ", str_int n.size_of_net, ", circles ", str_int (length n.all_circles), ", bits ", str_int (length n.all_bits), ", shared parts ", str_int (length n.all_shared), ", rays ", str_int n.rays.count]]
+  let memory = words 1024
+  let s = new_sky h (words_outside memory)
+  -- all that light can change: stones, memory, counts
+  let copy a =
+    let b = words (len a)
+    blit a 0 b 0 (len a)
+    b
+  let alike a b = same_words (addr a + 1) (addr b + 1) (len a)
+  let picture () = (copy h.works.lean, copy memory, [s.day, s.sent, s.sent_ones, s.steer, total_strikes s])
+  let as_in (lean, words, counts) = alike lean h.works.lean && alike words memory && counts == [s.day, s.sent, s.sent_ones, s.steer, total_strikes s]
+  let sent_back = ref 0
+  let m = new_mirror 1024
+  let bad = ref 0
+  let names = array_of 0 (range 0 21)
+  let per_op = array 32 0
+  let trial k =
+    let op = names.[k % 22]
+    for r = 1 to 15 do m.regs.[r] <- some_value ()
+    for i = 0 to 1023 do m.mem.[i] <- rand 1000000
+    m.pc <- rand 1000
+    let rd = rand 16
+    let w = if op < 18 then form1 op rd (rand 16) (rand 16) (if rand 2 == 0 then 0 else rand 32768) else form2 op rd (rand 8388608)
+    if op == 19 && rand 2 == 0 then m.regs.[rd] <- 0
+    if (op == 4 || op == 5) && rand 3 == 0 then
+      for r = 1 to 15 do m.regs.[r] <- rand 1000
+    if op == 12 && rand 2 == 0 then
+      for r = 1 to 15 do m.regs.[r] <- 5
+    m.mem.[m.pc] <- w
+    let before = show_instruction w m.pc
+    load_mirror s m
+    let t0 = total_strikes s
+    let before_it = if k < 110 then Some (picture ()) else None
+    live_instruction s
+    -- sent back, light undoes all of that; and then it does it again
+    (match before_it with
+      | Some p ->
+        let (_, _, counts) = p
+        let after_it = picture ()
+        while s.day > head counts do live_day_back s
+        if not (as_in p) then fail ("not undone: " ^ before)
+        live_instruction s
+        if not (as_in after_it) then fail ("not the same again: " ^ before)
+        sent_back := !sent_back + s.day - head counts
+      | None -> ())
+    per_op.[op] <- total_strikes s - t0
+    step_mirror m
+    let d = difference s m
+    if d != "" && !bad < 12 then
+      bad := !bad + 1
+      out := str_concat [before, "  ->  ", d] :: !out
+  (try iter trial (range 0 439) with
+    | Fail msg -> out := ("FAILED " ^ msg) :: !out)
+  out := str_concat ["days sent back ", str_int !sent_back] :: !out
+  out := str_concat ["bad ", str_int !bad, ", days ", str_int s.day, ", strikes ", str_int (total_strikes s), ", bits sent ", str_int s.sent] :: !out
+  out := join ", " (map (\op -> str_concat [nth op_names op, " ", str_int per_op.[op]]) (array_list names)) :: !out
+  ask ask_stopped (addr (join "\n" (rev !out))) 0 0

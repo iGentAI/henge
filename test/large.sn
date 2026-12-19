@@ -1,0 +1,5 @@
+-- The large proof, by itself: prints what was proved and how many steps it took.
+large_main u =
+  begin_world ()
+  note (str_concat [str_int (length !lintels), " theorems; the last: ", lintel_words (last !lintels)])
+  ask ask_stopped (addr "done") 0 0

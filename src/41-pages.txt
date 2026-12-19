@@ -1,0 +1,510 @@
+=== The law
+# The law
+In this world there is light and there are stones, and only one kind of event. Light
+goes straight ahead, one cell at each tick of time. Where a stone stands, it is turned.
+- A *sunwise* stone turns light to the right, a *widdershins* stone to the left. Below,
+these are the little wheels.
+- A *balanced* stone turns light left and right by turns. It leans the way it will turn
+the next.
+- Light does not touch light.
+
+{{ patch "................../................../..>...o...(......./................../................../.......(...(......./................../.................." }}
+
+Press *light* a few times, and look at the leaning stone. Then press *send it back*. The
+light turns round, the little wheels turn the other way; and by the same law all that has
+happened happens in reverse, until the light is back in its lamp and the stone leans as it
+did.
+
+This is all the physics there is. It has no arrow, and nothing is ever lost in it. That is
+not only seen but [[theorem:light_goes_back|proved]], for any number of stones.
+: In the source the law is [[def:the_law|one line]]. All light here goes by it, and all that is
+proved about light is proved of it. Like everything else it can be changed; and there are
+[[thing:Other worlds|other worlds]].
+{{ law_now }}
+
+=== The quarry
+# From a bend in the road to a memory
+Six puzzles on a small ground. A click changes what stands in a cell; a click on a number
+sends light in there.
+- [[thing:puzzle 1|Round two corners]] and [[thing:puzzle 2|Crossing]] need only stones
+that turn.
+- [[thing:puzzle 3|By turns]], [[thing:puzzle 4|From both sides]] and
+[[thing:puzzle 5|Every fourth]] need balanced stones, and begin to use that they remember.
+- [[thing:puzzle 6|Memory]] is the real thing: the cell of which every register of the
+henge is made. Light comes in carrying a bit, by the side it enters from. It must leave
+carrying the bit that was there before, and leave its own behind.
+
+The small networks of which the henge is built were not designed. They were found, by
+going through all there are, beginning with the smallest. The same search was made first
+for a world of mirrors, where every road leads both ways: there, with up to four balanced
+mirrors, in nine million networks, nothing could both keep a bit and be asked for it.
+
+=== A program for light
+# A program for light
+A photon can carry out a program. Where the light is, is how far the program has come; and the
+stones remember. With this one, every photon adds one to a number of three bits:
+
+{{ little_henge "\\[a, b, c] -> [Flip a, If a [] [Flip b, If b [] [Flip c]]]" }}
+
+Send light in a few times. Then send it back, and it counts down.
+- `Flip a` turns a bit round. A bit is kept in as many places as speak of it.
+- `If a [...] [...]` asks a bit, and light goes one way if it is 1, the other if it is 0. Where
+the ways meet, the bit is asked once more. So nothing has to be forgotten, not even which way
+light came.
+- `Times 3 [...]` goes round three times: a ring of three stones counts. `Copy a b` turns b
+round if a is 1.
+
+Write another one and press Ctrl+Enter. Each element is set where the roads are shortest, and
+the roads are laid while you wait. What [[theorem:ask_tells|asking]] and
+[[theorem:round_does|going round]] do is proved, wherever they stand.
+: The great circle was made in just this way, from a [[def:build_henge|program]] of some two
+hundred lines.
+
+=== One photon
+# One photon
+The [[thing:henge|great circle]] is a complete computer. In all of it there is one photon
+at a time.
+{{ henge_counts }}
+Where the light is, is what the computer is doing. How the stones lean is what it knows.
+It needs nothing else: no clock, no power, no signals.
+- The large circles are *registers*. When light goes round one, every bit moves one stone
+on.
+- The circles marked ×32 are *necklaces*: they send the light round some loop so many
+times, and then let it go on.
+- `r0` to `r15` are the words a program works with. The memory lies beyond the northern
+edge.
+- Between them stands the control: places where light asks a bit, and goes one way or the
+other.
+
+## Days
+Every day one photon comes from the east, does one instruction, and leaves. Before it, at
+dawn, trains of light pass through the circles that still hold yesterday's scraps, and
+take them away, each photon one bit. In a world where nothing can be lost, this is the
+only way to forget.
+
+Go there, and come closer until you can see the stones lean. Rest on one to read what it
+is. The board at the bottom of the window stops the light, or lets it go on strike by
+strike.
+
+And it can *send it back*. Then the stones undo what they have worked out, day by day, until
+only the question is left. For that, what was sent to the sky has to come down again, photon
+by photon: it is all that was missing.
+: Press *listen*, and every part of the mechanism rings as light passes: each has its own note.
+
+=== Let light work it out
+# Let light work it out
+Anything that can be computed here can be computed by that one photon. Write an expression
+and press Ctrl+Enter.
+
+{{ light_question "gcd 1071 462" }}
+
+{{ light_question "sort str_cmp [\"stone\", \"light\", \"henge\"]" }}
+
+The expression is compiled for this machine as usual. Then the stones carry out the code,
+one instruction a day, with this machine's memory before them. What they write stays in
+their dream.
+
+For everyday work the same instructions are carried out by a faster body, which your
+browser provides. The whole list of them fits [[def:step_mirror|on one page]]. That the
+stones do what it says is [[theorem:henge_runs|proved]], for every program. That your browser
+does is only tested, with 67 million instructions.
+: You can also watch light do any single instruction of this machine's own past. For that,
+ask why.
+
+=== Ask why
+# Ask why
+> 6 * 7
+Press *why?* beside this answer. The world lives through the last moment again, looks at
+every instruction in it, and follows the first letter back: to where it was drawn, through
+the texts it stood in, to the multiplication, and to whoever wrote the question.
+
+Then change the question and ask again. Now the story ends at your own finger.
+
+## Anything at all
+Press *why?* at the top of the window and then click on anything at all: a letter, the
+ground, a moving light, the button itself. Or use the right mouse button. You are told which
+instruction painted that point, in what words of the source, with which values at hand, and
+who had asked for it. Each of these can be asked about in turn; or ask for *the whole story*.
+
+So a chain of causes can be followed, through the source and back through time. It ends in
+one of three ways: in something written in the source, in something you did, or in light
+and stones, which follow a law that has no why.
+: Asking costs the world about half a second. It then has some ten or twenty million
+instructions before it, and can tell you about every one.
+
+=== One moment
+# One moment
+Every picture you see here is made afresh, by some ten or twenty million instructions.
+They can all be looked at.
+
+{{ moment_button }}
+
+Each call is a bar as long as it took, and beneath it stand the calls it made. Click a bar
+to come closer, or use the wheel, until there are single instructions, each with the words
+it comes from and what it gave. Any of them can be asked why.
+
+At the foot stands how much each chapter did itself. Rest on one, and see where in the
+moment it was at work.
+: This is also how one finds out where the time goes. When you have made something, and it is
+slow, take a moment of it apart.
+
+=== The past
+# The past
+Press *past* at the top of the window. You can look at every moment since you came, go
+through it picture by picture, or let it go on from there.
+
+This is not a recording. Between two messages from outside, this machine can only do one
+thing; so the world just remembers what it told it, and lets a second machine live through
+it again. What you see is the past, happening again.
+- You can ask *why* about anything that was to be seen then.
+- You can *make it the present*. Then what came after has never been.
+
+So nothing you do here can do harm. Change what you like.
+
+## What if
+Above the line of time stand the things you did: keys as letters, presses as dots. Pick one
+out and ask *what if you had not?* Then all that happened since is lived again without it,
+and everything else as it was. You see how it would be now, and what would differ. If you
+like it better, *let it be so*.
+
+Or suppose that something had been otherwise from some moment on. Write a definition, such
+as `turf = rgb 70 34 40`, and *suppose it*.
+: To say that one thing is the reason for another is also to say that without it things
+would have gone another way. Here one can look.
+
+=== The language
+# The language
+Everything here is written in Sarsen, a small language of functions. Types are found, not
+written. Change these, and press Ctrl+Enter:
+> map (\x -> x * x) (range 1 10)
+> fold (\a b -> a + b) 0 (range 1 100)
+> filter (\w -> str_len w > 4) ["stone", "sun", "light", "moon"]
+> \f g x -> f (g x)
+> 1 + "two"
+Names in blue are links: rest on one to see what it is, click to go to its source. What
+you see is drawn by [[def:paint_plain|paint_plain]]; letters are drawn by
+[[def:draw_glyph|draw_glyph]] from strokes that are [[def:letter_drawings|written down]]
+too; this page was set by [[def:typeset|typeset]].
+
+The compiler is one of the chapters. It has compiled all of this, itself included, on this
+machine. When the result compiles everything once more, the code comes out the same, word
+for word.
+: How it is written stands on [[thing:How to write it|a page of its own]].
+
+=== How to write it
+# How to write it
+Sarsen is small; here is nearly all of it. Change what you like, and press Ctrl+Enter.
+> let twice x = x + x
+>> twice (twice 5)
+To use a function, write behind it what it is given. What is indented further belongs to the
+line above. A function without a name is written like this:
+> map (\n -> n * n) (range 1 5) ++ [100]
+Lists are taken apart by their form, and so is everything else that was put together:
+> let sum_of xs = match xs with
+>>   | [] -> 0
+>>   | x :: more -> x + sum_of more
+>> sum_of [1, 2, 3, 4]
+> if 7 % 2 == 1 && "stone" != "light" then "odd " ^ str_int 7 else "even"
+Most things never change once they are made. What shall change says so:
+> let mut n = 1
+>> while n < 1000 do n <- n + n
+>> n
+> let a = array 5 0
+>> for i = 0 to 4 do a.[i] <- i * i
+>> a
+> try nth [1, 2] 5 with
+>>   | Fail why -> 0 - 1
+## Types
+Types are found by themselves. You can make your own, by what they are made of or by what they
+have:
+    type Shape = Circle Int | Box Int Int
+    type Ball = { mut at : Int, size : Int }
+    area s = match s with
+      | Circle r -> r * r * 22 / 7
+      | Box a b -> a * b
+- `b.size` is a part of a ball, `b.at <- 5` changes one, `{ b with size = 3 }` is another ball.
+- `ref 0` is a thing that holds something: `!r` is what it holds, `r := 1` puts something else in.
+- `x |> f` is `f x`. `'a'` is the number of a letter. `-- ` begins a remark.
+: Numbers are whole and have 32 bits. Where parts are needed, 65536 counts as one: then
+[[def:mulq|mulq]] multiplies and [[def:ratio|ratio]] divides. For all that can be used, press
+*find* and write a name or a type.
+
+=== How to paint
+# How to paint
+Whatever paints is given a corner `x`, `y` of the plain, and is carried out anew for every picture.
+`u 10` is ten steps on the plain; y grows downwards. Change this one:
+{{ living_text "\\x y ->\n  box (x + u 40) (y + u 40) (x + u 200) (y + u 200) rust 256\n  spot (x + u 330) (y + u 120) (u 80) gold 256\n  stroke (x + u 460) (y + u 200) (x + u 600) (y + u 40) (u 12) sky 256\n  write \"words\" (x + u 640) (y + u 135) (u 40) 100 bone" }}
+- [[def:box|box]] and [[def:rounded|rounded]] are rectangles, [[def:spot|spot]] a disc,
+[[def:hoop|hoop]] a ring, [[def:stroke|stroke]] a line. The last number is how much it covers: 256 is
+all.
+- [[def:write|write]] needs a size and a weight; [[def:text_width|text_width]] says how long it will
+be.
+- A colour is `rgb 240 196 110`, or a name: `bone` `gold` `rust` `moss` `sky` `lilac` `faint` `night`.
+## Time, the mouse, sound
+- `now ()` counts milliseconds. [[def:sine|sine]] and [[def:cosine|cosine]] take an angle, of which
+65536 are a whole turn: `mulq (sine a) (u 50)` goes to and fro by fifty steps.
+- The mouse is at `px input.mx`, `py input.my`. [[def:over|over]], [[def:press_in|press_in]] and
+[[def:click_in|click_in]] ask about a rectangle.
+- [[def:button|button]] is true when it was clicked; [[def:slider|slider]] gives the value the mouse has
+given it; [[def:ring_note|ring_note]] rings.
+## As a thing of its own
+    sun = { wide = u 200, high = u 200, live = \x y -> spot (x + u 100) (y + u 100) (u 90) gold 256 }
+Add this to the world, and the line `{{ sun }}` puts it on any page. If it is to move by itself, let it
+say `keep_moving 100`.
+
+=== Make something
+# Make something
+This is a place to work in, not only to look at. Here is something that lives, and above it
+the few lines that it is. They are carried out anew for every picture. Change a number in them,
+and press Ctrl+Enter.
+
+{{ living_texts first_texts }}
+
+If you spoil it, it lives on as it was until the text makes sense again; Ctrl+Z takes back what
+you wrote. And *why?* works here as everywhere: ask it about a leaf.
+: There is a page on [[thing:How to paint|how to paint]], and one on
+[[thing:How to write it|how the language is written]].
+
+=== Add it to the world
+# Add it to the world
+What you write can have a name. Then it is a part of this world like everything else: it is
+compiled at once, can be used everywhere, and gets a stone of its own below.
+
+{{ workbench "-- the numbers of the rabbits\nrabbits n = if n < 2 then n else rabbits (n - 1) + rabbits (n - 2)" }}
+> map (\n -> n * n) (range 0 12)
+
+Add `rabbits`, and then use it in the question above: `map rabbits (range 0 12)`.
+
+## A page of your own
+Press *new page* at the top, or *edit* at the upper right of any page, this one too, to see how
+it is written. A line in double braces is a living thing: any expression that gives a
+[[type:Widget|Widget]].
+: For instance `{{ patch "....../.>..o./......" }}` is a ground to play on, and
+`{{ light_question "1 + 1" }}` a question for the light.
+
+=== A copy of the world
+# A copy of the world
+This world can be copied just as it stands, with all that is in it. The copy does one thing,
+beside this world and out of sight. Then it tells what it has found, and is gone.
+
+Here is a question that takes a while. Let a copy answer it, and go on walking meanwhile:
+
+{{ copied_question "-- how many numbers below ten million are prime?\nlet prime n =\n  let go d = d * d > n || (urem n d != 0 && go (d + 2))\n  go 3\nlet count n found = if n >= 10000000 then found else count (n + 2) (if prime n then found + 1 else found)\ncount 3 1" }}
+
+## Try it there first
+What happens to a copy has not happened here. So when you have changed a definition, you need not
+put it in place at once: press *try it in a copy*. The copy makes the change, computes again what
+depends on it, proves again all theorems that speak of it, and tells you what would fall.
+: What the compiler itself needs is always tried there first. For if that were spoilt, nobody could
+set it right again.
+
+## A henge of your own
+Where the stones stand is worked out too, by [[def:survey|a surveyor]] who gives every stone its
+place and lays every road. Tell him something else: go to
+[[def:register_places|register_places]], for instance, and have the registers stand nearer to the
+middle, at 430 instead of 500. To survey a ground takes more room than is left in a world so full
+of things. So a copy goes to do it that first forgets everything else. After a minute or so the
+great circle is laid anew, in its new form; and it computes as before.
+: What a copy has found comes into this world like a key that was struck. So for the past it makes
+no difference where that was worked out, or how long it took.
+
+=== All of it
+# All of it
+Press *map*, and you see where everything stands; a click on a name leads there. To the south
+lies the whole source. There is nothing else, but for a page of machine code and the few things
+your browser does: a screen, a keyboard, and the fast body.
+{{ source_counts }}
+Press *find*, or the key `/`, and write a name, some words, or a type: `List a -> Int` finds
+what makes a number of a list.
+
+Go close to a definition and press *change*. What you write is checked; then everything
+that depends on it is compiled again, and is in place at once. Press *who uses it?* and
+roads lead to all that do. Press *its code*, and you see what the compiler has made of it, each
+instruction in the words of the text, and how often it was just carried out.
+- [[def:turf|turf]] is the colour of the ground the stones stand on.
+- [[def:glow_time|glow_time]] says how long a wire glows when light has passed.
+- [[def:ease|ease]] is how flights begin and end.
+- [[def:frame|frame]] is where every picture begins, and [[code:frame|here]] is its code.
+
+If it goes wrong, there is the past.
+
+=== Always
+# Always
+Some questions have answers without any time in them. Why does reversing a list twice give
+the list back? Not because something happened, but because it follows.
+
+To the east stand such things as follow: [[thing:trilithons|the trilithons]]. Click one and
+ask why it is always so. You are led down, from step to step, to the
+[[def:truth|two]] [[def:eta|axioms]] of the logic.
+- [[theorem:rev_rev|rev_rev]] speaks of the function `rev` as it stands in the source of
+this world, not of a copy.
+- [[theorem:cell_exchanges|cell_exchanges]] speaks of the cell of memory you can build in
+the quarry.
+- [[theorem:stones_add|stones_add]] says why the stones can add: numbers of any length,
+column by column, by the very steps the light takes in the henge.
+
+A theorem can only be made by the [[def:deduct|rules]] in one short chapter. All the rest,
+however clever, has to ask them. So this chapter is all that must be believed.
+
+Because none of it is said of copies, it can also cease to be so. Change something that a
+theorem speaks of, and it is proved again. If that cannot be done any more, the stone falls,
+and with it all that rest on it. On [[thing:The avenue|the next page]] you can try that with
+the law of light itself.
+
+=== The avenue
+# The avenue
+From the henge an avenue leads north-east, towards the sunrise at midsummer. Every stone in
+it is a theorem that this world has proved, and each stands only on others further out. At
+the entrance is the [[menhir:henge_runs|heel stone]], which they carry:
+
+*Whatever program stands in the memory, whatever the registers hold: as long as no instruction
+says to halt, the light that goes through these stones, day by day, does what the instruction
+set says.*
+
+{{ avenue_counts }}
+
+This is not said of a drawing or a model. The [[def:the_plan|plan]] by which these stones were
+set is read by the proof itself: it gives each of them a name, follows the light from place to
+place, and finds out what every part does, as one would explore a machine whose makers are
+gone.
+- [[theorem:ask_tells|An element]] is followed stone by stone, whatever the stones hold.
+- [[theorem:round_does|A necklace]] does something as often as it has stones.
+- [[theorem:adder_works|A part]] does what its name says: this one adds.
+- [[theorem:one_day_goes|A day]] does one instruction, and [[theorem:dawn_cleans|dawn]] leaves
+nothing behind.
+- [[theorem:product_is_right|A month]] is a product, or [[theorem:division_is_right|a quotient]]:
+in numbers, not only in bits.
+
+Two things are taken for granted. One is that the roads between the stones lead where the plan
+has them. The other is that what lies beyond the northern edge answers as a memory does. The
+first can be [[thing:See for yourself|tested]] here, by light, on every road.
+: Stop the light with *pause*, and ask the board what the part does that it is in.
+
+## If the law were another
+Go to [[def:the_law|the law]], press *change*, and take the `s + s` away: then a stone turns light
+the same way every time, whatever it remembers. Put it in place. In the great circle light loses
+its way at once. And look at [[thing:avenue|the avenue]]: all that speaks of light is proved
+again, or falls. What is left standing speaks of numbers and lists, and would be so in any world.
+Write it as it was, and all the stones rise.
+
+=== The altar stone
+# The altar stone
+The heel stone speaks of all programs at once. What does a certain one do? Here that is asked
+of the oldest there is:
+
+    euclid a b = if b == 0 then a else euclid b (urem a b)
+
+The compiler of this world has made [[code:euclid|seven instructions]] of it. They are read from
+the memory where they stand, and followed, whatever the registers hold:
+[[theorem:euclid_code|the code does what this text says]]. It comes to an end for all numbers,
+and [[theorem:euclid_ends|what divides the result]] is just what divides both. And since light
+does what instructions say:
+
+*Whatever two numbers stand in registers 1 and 2: light that goes through these stones finds
+their greatest common divisor.*
+
+That is the [[menhir:euclid_by_light|altar stone]]. It lies in the middle of the henge. Under it
+are only the law of light, the plan of the stones, a memory that answers as memories do and
+holds these instructions, and what it means to count.
+
+{{ light_question "euclid 1071 462" }}
+
+It speaks of this very function. Let it take `urem b a`, and the altar stone falls. But the one
+that says that the code does what the text says still stands: the compiler has done its part.
+
+## Your own
+The same can be asked of what you write, as long as it only works with numbers. Go close to any
+definition and press *is its code right?* Then the code that the compiler made of it is
+followed for all that it may ever be given, and compared with the text.
+
+{{ workbench "-- the larger of two, but never more than a hundred\nlarger a b = if a > b then min a 100 else min b 100" }}
+: So the compiler need not be trusted: what it has made can be proved, one function at a time.
+
+=== Other worlds
+# Other worlds
+The law might be another. A stone could send light back to where it came from, or let it go
+straight on. Choose what it should do, by turns. Then the quarry goes through all networks of one
+stone and of two, and finds out which of the six things can be had of which the great circle is
+made.
+
+{{ other_worlds }}
+
+In each picture light goes through what was wished for, line by line: `p 1 → b 0` says that light
+which comes by `p` while a 1 is kept leaves by `b`, and then a 0 is kept.
+
+Where all six can be had, you can *go there*. Then that is the law here, and all else follows by
+itself. The elements are those that were just found; the plan is drawn with them; the great circle
+is laid anew, and computes as before; and all that is proved about light is proved again.
+
+There is one such world besides this one. In it every stone is by turns an open door and a closed
+one. Two stones of [[thing:avenue|the avenue]] fall there: those that say that light which is sent
+back undoes what it did. But it is enough to turn all stones over first, and once more in the end;
+and that [[theorem:light_goes_back_turned|is proved]], for every law under which a single stone
+does it.
+: Nobody looked for such a world by thinking about it. The same search that found the elements of
+this one was let loose on all laws that treat the four sides of a stone alike.
+
+=== Prove it yourself
+# Prove it yourself
+To prove something is to take it apart until what is left is plain. The buttons are the
+moves that would change something. Choose one of the puzzles, or write what you want to
+show, and go on until nothing is left to be shown.
+
+{{ proving }}
+
+The first need two or three moves. Later ones need what has been shown before: prove that,
+*set it up as a stone*, and from then on it can be used.
+: Signs that your keyboard lacks can be written `=>` `<=>` `/\` `\/` `~` `!=` `forall x.`
+and `exists x.`
+
+=== See for yourself
+# See for yourself
+You have been told a good many things on this walk. None of them need be taken on trust.
+This machine can put them to the test, now.
+
+{{ see_for_yourself }}
+
+Whatever you change here, these should still hold. The first speaks of the source as it
+stands at this moment, your changes included.
+: How each is tested is written down in the chapter [[thing:source:witness|witness]].
+
+=== Keep it, or send it
+# Keep it, or send it
+What you change here stays only while this window is open. There are ways to make it last.
+
+*Keep* the whole world as it is now. That is a file of its own; when it is opened, it goes on from
+there.
+{{ keep_button }}
+
+Or write a *letter*. It says in plain words only what is not as it was: the definitions that you
+have changed or added, and your pages. Whoever puts it into his own Henge has the same there.
+{{ letter_desk }}
+: A letter cannot do anything outside this page, for nothing here can. But it may change whatever
+there is here. So let a copy try it first; and if it was not good, there is [[thing:The past|the
+past]].
+
+## A new one
+What you change is put into place in a world that goes on. But once this world was raised from its
+source, from the first instruction on; and with the source as it is now it can raise another. A copy
+makes a small image that can do nothing but [[def:henge_main|compile]]. That compiles all chapters,
+proves all theorems, and lays out a plain of its own. That takes a few minutes; go on walking.
+{{ raise_desk }}
+: If you have changed nothing, the new world is the same as this one was before you came, word for
+word. So all that it takes to make this file is in this file.
+
+=== What this is
+# What this is
+Henge is one file. It holds a computer, from the physics up; the language it is written in,
+with its compiler; this plain and everything on it; and the proofs. It asks for nothing
+from anywhere. You can keep it, give it away, and open it in years to come.
+: And if there are no browsers then: whoever opens the file as a text finds at its beginning how to
+raise this world without one, by a short program in C.
+
+It was made in a single day, by a machine of another kind, which was asked what it would
+build if it had the time. This is what it wanted to see: a computer where no answer ends
+in *because it is so*, until one comes to a law.
+
+Its limits are these. It is slow where it is deep: the stones do some hundred instructions
+a second, where your browser does a billion. It speaks only its own language. And it cannot
+say why its law is as it is. That law was chosen, and there are [[thing:Other worlds|others]].
+It is one of the simplest under which light can remember.

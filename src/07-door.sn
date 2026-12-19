@@ -1,0 +1,61 @@
+-- Door: how the machine asks the world for something.
+--
+-- The machine can do only one thing to the world: stop. Before it does, it leaves in memory
+-- what it wants, and when it goes on, the answer is there.
+
+door = 64
+door_scale = 72
+door_time = 73
+door_clock = 74
+door_zone = 75
+-- (said by the machine, with every picture) 1 while somebody can write: a device without keys shows
+-- some then
+door_writing = 76
+door_count = 80
+door_events = 128
+
+ask_frame = 1
+ask_wait = 2
+ask_code = 3
+ask_sound = 4
+ask_stopped = 5
+ask_snapshot = 6
+ask_past = 7
+ask_look = 8
+ask_return = 9
+ask_save = 10
+ask_copy = 11
+ask_reply = 12
+ask_note = 13
+ask_recall = 14
+ask_keep = 15
+ask_address = 16
+-- (for copies of the world, see Copies; the last but one and the one before it are said by a copy)
+ask_split = 17
+ask_away = 18
+ask_take = 19
+ask_found = 20
+ask_so_far = 21
+ask_let_go = 22
+-- (said by a copy that has made the first image of a new world: see Raising)
+ask_raise = 23
+
+-- stop until the world has answered a request
+ask : Int -> Int -> Int -> Int -> Unit
+ask what a b c =
+  poke door what
+  poke (door + 1) a
+  poke (door + 2) b
+  poke (door + 3) c
+  halt ()
+
+now () = peek door_time
+
+-- tell the world something in passing
+note : String -> Unit
+note s = ask ask_note (addr s) 0 0
+
+-- Tell the world where one went: it writes that into the address of the page, so that it can be
+-- passed on (see `follow` in Pages for the form of it).
+tell_place : String -> Unit
+tell_place l = ask ask_address (addr l) 0 0

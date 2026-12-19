@@ -1,0 +1,20 @@
+-- Survey the ground for the stone machine, then let light check every wire.
+ground_main u =
+  begin_world ()
+  let out = ref []
+  let tell s =
+    note s
+    out := s :: !out
+  let work () =
+    let h = build_henge the_kit
+    let g = survey h.works tell
+    note "done"
+    stones_on g
+    tell (str_concat ["light arrives rightly along all ", str_int (check_by_the_law g), " wires"])
+    let again = unpack_ground h.works (pack_ground g)
+    stones_on again
+    tell (str_concat ["and along ", str_int (check_by_the_law again), " after keeping"])
+    tell (str_concat ["total length ", str_int (sum (array_list g.wire_length))])
+  (try work () with
+    | Fail m -> tell ("FAILED " ^ m))
+  ask ask_stopped (addr (join "\n" (rev !out))) 0 0

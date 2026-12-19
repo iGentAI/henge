@@ -1,0 +1,252 @@
+-- Finding: where is it?
+--
+-- Everything here has a place, but nobody knows them all. One can ask by a name or a part
+-- of it, by words that occur somewhere, or by what a function should do: whoever looks for
+-- something that makes a number of a list writes  List a -> Int.
+
+type Found = { f_link : String, f_kind : String, f_name : String, f_about : String, f_rank : Int }
+
+type Finder = { mut finding : Bool, find_line : Editor, mut sought : String, mut found_all : List Found, mut at_found : Int }
+
+finder : Finder
+finder = { finding = False, find_line = new_editor "" True, sought = "", found_all = [], at_found = 0 }
+
+open_finder : Unit -> Unit
+open_finder () =
+  let f = finder
+  f.finding <- True
+  f.find_line.anchor <- 0
+  f.find_line.caret <- str_len f.find_line.body_text
+  focus := Some f.find_line
+
+close_finder : Unit -> Unit
+close_finder () =
+  finder.finding <- False
+  focus := None
+
+-- ---------------------------------------------------------------- seeking
+
+lower_case : String -> String
+lower_case s =
+  let b = buf ()
+  for i = 0 to str_len s - 1 do
+    let c = str_at s i
+    put_char b (if is_upper c then c + 32 else c)
+  buf_str b
+
+-- where q, in small letters, occurs in s at or after i, whatever letters are used there;
+-- or -1. Source and text are gone through for every key that is struck, so this looks at
+-- the memory itself: four characters lie in a word.
+seek_text : String -> String -> Int -> Int
+seek_text s q i =
+  let p = addr s + 1
+  let n = str_len s - str_len q
+  let m = str_len q
+  let small i =
+    let c = (peek (p + (i >> 2)) >>> ((i .&. 3) << 3)) .&. 255
+    if c >= 'A' && c <= 'Z' then c + 32 else c
+  let first = str_at q 0
+  let same_at i j = j == m || (small (i + j) == str_at q j && same_at i (j + 1))
+  let go i = if i > n then 0 - 1 else if small i == first && same_at i 1 then i else go (i + 1)
+  if m == 0 then i else go i
+
+-- how well a name fits: 0 exactly, 1 begins so, 2 contains it, 9 not at all
+fits_name : String -> String -> Int
+fits_name q name =
+  let i = seek_text name q 0
+  if i < 0 then 9 else if i > 0 then 2 else if str_len name == str_len q then 0 else 1
+
+definition_found : Global -> Int -> Found
+definition_found (g : Global) rank =
+  let r = first_remark g.source
+  { f_link = "def:" ^ g.gname, f_kind = "in " ^ g.home, f_name = str_concat [g.gname, " : ", show_ty g.gty], f_about = r, f_rank = rank }
+
+-- every definition that has a source
+all_definitions : Unit -> List Global
+all_definitions () = filter (\(g : Global) -> g.source != "") (vec_list (!the_world).ids)
+
+by_name : String -> List Found
+by_name q =
+  let keep rank make = if rank < 9 then Some (make rank) else None
+  -- a theorem is better shown as what it says
+  let is_law (g : Global) = str_eq g.home "theorems" && exists (\(l : Lintel) -> str_eq l.lintel_name g.gname) !lintels
+  let defs = filter_map (\(g : Global) -> if is_law g then None else keep (fits_name q g.gname) (definition_found g)) (all_definitions ())
+  let kinds = filter_map (\(n, (d : Data)) -> if d.data_source == "" then None else keep (fits_name q n) (\r -> { f_link = "type:" ^ n, f_kind = "a type in " ^ d.data_home, f_name = n, f_about = one_line (skip_remarks d.data_source) 100, f_rank = r })) (tbl_list (!the_world).types)
+  let makers = filter_map (\(n, (c : Con)) -> if str_eq n c.con_type || (get_data !the_world c.con_type).data_source == "" then None else keep (fits_name q n) (\r -> { f_link = "type:" ^ c.con_type, f_kind = "makes a " ^ c.con_type, f_name = n, f_about = "", f_rank = r + 1 })) (tbl_list (!the_world).cons)
+  let laws = filter_map (\(l : Lintel) -> keep (fits_name q l.lintel_name) (\r -> { f_link = "theorem:" ^ l.lintel_name, f_kind = "a theorem", f_name = l.lintel_name, f_about = lintel_words l, f_rank = r })) !lintels
+  let places = filter_map (\(t : Thing) ->
+    let chapter = starts_with "source:" t.label
+    let name = if chapter then str_sub t.label 7 (str_len t.label - 7) else t.label
+    keep (fits_name q name) (\r -> { f_link = "thing:" ^ t.label, f_kind = if chapter then "a chapter" else "a place", f_name = name, f_about = if chapter then one_line (chapter_intro name) 110 else "", f_rank = if r == 0 then 0 - 1 else r })) !things
+  concat [places, defs, kinds, makers, laws]
+
+-- definitions and pages in which these words occur
+by_words : String -> List String -> List Found
+by_words q known =
+  let named (g : Global) = mem_str ("def:" ^ g.gname) known
+  let pages = filter_map (\(part, text) -> if seek_text text q 0 < 0 then None else Some { f_link = "thing:" ^ part, f_kind = "a page", f_name = part, f_about = line_with text q, f_rank = 4 }) book_parts
+  -- no more than can be shown
+  let go (gs : List Global) left = match gs with
+    | [] -> []
+    | g :: r ->
+      if left == 0 then []
+      else if seek_text g.source q 0 < 0 || named g then go r left
+      else { definition_found g 5 with f_about = line_with g.source q } :: go r (left - 1)
+  pages ++ go (all_definitions ()) 12
+
+book_parts : List (String, String)
+book_parts = concat_map text_parts ["pages.txt", "gallery.txt"]
+
+-- the line of a text in which some words occur first
+line_with : String -> String -> String
+line_with text q =
+  let i = seek_text text q 0
+  let back i = if i > 0 && str_at text (i - 1) != '\n' then back (i - 1) else i
+  let a = back (max 0 i)
+  one_line (str_sub text a (str_index text '\n' a - a)) 110
+
+-- Definitions of a type. The variables of the question may stand for anything; those that
+-- are exactly of the type come first, and the more a function leaves open, the later.
+by_type : String -> List Found
+by_type q =
+  let w = !the_world
+  let asked = try Some (parse_decl ("it : " ^ q)) with
+    | _ -> None
+  match asked with
+    | Some (DSig _ t) ->
+      let (exact, _) = scheme_of [] (expand w t)
+      let open_places t = match repr t with
+        | TGen _ -> 1
+        | TCon _ ts -> fold (\n t -> n + open_places t) 0 ts
+        | TFun a b -> open_places a + open_places b
+        | _ -> 0
+      let fit (g : Global) =
+        if g.arity == 0 then None
+        else if same_type exact g.gty then Some (definition_found g 0)
+        else
+          let cx = new_cx w scratch_chapter
+          if unify (resolve cx 0 t) (instantiate cx g.gens g.gty) then Some (definition_found g (1 + open_places g.gty)) else None
+      (try filter_map fit (all_definitions ()) with
+        | _ -> [])
+    | _ -> []
+
+seek_all : String -> List Found
+seek_all text =
+  let q = lower_case text
+  if str_len q < 2 then []
+  else
+    let all = if str_search text "->" 0 >= 0 then by_type text
+      else
+        let named = by_name q
+        if length named >= 12 || str_len q < 3 then named else named ++ by_words q (map (\(r : Found) -> r.f_link) named)
+    let order (a : Found) (b : Found) = if a.f_rank != b.f_rank then a.f_rank - b.f_rank else str_len a.f_name - str_len b.f_name
+    take 12 (sort order all)
+
+go_to_found : Found -> Unit
+go_to_found (r : Found) =
+  close_finder ()
+  follow r.f_link
+
+-- on the glass: is the window as narrow as that of a telephone?
+narrow_glass : Unit -> Bool
+narrow_glass () = px (screen_w ()) < u 480
+
+-- ---------------------------------------------------------------- the panel
+
+paint_finder : Unit -> Unit
+paint_finder () =
+  let f = finder
+  let w = px (screen_w ())
+  let wide = min (u 760) (w - u 24)
+  let x = (w - wide) / 2
+  let y = u 52
+  let tall = u 40
+  -- these keys are not for the line
+  if struck k_escape then close_finder ()
+  if struck k_down then f.at_found <- f.at_found + 1
+  if struck k_up then f.at_found <- f.at_found - 1
+  f.at_found <- clamp 0 (max 0 (length f.found_all - 1)) f.at_found
+  let high = u 56 + tall * length f.found_all
+  rounded x y (x + wide) (y + high) (u 8) (rgb 34 40 51) 252
+  rounded (x + u 10) (y + u 10) (x + wide - u 10) (y + u 42) (u 5) (rgb 14 17 22) 256
+  let accept = run_editor f.find_line (x + u 20) (y + u 14) (wide - u 40)
+  let text = f.find_line.body_text
+  if text == "" then write "a name, some words, or a type such as  List a -> Int" (x + u 28) (y + u 35) (u 15) 100 faint
+  if not (str_eq text f.sought) then
+    f.sought <- text
+    f.found_all <- seek_all text
+    f.at_found <- 0
+  if str_len text > 1 && f.found_all == [] then write "nothing of this kind" (x + wide - u 150) (y + u 31) (u 13) 100 faint
+  iteri (\i (r : Found) ->
+    let a = y + u 50 + i * tall
+    let here = over x a (x + wide) (a + tall)
+    if here && input.moved_now then f.at_found <- i
+    if i == f.at_found then rounded (x + u 6) a (x + wide - u 6) (a + tall) (u 5) (rgb 52 60 76) 256
+    let kind_wide = text_width r.f_kind (u 12)
+    clipped 0 0 (sx (x + wide - kind_wide - u 30) >> 8) (screen_h ()) (\() -> write r.f_name (x + u 18) (a + u 17) (u 15) 110 (if i == f.at_found then gold else bone))
+    write r.f_kind (x + wide - kind_wide - u 18) (a + u 17) (u 12) 100 faint
+    clipped 0 0 (sx (x + wide - u 18) >> 8) (screen_h ()) (\() -> write r.f_about (x + u 18) (a + u 33) (u 12) 100 faint)
+    if click_in x a (x + wide) (a + tall) then go_to_found r) f.found_all
+  if accept && f.found_all != [] then go_to_found (nth f.found_all f.at_found)
+  -- a press elsewhere puts it away
+  if over x y (x + wide) (y + high) then cover () else if input.pressed then close_finder ()
+
+-- ---------------------------------------------------------------- who uses what
+
+-- Roads from one definition to all that use it, and to all it uses itself.
+type Web = { web_of : Stone, web_pieces : List Piece, web_high : Int, web_ends : List (Stone, Bool) }
+
+the_web : Ref (Maybe Web)
+the_web = ref None
+
+show_web : Stone -> Unit
+show_web (s : Stone) = match !the_web with
+  | Some (w : Web) when same w.web_of s -> the_web := None
+  | _ ->
+    let users = map (\(g : Global) -> g.gname) (users_of s.stone_name)
+    let used = match get_global s.stone_name with
+      | Some (g : Global) -> g.deps
+      | None -> []
+    let stones_of names = filter_map (\n -> match tbl_get stones n with
+      | Some (o : Stone) when not (same o s) -> Some o
+      | _ -> None) names
+    let by = stones_of users
+    let to_ = stones_of used
+    let listing title ss = if ss == [] then []
+      else Word (str_concat [str_int (length ss), " ", title]) 4 "" True :: map (\(o : Stone) -> Word o.stone_name 3 ("def:" ^ o.stone_name) True) (sort (\(a : Stone) (b : Stone) -> str_cmp a.stone_name b.stone_name) ss)
+    let (ps, y1) = set_words (listing "use it:" by) 0 (u 560) (u 16) (u 14) (u 20) bone []
+    let (ps, y2) = set_words (listing "are used by it:" to_) 0 (u 560) (if by == [] then u 16 else y1 + u 28) (u 14) (u 20) bone ps
+    the_web := Some { web_of = s, web_pieces = rev ps, web_high = y2 + u 14, web_ends = map (\o -> (o, True)) by ++ map (\o -> (o, False)) to_ }
+
+paint_web : Unit -> Unit
+paint_web () = match !the_web with
+  | None -> ()
+  | Some (w : Web) ->
+    let s = w.web_of
+    let x = s.bx - u 12
+    let y = s.by + u 12
+    iter (\((o : Stone), uses_us) ->
+      let colour = if uses_us then gold else sky
+      stroke x y (o.bx - u 12) (o.by + u 12) (u 1) colour 90
+      spot (o.bx - u 12) (o.by + u 12) (max (u 4) (ratio 600 view.zoom)) colour 220) w.web_ends
+    spot x y (max (u 5) (ratio 800 view.zoom)) bone 256
+    if size_of (u 14) > 1500 then
+      let top = s.by + s.bh + u 8
+      rounded (s.bx - u 14) top (s.bx + u 590) (top + w.web_high + u 10) (u 6) (rgb 26 31 40) 250
+      ignore (paint_pieces w.web_pieces s.bx (top + u 4))
+
+set_up_finding : Unit -> Unit
+set_up_finding () =
+  let look () =
+    let ctrl_f (Key c _ m) = c == 70 && m .&. m_ctrl != 0
+    if exists ctrl_f input.keys then
+      input.keys <- filter (\k -> not (ctrl_f k)) input.keys
+      open_finder ()
+    if finder.finding then unseen (\() -> on_glass paint_finder)
+  let over_all () =
+    paint_web ()
+    if finder.finding then on_glass paint_finder
+    else
+      on_glass (\() -> if button "find" (px (screen_w ()) - u (if narrow_glass () then 168 else 254)) (u 12) then open_finder ())
+      if typed '/' then open_finder ()
+  overlays := !overlays ++ [{ olabel = "finding", first_look = look, paint_over = over_all }]

@@ -1,0 +1,256 @@
+-- Sending: what was made here, as a text.
+--
+-- To keep a whole world takes a file of twelve million letters. But what somebody has changed in it,
+-- or added to it, is mostly little: some definitions, a page. That fits into a letter. Anybody can
+-- read it; and whoever puts it into his own world has the same there. Before that he can have a
+-- copy of his world try what would come of it.
+
+-- ---------------------------------------------------------------- writing one
+
+letter_begins = "A letter from one Henge to another. To read it into yours, go to the page \"Keep it, or send it\", put it into the box there, and press \"do what it says\"."
+
+part_of_letter : String -> String -> String
+part_of_letter heading text = str_concat ["=== ", heading, "\n", text, "\n\n"]
+
+-- the pages that are not in the book, or not so, each as a part of a letter
+pages_as_parts : Unit -> List String
+pages_as_parts () =
+  let page ((p : Page), (t : Thing)) =
+    if p.made_here then Some (part_of_letter (str_concat ["new page ", str_int (t.tx >> 8), " ", str_int (t.ty >> 8), " ", str_int (t.tw >> 8), " ", p.page_name]) (guarded p.page_text))
+    else match assoc p.page_name book_parts with
+      | Some text when not (str_eq text p.page_text) -> Some (part_of_letter ("page " ^ p.page_name) (guarded p.page_text))
+      | _ -> None
+  filter_map page (rev !all_pages)
+
+-- A world that was raised by another one may have been given pages (see Raising). They stand in this
+-- text among its sources.
+brought_pages = "brought.txt"
+
+-- Everything that is not as it was when this world was made, or "" if there is nothing. (Theorems
+-- that were proved by hand are not in it, nor what was played with: only what can be read.)
+write_letter : Unit -> String
+write_letter () =
+  let w = !the_world
+  let changed = concat_map (\(chapter, text) -> changed_in chapter text) (stored_sources ())
+  let types = filter_map (\(_, (d : Data)) -> if str_eq d.data_home scratch_chapter then Some d.data_source else None) (tbl_list w.types)
+  -- (each after those that it needs, as one would read them)
+  let added = concat (groups (filter (\(g : Global) -> str_eq g.home scratch_chapter && g.source != "") (vec_list w.ids)))
+  let sources gs = map (\(g : Global) -> g.source) gs
+  let parts = concat [
+    if changed == [] then [] else [part_of_letter "changed" (join "\n\n" (sources changed))],
+    if types == [] && added == [] then [] else [part_of_letter "added" (join "\n\n" (types ++ sources added))],
+    pages_as_parts ()]
+  if parts == [] then "" else
+    let whole = str_concat (letter_begins :: "\n\n" :: parts)
+    -- (after each part there is one blank line; after the last that line is only begun)
+    str_sub whole 0 (str_len whole - 1)
+
+-- What looks like the heading of a part within a page is none: such a line gets a \ before it. And so
+-- that one can tell, those that have some already get one more.
+guarded : String -> String
+guarded text = each_line (\l -> if looks_like_heading l then "\\" ^ l else l) text
+
+unguarded : String -> String
+unguarded text = each_line (\l -> if starts_with "\\" l && looks_like_heading l then str_sub l 1 (str_len l - 1) else l) text
+
+each_line : (String -> String) -> String -> String
+each_line f text = join "\n" (map f (split_lines text))
+
+-- is this === after any number of \ ?
+looks_like_heading : String -> Bool
+looks_like_heading l =
+  let go i = if i < str_len l && str_at l i == '\\' then go (i + 1) else i
+  starts_with "=== " (str_sub l (go 0) (str_len l - go 0))
+
+-- ---------------------------------------------------------------- reading one
+
+-- A letter as it is understood: its definitions, such as are not here already just so; and what to
+-- do about its pages, each with its name.
+type Read_letter = { definitions_in : String, pages_in : List (String, Unit -> Unit) }
+
+understand_letter : String -> Read_letter
+understand_letter text =
+  -- the blank line after each part does not belong to it
+  let body t = if ends_with "\n" t then str_sub t 0 (str_len t - 1) else t
+  let parts = map (\(heading, t) -> (filter (\w -> w != "") (split_at_spaces heading), heading, body t)) (cut_into_parts text)
+  if parts == [] then fail "This is no letter from a Henge: no line of it begins with  ==="
+  let is_here t =
+    let (name, is_type) = what_is_defined t
+    if is_type then (match tbl_get (!the_world).types name with
+      | Some (d : Data) -> str_eq d.data_source t
+      | None -> False)
+    else match get_global name with
+      | Some (g : Global) -> str_eq g.source t
+      | None -> False
+  let page_called name = find (\((p : Page), _) -> str_eq p.page_name name) !all_pages
+  let rewrite_page text ((p : Page), t) =
+    let before = p.page_text
+    p.page_text <- text
+    (try set_page p t with
+      | e ->
+        p.page_text <- before
+        raise e)
+    p.page_editor <- None
+  let definitions (ws, _, t) = match ws with
+    | ["changed"] -> filter (\d -> not (is_here d)) (whole_definitions t)
+    | ["added"] -> filter (\d -> not (is_here d)) (whole_definitions t)
+    | _ -> []
+  let page (ws, heading, t) = match ws with
+    | ["changed"] -> None
+    | ["added"] -> None
+    | "page" :: _ ->
+      let name = after_sign heading 5
+      (match page_called name with
+        | Some it -> Some ("the page " ^ name, \() -> rewrite_page (unguarded t) it)
+        | None -> fail ("There is no page here called " ^ name))
+    | "new" :: "page" :: x :: y :: w :: name -> (match (parse_int x, parse_int y, parse_int w) with
+      | (Some x, Some y, Some w) ->
+        let name = join " " name
+        Some ("the new page " ^ name, \() -> match page_called name with
+          | Some it -> rewrite_page (unguarded t) it
+          | None -> place (page_thing name (unguarded t) x y w True))
+      | _ -> fail ("This heading makes no sense:  === " ^ heading))
+    | _ -> fail ("This heading makes no sense:  === " ^ heading)
+  let pages = filter_map page parts
+  { definitions_in = join "\n\n" (concat_map definitions parts), pages_in = pages }
+
+-- Do what a letter says: all its definitions together, or if anything is wrong with one of them
+-- nothing at all; and then its pages, each by itself. Returns the names of what was done, and what
+-- there is to say of pages that could not be set (there would have to be no more room for them).
+read_letter : String -> (List String, List String)
+read_letter text =
+  let (l : Read_letter) = understand_letter text
+  let names = if l.definitions_in == "" then [] else
+      let (replaced, _) = try put_together scratch_chapter (\(g : Global) -> g.source != "") l.definitions_in with
+        | Fail m -> fail (str_concat ["Nothing was done, because of ", (!current_def).gname, ": ", m])
+      show_on_stones replaced l.definitions_in
+  let tried = map (\(name, f) -> (name, try_to f)) l.pages_in
+  let set = filter_map (\(name, r) -> match r with
+    | Got _ -> Some name
+    | Got_not _ -> None) tried
+  let not_set = filter_map (\(name, r) -> match r with
+    | Got _ -> None
+    | Got_not why -> Some (str_concat [name, " could not be set: ", why])) tried
+  (names ++ set, not_set)
+
+what_was_done : (List String, List String) -> String
+what_was_done (names, not_set) = join " " (filter (\s -> s != "") [
+  if names != [] then str_concat ["Done: ", join ", " names, "."] else if not_set == [] then "All that it says is so here already." else "",
+  if not_set == [] then "" else str_concat ["But ", join "; " not_set, "."]])
+
+-- ---------------------------------------------------------------- the box for them
+
+letter_box : Editor
+letter_box = { new_editor "" False with prose = True }
+
+-- what is said below the box, and whether that is good news
+letter_remark : Ref (String, Bool)
+letter_remark = ref ("", True)
+
+-- Longer ones do not fit into an address.
+longest_address = 6000
+
+-- the last letter that a copy of this world has read without coming to grief
+tried_well : Ref String
+tried_well = ref ""
+
+-- Does this letter change something that the compiler needs?
+changes_compiler : String -> Bool
+changes_compiler text =
+  let (l : Read_letter) = understand_letter text
+  exists (\d -> match what_is_defined d with
+    | (name, False) -> (match get_global name with
+      | Some g -> is_needed_to_compile g
+      | None -> False)
+    | _ -> False) (whole_definitions l.definitions_in)
+
+-- Do what a letter says, and tell what was done. What the compiler needs is not changed before a copy has
+-- tried it (see Copies).
+do_letter : String -> Unit
+do_letter text =
+  let careful = try_to (\() -> not (str_eq text !tried_well) && changes_compiler text)
+  match careful with
+    | Got True ->
+      try_letter text
+      if str_eq away.away_doing letter_mission then letter_remark := ("This letter changes what the compiler needs. So a copy of this world tries it first. If that goes well, press once more.", True)
+    | _ -> letter_remark := (match try_to (\() -> read_letter text) with
+      | Got did -> (what_was_done did, snd did == [])
+      | Got_not why -> (why, False))
+
+letter_mission = "tries a letter"
+
+-- let a copy of this world do what the letter says, and tell what came of it
+try_letter : String -> Unit
+try_letter text =
+  let trial () =
+    let before = fallen_names ()
+    let did = read_letter text
+    -- (if it changes what the compiler needs, that has to be sound still: see Copies)
+    if exists (\name -> match get_global name with
+      | Some g -> is_needed_to_compile g
+      | None -> False) (fst did) then ignore (compiler_is_sound ())
+    let fallen = new_fallen_after before
+    letters_of (str_concat [if fallen == [] && snd did == [] then "+" else "-", "In a copy of this world: ", what_was_done did, if fallen == [] then "" else " " ^ would_fall fallen])
+  let back found = letter_remark := (match found with
+    | Got a ->
+      tried_well := text
+      (str_pack a 1 (len a - 1), a.[0] == '+')
+    | Got_not why -> ("In a copy of this world: " ^ why, False))
+  letter_remark := if in_a_copy letter_mission { mission = trial, needs_only = "" } back then ("A copy of this world is trying it …", True) else ("Another copy is away just now.", False)
+
+letter_desk : Widget
+letter_desk =
+  let wide = u 812
+  let e = letter_box
+  let tell good words = letter_remark := (words, good)
+  let self = ref None
+  let live x y =
+    let mut at = x
+    let press name top f =
+      if button name at top then f ()
+      at <- at + text_width name (u 13) + u 22
+    press "write down what is new here" y (\() ->
+      let text = write_letter ()
+      set_body e text 0
+      tell True (if text == "" then "Nothing was changed here so far, and nothing was made." else str_concat ["Here it is, ", with_commas (str_len text), " letters long."]))
+    let text = e.body_text
+    if text != "" then
+      press "copy it" y (\() ->
+        ask ask_copy (addr text) 0 0
+        tell True "It is copied, and can be put in wherever one writes.")
+      press "put it into the address" y (\() ->
+        if str_len text > longest_address then tell False "It is too long for the address of a page. Copy it instead."
+        else
+          tell_place ("letter:" ^ text)
+          tell True "The address of this page carries it now. Whoever opens that address finds the letter in this box.")
+    let top = y + u 34
+    let tall = editor_height e
+    rounded x top (x + wide) (top + tall + u 6) (u 6) (if focused e then rgb 30 36 46 else rgb 18 22 28) 256
+    if text == "" && not (focused e) then write "… or put in a letter that you were given" (x + u 16) (top + u 20) (u 15) 100 faint
+    let accept = run_editor e (x + u 16) (top + u 3) (wide - u 32)
+    let foot = top + tall + u 16
+    at <- x
+    if text != "" then
+      press "try it in a copy" foot (\() -> try_letter text)
+      press "do what it says" foot (\() -> do_letter text)
+    let (words, good) = !letter_remark
+    let (ps, last) = set_words (map (\w -> Word w 0 "" True) (filter (\w -> w != "") (split_at_spaces (one_line words 1200)))) x (x + wide) (foot + (if text == "" then u 14 else u 44)) (u 14) (u 20) (if good then moss else rust) []
+    ignore (paint_pieces (rev ps) 0 0)
+    if accept then focus := None
+    match !self with
+      | Some (w : Widget) -> w.high <- last + u 14 - y
+      | None -> ()
+  let w = { wide = wide, high = u 120, live = live }
+  self := Some w
+  w
+
+set_up_letters : Unit -> Unit
+set_up_letters () =
+  let open_letter text =
+    set_body letter_box text 0
+    letter_remark := ("This letter came with the address. Read it; let a copy try it; or do what it says.", True)
+    go_to_thing "Keep it, or send it"
+  link_kinds := { kind_name = "letter", go_there = open_letter, about = \text -> "a letter" } :: !link_kinds
+  match assoc brought_pages (stored_sources ()) with
+    | Some text -> ignore (read_letter text)
+    | None -> ()

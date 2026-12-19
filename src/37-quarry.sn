@@ -1,0 +1,394 @@
+-- Quarry: a small ground to play on.
+--
+-- Here the law is followed cell by cell, with nothing in between: light moves one cell
+-- at each tick, and what stands in the cell turns it. The puzzles lead from a bend in
+-- the road to the cell of memory the henge is built of.
+
+-- What stands in a cell: 0 nothing, 1 a sunwise stone (it turns light right), 2 a
+-- widdershins stone (left), 3 and 4 a balanced stone that turns the next light left or
+-- right, 5 to 8 a lamp that sends light west, north, east or south.
+-- (`sent_at` and `left_at` are ticks; the second is -1 while light is on the ground)
+type Photon = { mut ph_x : Int, mut ph_y : Int, mut ph_h : Int, sent_at : Int, mut left_at : Int }
+
+type Patch = {
+  across : Int,
+  down : Int,
+  -- by which law balanced stones turn light here: that of this world, or of another (see Worlds)
+  law_here : Int -> Int -> Int,
+  pieces : Array Int,
+  -- what cannot be changed, and the signs at the edge (characters)
+  given : Array Int,
+  signs : Array Int,
+  -- when light last passed each side of each cell
+  glow : Array Int,
+  -- all light that was sent, the last first, and what has left the ground since as well
+  mut lights : List Photon,
+  -- how many ticks have passed, when the last did, and whether they are taken back now
+  mut ticks : Int,
+  mut last_tick : Int,
+  mut going_back : Bool,
+  mut came_out : String,
+  mut verdict : String,
+  mut good : Bool,
+  with_lamps : Bool,
+  -- the note of a balanced stone that was struck and has not been heard yet, or -1
+  mut rang : Int
+}
+
+-- A puzzle: what is there, how many stones may be added, and the trials it must pass:
+-- in each the stones begin as they were drawn, and light is sent in at the first sign
+-- and must come out at the second, again and again.
+type Puzzle = { puzzle_name : String, plan_of : String, most_turning : Int, most_balanced : Int, trials : List (List (String, String)), one_way : String, stands : Patch }
+
+piece_chars = ".)(oO<^>v"
+
+-- a plan: rows of characters, separated by /
+read_patch : String -> Bool -> Patch
+read_patch plan lamps = patch_under the_law plan lamps
+
+-- the same for a ground on which another law holds
+patch_under : (Int -> Int -> Int) -> String -> Bool -> Patch
+patch_under law plan lamps =
+  let rows = split_at_slash plan
+  let w = str_len (head rows)
+  let h = length rows
+  let p = { across = w, down = h, law_here = law, pieces = words (w * h), given = words (w * h), signs = words (w * h), glow = words (w * h * 4), lights = [], ticks = 0, last_tick = 0, going_back = False, came_out = "", verdict = "", good = False, with_lamps = lamps, rang = 0 - 1 }
+  iteri (\y r -> for x = 0 to w - 1 do
+    let c = str_at r x
+    let k = str_index piece_chars c 0
+    if k < str_len piece_chars then
+      p.pieces.[y * w + x] <- k
+      if not lamps then p.given.[y * w + x] <- k
+    else p.signs.[y * w + x] <- c) rows
+  p
+
+split_at_slash : String -> List String
+split_at_slash s =
+  let i = str_index s '/' 0
+  if i >= str_len s then [s] else str_sub s 0 i :: split_at_slash (str_sub s (i + 1) (str_len s - i - 1))
+
+write_patch : Patch -> String
+write_patch (p : Patch) = join "/" (map (\y -> str_concat (map (\x ->
+    let i = y * p.across + x
+    if p.signs.[i] != 0 then chr p.signs.[i] else str_sub piece_chars p.pieces.[i] 1) (range 0 (p.across - 1)))) (range 0 (p.down - 1)))
+
+-- ---------------------------------------------------------------- the law, cell by cell
+
+at_edge (p : Patch) x y = x <= 0 || y <= 0 || x >= p.across - 1 || y >= p.down - 1
+
+-- what a piece does to light in heading h, in this world
+turned_by piece h = turned_under the_law piece h
+
+-- and by any law (light in heading h strikes a stone by the side that it comes from)
+turned_under : (Int -> Int -> Int) -> Int -> Int -> Int
+turned_under law piece h = if piece == 1 then sunwise h
+  else if piece == 2 then widdershins h
+  else if piece == 3 || piece == 4 then law (piece - 3) ((h + 2) .&. 3) .&. 3
+  else h
+
+-- The same undone: the heading in which light had come that goes in heading h since it was turned
+-- here. A balanced stone has changed its mind meanwhile; and under some laws it has to be turned
+-- over as well (see `way_home`).
+turned_from : (Int -> Int -> Int) -> Int -> Int -> Int
+turned_from law piece h = if piece == 1 then widdershins h
+  else if piece == 2 then sunwise h
+  else if piece == 3 || piece == 4 then (law (if way_home_under law == 1 then 4 - piece else piece - 3) h + 2) .&. 3
+  else h
+
+-- One tick: light goes one cell on, and is turned by what stands there. Returns False if
+-- it has left the ground.
+move_light : Patch -> Photon -> Bool
+move_light (p : Patch) (q : Photon) =
+  q.ph_x <- q.ph_x + step_x.[q.ph_h]
+  q.ph_y <- q.ph_y + step_y.[q.ph_h]
+  if q.ph_x < 0 || q.ph_y < 0 || q.ph_x >= p.across || q.ph_y >= p.down then False
+  else
+    let i = q.ph_y * p.across + q.ph_x
+    let t = p.pieces.[i]
+    p.glow.[4 * i + ((q.ph_h + 2) .&. 3)] <- now ()
+    if p.signs.[i] != 0 && at_edge p q.ph_x q.ph_y then False
+    else
+      q.ph_h <- turned_under p.law_here t q.ph_h
+      p.glow.[4 * i + q.ph_h] <- now ()
+      if t == 3 || t == 4 then
+        p.pieces.[i] <- 7 - t
+        p.rang <- if t == 3 then 5 else 8
+      True
+
+-- One tick undone, for light that goes back. Where it is, something has turned it: that turns it
+-- again, by the same law, since a balanced stone has changed its mind meanwhile; only the little
+-- wheels have to turn the other way. Then it goes back by one cell.
+move_light_back : Patch -> Photon -> Unit
+move_light_back (p : Patch) (q : Photon) =
+  -- (what has just left the ground was not turned there)
+  if q.left_at == p.ticks then q.left_at <- 0 - 1
+  else
+    let i = q.ph_y * p.across + q.ph_x
+    let t = p.pieces.[i]
+    p.glow.[4 * i + q.ph_h] <- now ()
+    q.ph_h <- turned_from p.law_here t q.ph_h
+    p.glow.[4 * i + ((q.ph_h + 2) .&. 3)] <- now ()
+    if t == 3 || t == 4 then
+      p.pieces.[i] <- 7 - t
+      p.rang <- if t == 3 then 5 else 8
+  q.ph_x <- q.ph_x - step_x.[q.ph_h]
+  q.ph_y <- q.ph_y - step_y.[q.ph_h]
+
+tick_on : Patch -> Unit
+tick_on (p : Patch) =
+  p.ticks <- p.ticks + 1
+  iter (\(q : Photon) -> if q.left_at < 0 && not (move_light p q) then
+      q.left_at <- p.ticks
+      if q.ph_x >= 0 && q.ph_y >= 0 && q.ph_x < p.across && q.ph_y < p.down then p.came_out <- str_concat [p.came_out, if p.came_out == "" then "" else ", ", chr p.signs.[q.ph_y * p.across + q.ph_x]]) p.lights
+
+-- (the last light that moved is the first to move back: if two strike one stone in the same
+-- tick, it matters which comes first)
+tick_back : Patch -> Unit
+tick_back (p : Patch) =
+  -- what was sent just now goes back into its lamp
+  p.lights <- filter (\(q : Photon) -> q.sent_at < p.ticks) p.lights
+  iter (move_light_back p) (filter (\(q : Photon) -> q.left_at < 0 || q.left_at == p.ticks) (rev p.lights))
+  if p.lights != [] then p.ticks <- p.ticks - 1
+
+-- is there anything to do at the next tick?
+ticks_on (p : Patch) = if p.going_back then p.lights != [] else exists (\(q : Photon) -> q.left_at < 0) p.lights
+
+-- send all light back, or let it go on: in the middle of a tick as well
+turn_light : Patch -> Unit
+turn_light (p : Patch) =
+  let per = 1000 / ticks_a_second
+  p.going_back <- not p.going_back
+  p.last_tick <- 2 * now () - per - p.last_tick
+
+-- the place of a sign, if it is there
+place_of_sign : Patch -> Int -> Maybe Int
+place_of_sign (p : Patch) c =
+  let go i = if i >= len p.signs then None else if p.signs.[i] == c then Some i else go (i + 1)
+  go 0
+
+-- light that comes in from the edge at cell i
+entering : Patch -> Int -> Photon
+entering (p : Patch) i =
+  let x = urem i p.across
+  let y = udiv i p.across
+  { ph_x = x, ph_y = y, ph_h = if x == 0 then 2 else if x == p.across - 1 then 0 else if y == 0 then 3 else 1, sent_at = p.ticks, left_at = 0 - 1 }
+
+send_from : Patch -> Int -> Unit
+send_from (p : Patch) i =
+  p.came_out <- ""
+  let t = p.pieces.[i]
+  let q = if t >= 5 then { ph_x = urem i p.across, ph_y = udiv i p.across, ph_h = t - 5, sent_at = p.ticks, left_at = 0 - 1 } else entering p i
+  p.glow.[4 * i + q.ph_h] <- now ()
+  if p.going_back then turn_light p
+  p.lights <- q :: take 400 p.lights
+
+-- send light in at one sign and follow it to the end; returns the sign where it left
+follow_from : Patch -> Int -> String
+follow_from (p : Patch) c = match place_of_sign p c with
+  | None -> "nowhere"
+  | Some i ->
+    let q = entering p i
+    let go n = if n == 0 then "going round for ever"
+      else if move_light p q then go (n - 1)
+      else if q.ph_x < 0 || q.ph_y < 0 || q.ph_x >= p.across || q.ph_y >= p.down then "lost"
+      else chr p.signs.[q.ph_y * p.across + q.ph_x]
+    go 20000
+
+-- ---------------------------------------------------------------- judging
+
+count_added : Patch -> (Int -> Bool) -> Int
+count_added (p : Patch) f =
+  let go i n = if i >= len p.pieces then n else go (i + 1) (if p.given.[i] == 0 && f p.pieces.[i] then n + 1 else n)
+  go 0 0
+
+-- does what stands on the patch solve the puzzle? Says what is wrong if not.
+judge : Puzzle -> Patch -> (Bool, String)
+judge (z : Puzzle) (p : Patch) =
+  let drawn = words (len p.pieces)
+  let reset () = blit drawn 0 p.pieces 0 (len drawn)
+  blit p.pieces 0 drawn 0 (len drawn)
+  let turning = count_added p (\k -> k == 1 || k == 2)
+  let balanced = count_added p (\k -> k == 3 || k == 4)
+  let pass steps n = match steps with
+    | [] -> ""
+    | (from, to_) :: r ->
+      let got = follow_from p (str_at from 0)
+      if str_eq got to_ then pass r (n + 1)
+      else str_concat ["Light number ", str_int n, ", sent in at ", from, ", should leave at ", to_, " but ", if str_len got == 1 then "left at " ^ got else "is " ^ got, "."]
+  let all ts = match ts with
+    | [] -> ""
+    | t :: r ->
+      reset ()
+      let w = pass t 1
+      if w == "" then all r else w
+  let words = if turning > z.most_turning then str_concat ["That is ", str_int turning, " turning stones; ", str_int z.most_turning, " are enough."]
+    else if balanced > z.most_balanced then str_concat ["That is ", str_int balanced, " balanced stones; ", str_int z.most_balanced, if z.most_balanced == 1 then " is enough." else " are enough."]
+    else all z.trials
+  reset ()
+  if words == "" then (True, "So it is. Light always finds its way.") else (False, words)
+
+-- ---------------------------------------------------------------- painting
+
+patch_cell = 42 * one
+
+ticks_a_second = 14
+
+-- what comes after a piece when its cell is clicked
+next_piece (p : Patch) k = if k >= (if p.with_lamps then 8 else 3) then 0 else if k == 4 then (if p.with_lamps then 5 else 0) else if k == 3 && p.with_lamps then 5 else k + 1
+
+paint_patch : Patch -> Int -> Int -> Unit
+paint_patch (p : Patch) x y =
+  let s = patch_cell
+  let t = now ()
+  let w = p.across * s
+  let h = p.down * s
+  rounded x y (x + w) (y + h) (u 6) turf 256
+  -- light moves in whole ticks; between them it is painted on its way
+  if not (ticks_on p) then
+    p.last_tick <- t
+    p.going_back <- False
+  let per = 1000 / ticks_a_second
+  let tick n = if n > 0 && t - p.last_tick >= per && ticks_on p then
+      p.last_tick <- p.last_tick + per
+      if p.going_back then tick_back p else tick_on p
+      tick (n - 1)
+  p.rang <- 0 - 1
+  if not !stillness then tick 8
+  if p.rang >= 0 then ring_note p.rang
+  let fading = ref False
+  let turned = p.going_back && way_home_under p.law_here == 1
+  for i = 0 to p.across * p.down - 1 do
+    let cx = x + urem i p.across * s + s / 2
+    let cy = y + udiv i p.across * s + s / 2
+    for side = 0 to 3 do
+      let g = p.glow.[4 * i + side]
+      let age = t - g
+      if g != 0 && age < 2600 then
+        fading := True
+        stroke cx cy (cx + step_x.[side] * s / 2) (cy + step_y.[side] * s / 2) (u 3) (if age < 500 then gold else ember) (256 - age / 11)
+  for i = 0 to p.across * p.down - 1 do
+    let cx = x + urem i p.across * s + s / 2
+    let cy = y + udiv i p.across * s + s / 2
+    let k = p.pieces.[i]
+    let edge = at_edge p (urem i p.across) (udiv i p.across)
+    let here = over (cx - s / 2) (cy - s / 2) (cx + s / 2) (cy + s / 2)
+    let free = p.given.[i] == 0 && not edge
+    if here && free then box (cx - s / 2 + one) (cy - s / 2 + one) (cx + s / 2 - one) (cy + s / 2 - one) bone 18
+    if k == 0 then (if not edge then spot cx cy (u 1) faint 90)
+    else if k <= 2 then small_stone (sx cx) (sy cy) (size_of s) ((k == 1) != p.going_back)
+    else if k <= 4 then big_stone (sx cx) (sy cy) (size_of s * 11 / 10) (if turned then 4 - k else k - 3) 0
+    else paint_lamp cx cy (k - 5) here
+    if p.given.[i] != 0 then hoop cx cy (s * 15 / 32) (u 1) faint 120
+    if p.signs.[i] != 0 then
+      let c = chr p.signs.[i]
+      let goes_in = is_digit p.signs.[i]
+      spot cx cy (u 14) (if goes_in then (if here then light_colour else gold) else panel_edge) 256
+      write_centred c cx (cy + u 6) (u 17) 120 (if goes_in then night else bone)
+    if click_in (cx - s / 2) (cy - s / 2) (cx + s / 2) (cy + s / 2) then
+      if p.signs.[i] != 0 && is_digit p.signs.[i] || (k >= 5 && input.mods .&. m_shift == 0 && not p.with_lamps) then send_from p i
+      else if free then
+        p.pieces.[i] <- next_piece p k
+        p.verdict <- ""
+        p.lights <- []
+  iter (\(q : Photon) -> if q.left_at < 0 then
+    let f = clamp 0 65536 (ratio (t - p.last_tick) per)
+    let f = if p.going_back then 65536 - f else f
+    let cx = x + q.ph_x * s + s / 2 + mulq (step_x.[q.ph_h] * s) f
+    let cy = y + q.ph_y * s + s / 2 + mulq (step_y.[q.ph_h] * s) f
+    spot cx cy (u 13) gold 50
+    spot cx cy (u 8) light_colour 130
+    spot cx cy (u 4) white 256) p.lights
+  if ticks_on p || !fading then keep_moving 100
+
+-- a lamp is a ring with a beam
+paint_lamp cx cy h here =
+  spot cx cy (u 12) (if here then light_colour else gold) 256
+  spot cx cy (u 7) night 256
+  stroke cx cy (cx + step_x.[h] * u 18) (cy + step_y.[h] * u 18) (u 5) gold 256
+
+-- ---------------------------------------------------------------- things for pages
+
+-- a patch to play on freely; click a cell to change what stands there
+patch : String -> Widget
+patch plan = play_ground (\() -> read_patch plan True) (\p -> write "click a cell to change what stands there" (fst p) (snd p) (u 13) 100 faint)
+
+-- The same for any ground; `beside` writes something behind the buttons.
+play_ground : (Unit -> Patch) -> ((Int, Int) -> Unit) -> Widget
+play_ground make beside =
+  let p = make ()
+  let w = p.across * patch_cell
+  let h = p.down * patch_cell
+  let live x y =
+    paint_patch p x y
+    let mut at = x
+    let press name f =
+      if button name at (y + h + u 8) then f ()
+      at <- at + text_width name (u 13) + u 22
+    press "light" (\() -> for i = 0 to len p.pieces - 1 do if p.pieces.[i] >= 5 then send_from p i)
+    if way_home_under p.law_here >= 0 then press (if p.going_back then "let it go on" else "send it back") (\() -> if p.lights != [] then turn_light p)
+    press "put out" (\() -> p.lights <- [])
+    press "clear away" (\() ->
+      p.lights <- []
+      fill_row (addr p.pieces + 1) (addr p.pieces + 1 + len p.pieces) 0)
+    beside (at + u 8, y + h + u 24)
+  { wide = w, high = h + u 36, live = live }
+
+make_puzzle name plan turning balanced trials one_way = { puzzle_name = name, plan_of = plan, most_turning = turning, most_balanced = balanced, trials = trials, one_way = one_way, stands = read_patch plan False }
+
+puzzles : List Puzzle
+puzzles = [
+  make_puzzle "Round two corners"
+    ".........../1........../.........../..........a/..........." 2 0
+    [[("1", "a")]]
+    ".........../1....)...../.........../.....(....a/...........",
+  make_puzzle "Crossing"
+    ".......2.../.........../1.........b/.........../.........../.........../.......a..." 4 0
+    [[("1", "a"), ("2", "b")]]
+    ".......2.../.........../1...)..(..b/.........../....(..).../.........../.......a...",
+  make_puzzle "By turns"
+    "....a..../........./1......../........./....b...." 0 1
+    [[("1", "a"), ("1", "b"), ("1", "a"), ("1", "b")]]
+    "....a..../........./1...o..../........./....b....",
+  make_puzzle "From both sides"
+    "....a..../........./1.......2/........./........." 0 1
+    [[("1", "a"), ("2", "a"), ("1", "a"), ("2", "a")]]
+    "....a..../........./1...o...2/........./.........",
+  make_puzzle "Every fourth"
+    "...a...b.../.........../1........../.........../.........../.........../.......c..." 1 2
+    [[("1", "a"), ("1", "b"), ("1", "a"), ("1", "c"), ("1", "a"), ("1", "b"), ("1", "a"), ("1", "c")]]
+    "...a...b.../.........../1..o......./.........../...(...o.../.........../.......c...",
+  make_puzzle "Memory"
+    "........./........./........./a...)..../...)o).../1...)..../........./........./...b.2..." 8 0
+    [[("1", "a"), ("2", "a"), ("2", "b"), ("1", "b"), ("1", "a"), ("2", "a"), ("1", "b")]]
+    "........./........./...(.(.../a..()((../...)o).../1..()((../........./........./...b.2..."]
+
+puzzle : Int -> Widget
+puzzle n =
+  let z = nth puzzles (n - 1)
+  let p = z.stands
+  let w = p.across * patch_cell
+  let h = p.down * patch_cell
+  let begin_with plan =
+    let q = read_patch plan False
+    blit q.pieces 0 p.pieces 0 (len p.pieces)
+    p.lights <- []
+    p.verdict <- ""
+  let say_limits = join " and " (filter (\s -> s != "") [if z.most_turning == 0 then "" else str_concat ["at most ", str_int z.most_turning, " turning stones"], if z.most_balanced == 0 then "" else if z.most_balanced == 1 then "one balanced stone" else str_concat [str_int z.most_balanced, " balanced stones"]])
+  let live x y =
+    paint_patch p x y
+    let a = x + w + u 24
+    write z.puzzle_name a (y + u 22) (u 22) 110 gold
+    write say_limits a (y + u 46) (u 14) 100 faint
+    if button "try it" a (y + u 62) then
+      let (ok, words) = judge z p
+      p.good <- ok
+      p.verdict <- words
+    if button "start again" (a + u 62) (y + u 62) then begin_with z.plan_of
+    if button "show one way" (a + u 156) (y + u 62) then
+      if fst (judge z (read_patch z.one_way False)) then begin_with z.one_way
+      else
+        p.good <- False
+        p.verdict <- "The way that is known here is one for another world: under the present law it leads nowhere. Perhaps you find one."
+    let (ps, _) = set_words (read_words (if p.verdict != "" then p.verdict else if p.came_out != "" then "Light came out at " ^ p.came_out ^ "." else "Click a cell to change what stands there; click a number to send light in.")) a (a + u 320) (y + u 112) (u 15) (u 22) (if p.verdict == "" then bone else if p.good then moss else rust) []
+    ignore (paint_pieces (rev ps) 0 0)
+  { wide = w + u 360, high = max h (u 150) + u 10, live = live }

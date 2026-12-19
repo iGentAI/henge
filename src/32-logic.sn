@@ -1,0 +1,790 @@
+-- Logic: everything about truth, derived from the kernel.
+--
+-- The connectives are functions defined by cases, like any program. So facts about them
+-- are proved by looking at all the cases, and the usual rules follow from these facts.
+
+-- ---------------------------------------------------------------- equations
+
+tru = Const "T" bool_ty
+
+fls = Const "F" bool_ty
+
+equals ty = Const "=" (fun_ty ty (fun_ty ty bool_ty))
+
+left_of th = fst (sides (said th))
+
+right_of th = snd (sides (said th))
+
+-- from a = b, b = a
+sym : Thm -> Thm
+sym th =
+  let a = left_of th
+  eq_mp (mk_comb (mk_comb (refl (equals (type_of a))) th) (refl a)) (refl a)
+
+-- from x = y, f x = f y; from f = g, f x = g x
+ap_term f th = mk_comb (refl f) th
+
+ap_thm th x = mk_comb th (refl x)
+
+-- p holds exactly when p = T
+is_true th = deduct th truth
+
+from_true th = eq_mp (sym th) truth
+
+-- from p, and q assuming p, q
+cut_hyp : Thm -> Thm -> Thm
+cut_hyp p q = eq_mp (deduct p q) p
+
+chain_eq : List Thm -> Thm
+chain_eq ths = match ths with
+  | [th] -> th
+  | a :: b :: r -> chain_eq (trans a b :: r)
+  | [] -> fail "chain_eq"
+
+-- ---------------------------------------------------------------- rewriting
+
+-- A conversion takes a term to a theorem that it equals another, or to None if it has
+-- nothing to change.
+alias Conv = Term -> Maybe Thm
+
+then_conv : Conv -> Conv -> Conv
+then_conv c d t = match c t with
+  | None -> d t
+  | Some th -> (match d (right_of th) with
+    | None -> Some th
+    | Some th2 -> Some (trans th th2))
+
+or_conv : Conv -> Conv -> Conv
+or_conv c d t = match c t with
+  | None -> d t
+  | r -> r
+
+-- the first of several that has something to say
+any_conv : List Conv -> Conv
+any_conv cs t = match cs with
+  | [] -> None
+  | c :: r -> (match c t with
+    | None -> any_conv r t
+    | x -> x)
+
+beta_conv : Conv
+beta_conv t = match t with
+  | App (Lam _ _ _) _ -> Some (beta t)
+  | _ -> None
+
+-- a name not used by any of these variables
+variant : List Term -> String -> String
+variant avoid x = if exists (\v -> match v with
+    | Named y _ -> str_eq x y
+    | _ -> False) avoid then variant avoid (x ^ "'") else x
+
+-- f x with what is known of f and of x
+join_parts : Term -> Maybe Thm -> Term -> Maybe Thm -> Maybe Thm
+join_parts f p x q = match (p, q) with
+  | (None, None) -> None
+  | (Some p, None) -> Some (ap_thm p x)
+  | (None, Some q) -> Some (ap_term f q)
+  | (Some p, Some q) -> Some (mk_comb p q)
+
+-- change the immediate parts of a term; avoid: variables that must not be used for what
+-- a λ binds, because something is assumed of them
+parts_conv : List Term -> Conv -> Conv
+parts_conv avoid c t = match t with
+  -- of a question the condition first: if it is decided, only one of the ways matters
+  | App (App (App (Const "if" _ as i) q) a) b ->
+    let e = c q
+    let i1 = join_parts i None q e
+    let decided = match e with
+      | Some th -> is_value_of_truth (right_of th)
+      | None -> is_value_of_truth q
+    if decided then (match i1 with
+      | Some th -> Some (ap_thm (ap_thm th a) b)
+      | None -> None)
+    else join_parts (App (App i q) a) (join_parts (App i q) i1 a (c a)) b (c b)
+  | App f x -> join_parts f (c f) x (c x)
+  | Lam x ty b ->
+    let v = Named (variant (frees b avoid) x) ty
+    (match c (open_with v b) with
+      | None -> None
+      | Some th -> Some (abs_rule v th))
+  | _ -> None
+
+is_value_of_truth t = match t with
+  | Const "T" _ -> True
+  | Const "F" _ -> True
+  | _ -> False
+
+-- change a term everywhere, from the parts to the whole, until nothing changes
+deep : List Term -> Conv -> Conv
+deep avoid c = deep_with (itbl ()) avoid c
+
+-- how many times something may be rewritten before it is taken for endless
+most_rewriting = ref 60000
+
+-- How many terms are remembered at most in which nothing is left to change. (More would save hardly any
+-- work, for the collector has to look at all of them each time.)
+most_remembered = 10000
+
+-- The same, remembering the terms in which nothing is left to change, by their addresses:
+-- here nothing is ever moved, so a thing is known by its place as long as it is kept.
+deep_with : ITbl Term -> List Term -> Conv -> Conv
+deep_with plain avoid c t =
+  let fuel = ref !most_rewriting
+  let remember t =
+    -- (nothing is lost but time if it is forgotten; and a table for all that a long calculation
+    -- goes through would want more room in one piece than a full world has)
+    if plain.iused > most_remembered then
+      plain.islots <- array 16 Empty
+      plain.iused <- 0
+    match t with
+      | App _ _ -> itbl_set plain (addr t) t
+      | Lam _ _ _ -> itbl_set plain (addr t) t
+      | _ -> ()
+  let go t = if not (is_none (itbl_get plain (addr t))) then None else
+    let th1 = parts_conv avoid go t
+    let t1 = match th1 with
+      | Some th -> right_of th
+      | None -> t
+    match c t1 with
+      | None ->
+        remember t1
+        th1
+      | Some th2 ->
+        fuel := !fuel - 1
+        if !fuel < 0 then fail "rewriting does not come to an end"
+        let th = match th1 with
+          | Some a -> trans a th2
+          | None -> th2
+        match go (right_of th2) with
+          | None -> Some th
+          | Some th3 -> Some (trans th th3)
+  go t
+
+-- what to put for the variables and type variables of a pattern to make it t; variables
+-- in `fixed` stand for themselves
+term_match : List Term -> Term -> Term -> Maybe (List (String, HTy), List (Term, Term))
+term_match fixed pat t = term_match_more ([], []) fixed pat t
+
+-- the same if something is known of the variables already
+term_match_more : (List (String, HTy), List (Term, Term)) -> List Term -> Term -> Term -> Maybe (List (String, HTy), List (Term, Term))
+term_match_more known fixed pat t =
+  let bound_free t =
+    let go k t = match t with
+      | Bound i -> i < k
+      | App f x -> go k f && go k x
+      | Lam _ _ b -> go (k + 1) b
+      | _ -> True
+    go 0 t
+  let go under p t (tys, tms) = match (p, t) with
+    | (Named _ ty as v, _) when not (has_term v fixed) -> (match find (\(w, _) -> same_term w v) tms with
+      | Some (_, u) -> if same_term u t then Some (tys, tms) else None
+      | None ->
+        if under && not (bound_free t) then None else
+          match ty_match ty (type_of t) tys with
+            | Some tys2 -> Some (tys2, (v, t) :: tms)
+            | None -> None)
+    | (Named _ _, _) -> if same_term p t then Some (tys, tms) else None
+    | (Bound i, Bound j) -> if i == j then Some (tys, tms) else None
+    | (Const c a, Const d b) -> if not (str_eq c d) then None else (match ty_match a b tys with
+      | Some s -> Some (s, tms)
+      | None -> None)
+    | (App f x, App g y) -> (match go under f g (tys, tms) with
+      | Some s -> go under x y s
+      | None -> None)
+    | (Lam _ a b, Lam _ c d) -> (match ty_match a c tys with
+      | Some s -> go True b d (s, tms)
+      | None -> None)
+    | _ -> None
+  go False pat t known
+
+-- an instance of a theorem
+use_at : (List (String, HTy), List (Term, Term)) -> Thm -> Thm
+use_at (tys, tms) th =
+  let th1 = if tys == [] then th else inst_type tys th
+  let fit (v, t) = (retype tys v, t)
+  if tms == [] then th1 else inst (map fit tms) th1
+
+-- the same done to a term
+put_in : (List (String, HTy), List (Term, Term)) -> Term -> Term
+put_in (tys, tms) t =
+  let s = map (\(v, u) -> (retype tys v, u)) tms
+  let go t = match t with
+    | Named _ _ -> (match find (\(v, _) -> same_term v t) s with
+      | Some (_, u) -> u
+      | None -> t)
+    | App f x -> App (go f) (go x)
+    | Lam n ty b -> Lam n ty (go b)
+    | _ -> t
+  go (retype tys t)
+
+-- An equation used from left to right. `swaps` says that both sides have the same form
+-- (as in a + b = b + a); then it is used only where it brings the parts in order. The
+-- conditions are among what the law assumes; they have to be shown wherever it is used.
+-- `may_repeat`: the result might contain what it replaces (see `ends_by_itself`).
+type Rule = { from_term : Term, law : Thm, constants : List Term, swaps : Bool, may_repeat : Bool, conditions : List Term }
+
+rule_of : Thm -> Rule
+rule_of th = rule_if [] (fold (\s t -> frees t s) [] (assumed th)) th
+
+rule_if : List Term -> List Term -> Thm -> Rule
+rule_if conditions fixed th =
+  let (a, b) = sides (said th)
+  let swaps = not (is_none (term_match fixed a b)) && not (is_none (term_match fixed b a))
+  { from_term = a, law = th, constants = fixed, swaps = swaps, may_repeat = not (ends_by_itself a b), conditions = conditions }
+
+-- Is it plain that b, for whatever the variables stand for, never contains a? It is if a begins
+-- with a constant and whatever begins with it in b has in some place only a part of what a has
+-- there. (What stands for a variable of a is smaller than a, so a cannot be in that.)
+ends_by_itself : Term -> Term -> Bool
+ends_by_itself a b =
+  let args t l = match t with
+    | App f x -> args f (x :: l)
+    | _ -> (t, l)
+  let (h, xs) = args a []
+  let inside v t = match t with
+    | App f x -> same_term v f || same_term v x || inside v f || inside v x
+    | _ -> False
+  let go t =
+    let (k, ys) = args t []
+    every go ys && (match k with
+      | Const c _ -> not (str_eq c (head_name h)) || exists (\(x, y) -> inside y x) (zip xs ys)
+      | Lam _ _ u -> ys == [] && go u
+      | Named _ _ -> ys == []
+      | _ -> ys == [])
+  match h with
+    | Const _ _ -> go b
+    | _ -> False
+
+-- an order of terms, only to have one
+term_before : Term -> Term -> Bool
+term_before a b = term_cmp a b < 0
+
+term_cmp : Term -> Term -> Int
+term_cmp a b =
+  let kind t = match t with
+    | Const _ _ -> 0
+    | Named _ _ -> 1
+    | Bound _ -> 2
+    | App _ _ -> 3
+    | Lam _ _ _ -> 4
+  match (a, b) with
+    | (Const x _, Const y _) -> str_cmp x y
+    | (Named x _, Named y _) -> str_cmp x y
+    | (Bound i, Bound j) -> i - j
+    -- from the left, so that a + (b + c) comes before (b + c) + a
+    | (App f x, App g y) ->
+      let c = term_cmp f g
+      if c != 0 then c else term_cmp x y
+    | (Lam _ _ b, Lam _ _ c) -> term_cmp b c
+    | _ -> kind a - kind b
+
+-- How conditions are met: `shown` tries to show one, and `plainly` says what something is
+-- when all that can be changed in it is changed.
+type Means = { shown : Term -> Maybe Thm, plainly : Term -> Thm }
+
+rewr_conv : Means -> Rule -> Conv
+rewr_conv (by : Means) (r : Rule) t = match term_match r.constants r.from_term t with
+  | None -> None
+  | Some s ->
+    -- A condition  a = b  in which b has variables that nothing has told yet tells what they
+    -- are: a is simplified, and b has to be of that form.
+    let untold (s : (List (String, HTy), List (Term, Term))) u = exists (\v -> not (has_term v r.constants) && not (exists (\(w, _) -> same_term v w) (snd s))) (frees u [])
+    let gather s cs met = match cs with
+      | [] -> Some (s, met)
+      | c :: more ->
+        if not (untold s c) then (match by.shown (put_in s c) with
+          | Some p -> gather s more (p :: met)
+          | None -> None)
+        else match c with
+          | App (App (Const "=" _) a) b when not (untold s a) ->
+            let e = by.plainly (put_in s a)
+            (match term_match_more s r.constants b (right_of e) with
+              | Some s2 -> gather s2 more (e :: met)
+              | None -> None)
+          | _ -> None
+    let use s met =
+      let th = use_at s r.law
+      -- a law whose result contains what it replaces could be used for ever
+      if (r.swaps && not (term_before (right_of th) t)) || (r.may_repeat && occurs t (right_of th)) then None
+      else Some (fold (\th p -> cut_hyp p th) th met)
+    -- (without conditions, or if it would not do anyway, that can be seen at once)
+    if r.conditions == [] then use s []
+    else if not (exists (untold s) r.conditions) && is_none (use s []) then None
+    else match gather s r.conditions [] with
+      | Some (s2, met) -> use s2 met
+      | None -> None
+
+-- the name at the head of a term, to find rules quickly
+head_name : Term -> String
+head_name t = match t with
+  | App f _ -> head_name f
+  | Const c _ -> c
+  | Named x _ -> x
+  | _ -> ""
+
+rules_conv : List Rule -> Conv
+rules_conv rs = rules_conv_if { shown = \c -> None, plainly = refl } rs
+
+-- The rules for terms with the same name at the head: those that want a certain name at
+-- the head of the first thing it is applied to, and the others.
+type Shelf = { by_first : Tbl (List Rule), mut any_first : List Rule }
+
+rules_conv_if : Means -> List Rule -> Conv
+rules_conv_if by rs =
+  let index = tbl ()
+  let anywhere = ref []
+  let free_in (r : Rule) t = match t with
+    | Named _ _ as v -> not (has_term v r.constants)
+    | _ -> False
+  let first_of t = match t with
+    | App (App _ _ as f) _ -> first_of f
+    | App _ x -> Some x
+    | _ -> None
+  iter (\(r : Rule) ->
+    let h = head_name r.from_term
+    if free_in r (head_name_kind r.from_term) || str_eq h "" then anywhere := r :: !anywhere
+    else
+      let shelf = match tbl_get index h with
+        | Some s -> s
+        | None ->
+          let s = { by_first = tbl (), any_first = [] }
+          tbl_set index h s
+          s
+      let key = match first_of r.from_term with
+        | Some x when not (free_in r (head_name_kind x)) -> head_name x
+        | _ -> ""
+      if str_eq key "" then shelf.any_first <- r :: shelf.any_first
+      else tbl_set shelf.by_first key (r :: (match tbl_get shelf.by_first key with
+        | Some l -> l
+        | None -> []))) (rev rs)
+  let others = !anywhere
+  \t -> (match tbl_get index (head_name t) with
+    | None -> any_rule by others [] t
+    | Some (s : Shelf) ->
+      let found = match first_of t with
+        | None -> None
+        | Some x -> (match tbl_get s.by_first (head_name x) with
+          | None -> None
+          | Some l -> any_rule by l [] t)
+      match found with
+        | None -> any_rule by s.any_first others t
+        | x -> x)
+
+any_rule : Means -> List Rule -> List Rule -> Conv
+any_rule by rs more t = match rs with
+  | [] -> if more == [] then None else any_rule by more [] t
+  | r :: rest -> (match rewr_conv by r t with
+    | None -> any_rule by rest more t
+    | x -> x)
+
+head_name_kind : Term -> Term
+head_name_kind t = match t with
+  | App f _ -> head_name_kind f
+  | _ -> t
+
+-- ---------------------------------------------------------------- the connectives
+
+-- a function defined by cases on its first argument, given as text
+recursive : String -> String -> List String -> List Thm
+recursive f ty eqs =
+  let t = hty ty
+  equations_for f t (map (\e -> read_as [(f, t)] [] e bool_ty) eqs)
+
+not_defs = recursive "¬" "Bool → Bool" ["¬T ⇔ F", "¬F ⇔ T"]
+
+and_defs = recursive "∧" "Bool → Bool → Bool" ["T ∧ q ⇔ q", "F ∧ q ⇔ F"]
+
+or_defs = recursive "∨" "Bool → Bool → Bool" ["T ∨ q ⇔ T", "F ∨ q ⇔ q"]
+
+imp_defs = recursive "⇒" "Bool → Bool → Bool" ["(T ⇒ q) ⇔ q", "(F ⇒ q) ⇔ T"]
+
+if_defs = recursive "if" "Bool → a → a → a" ["(if T then x else y) = x", "(if F then x else y) = y"]
+
+-- (values are computed in the order in which they mention each other, so a definition
+-- in the logic that uses another mentions it first)
+xor_defs =
+  not_defs
+  recursive "⊕" "Bool → Bool → Bool" ["T ⊕ q ⇔ ¬q", "F ⊕ q ⇔ q"]
+
+all_def = name_for "∀" (term_of "λp. p = (λ(x : a). T)")
+
+exists_def =
+  not_defs
+  all_def
+  name_for "∃" (term_of "λp. ¬(∀(x : a). ¬(p x))")
+
+-- T = F is false, and T = q is q
+true_is_not_false : List Thm
+true_is_not_false =
+  let q = Named "q" bool_ty
+  let t_is_q = deduct (eq_mp (assume (eq_term tru q)) truth) (sym (is_true (assume q)))
+  let f_is_t = deduct (eq_mp (sym (assume (eq_term fls tru))) truth) (is_true (assume fls))
+  let f_is_f = is_true (refl fls)
+  [sym t_is_q, sym f_is_t, f_is_f]
+
+table_rules : List Rule
+table_rules = map rule_of (concat [not_defs, and_defs, or_defs, imp_defs, if_defs, xor_defs, true_is_not_false])
+
+-- the value of a statement in which all is known
+value_conv : Conv
+value_conv t = deep [] (rules_conv table_rules) t
+
+-- prove a statement about truth values by looking at all of them
+truth_table : Term -> Thm
+truth_table t =
+  let is_bool v = type_of v == bool_ty
+  match filter is_bool (frees t []) with
+    | [] -> if same_term t tru then truth else (match value_conv t with
+      | Some th when same_term (right_of th) tru -> from_true th
+      | _ -> fail ("this is false: " ^ show_term t))
+    | (Named x ty as v) :: _ ->
+      let p = close_over x ty t
+      let body u = match p with
+        | Lam _ _ b -> open_with u b
+        | _ -> t
+      induct p [([], truth_table (body tru)), ([], truth_table (body fls))] v
+    | _ -> fail "truth_table"
+
+tautology s = truth_table (statement s)
+
+-- ---------------------------------------------------------------- the usual rules
+
+taut_mp_and = tautology "((p ∧ q) ⇔ p) ⇔ (p ⇒ q)"
+
+make_comb2 c a b = App (App (Const c (fun_ty bool_ty (fun_ty bool_ty bool_ty))) a) b
+
+implies a b = make_comb2 "⇒" a b
+
+both a b = make_comb2 "∧" a b
+
+negation a = App (Const "¬" (fun_ty bool_ty bool_ty)) a
+
+bool_inst vs th = inst (map (\(x, t) -> (Named x bool_ty, t)) vs) th
+
+-- from p ⇒ q and p, q
+mp : Thm -> Thm -> Thm
+mp pq p = match said pq with
+  | App (App (Const "⇒" _ as c) a) q ->
+    let e = ap_thm (ap_term c (is_true p)) q
+    eq_mp (trans e (bool_inst [("q", q)] (head imp_defs))) pq
+  | _ -> fail ("mp: not an implication: " ^ show_term (said pq))
+
+-- from p and q, p ∧ q
+conj : Thm -> Thm -> Thm
+conj p q =
+  let c = Const "∧" (fun_ty bool_ty (fun_ty bool_ty bool_ty))
+  from_true (chain_eq [mk_comb (ap_term c (is_true p)) (is_true q), bool_inst [("q", tru)] (head and_defs)])
+
+taut_left = tautology "p ∧ q ⇒ p"
+
+taut_right = tautology "p ∧ q ⇒ q"
+
+parts_of t = match t with
+  | App (App (Const _ _) a) b -> (a, b)
+  | _ -> fail "parts_of"
+
+left_opened = mp taut_left (assume (both (Named "p" bool_ty) (Named "q" bool_ty)))
+
+right_opened = mp taut_right (assume (both (Named "p" bool_ty) (Named "q" bool_ty)))
+
+conj_left th =
+  let (a, b) = parts_of (said th)
+  cut_hyp th (bool_inst [("p", a), ("q", b)] left_opened)
+
+conj_right th =
+  let (a, b) = parts_of (said th)
+  cut_hyp th (bool_inst [("p", a), ("q", b)] right_opened)
+
+-- from q, perhaps assuming p, p ⇒ q
+disch : Term -> Thm -> Thm
+disch p th =
+  let q = said th
+  let e = deduct (conj (assume p) th) (conj_left (assume (both p q)))
+  eq_mp (bool_inst [("p", p), ("q", q)] taut_mp_and) e
+
+-- p ⇒ q as q assuming p
+undisch th =
+  let (p, _) = parts_of (said th)
+  mp th (assume p)
+
+-- use a tautology given as text as a rule: instances, then the premises
+by_taut : Thm -> List (String, Term) -> List Thm -> Thm
+by_taut th vs premises = fold mp (bool_inst vs th) premises
+
+taut_not_elim = tautology "¬p ⇒ p ⇒ F"
+
+taut_not_intro = tautology "(p ⇒ F) ⇒ ¬p"
+
+taut_absurd = tautology "F ⇒ p"
+
+taut_contra = tautology "(¬p ⇒ F) ⇒ p"
+
+body_of_not t = match t with
+  | App (Const "¬" _) p -> p
+  | _ -> fail "body_of_not"
+
+-- from ¬p and p, F
+not_elim np p = by_taut taut_not_elim [("p", body_of_not (said np))] [np, p]
+
+-- from F assuming p, ¬p
+not_intro p th = by_taut taut_not_intro [("p", p)] [disch p th]
+
+absurd p th = by_taut taut_absurd [("p", p)] [th]
+
+-- ---------------------------------------------------------------- all and some
+
+beta_both th =
+  let bring t = match beta_conv t with
+    | Some b -> b
+    | None -> refl t
+  chain_eq [sym (bring (left_of th)), th, bring (right_of th)]
+
+-- the definition of a quantifier at a property
+unfold_at : Thm -> HTy -> Term -> Thm
+unfold_at def ty p =
+  let d = inst_type [("a", ty)] def
+  let e = ap_thm d p
+  trans e (beta (right_of e))
+
+domain p = match type_of p with
+  | TyOp _ [a, _] -> a
+  | _ -> fail "domain"
+
+-- from p, ∀x. p
+gen : Term -> Thm -> Thm
+gen v th =
+  let e = abs_rule v (is_true th)
+  let p = left_of e
+  -- all λs that give T are the same λ
+  eq_mp (sym (unfold_at all_def (type_of v) p)) e
+
+-- from ∀x. p, p with t for x
+spec : Term -> Thm -> Thm
+spec t th = match said th with
+  | App (Const "∀" _) p ->
+    let e = eq_mp (unfold_at all_def (domain p) p) th
+    from_true (beta_both (ap_thm e t))
+  | _ -> fail ("spec: not a statement about all: " ^ show_term (said th))
+
+-- from p with t for x, ∃x. p
+exists_intro : Term -> Term -> Thm -> Thm
+exists_intro p t th =
+  let un = unfold_at exists_def (domain p) p
+  let none = body_of_not (right_of un)
+  let here = spec t (assume none)
+  -- p applied to t may still have to be reduced
+  let inner = match beta_conv (body_of_not (said here)) with
+    | Some b -> eq_mp (sym b) th
+    | None -> th
+  eq_mp (sym un) (not_intro none (not_elim here inner))
+
+-- from ∃x. p, and q assuming p of some v of which nothing else is known, q
+choose : Term -> Thm -> Thm -> Thm
+choose v some th = match said some with
+  | App (Const "∃" _) p ->
+    let un = unfold_at exists_def (domain p) p
+    let q = said th
+    let here = App p v
+    let reduced = match beta_conv here with
+      | Some b -> b
+      | None -> refl here
+    let given = right_of reduced
+    -- were q false, nothing would have the property
+    let no_q = assume (negation q)
+    let not_here = not_intro here (not_elim no_q (cut_hyp (eq_mp reduced (assume here)) th))
+    let contradiction = not_elim (eq_mp un some) (gen v not_here)
+    by_taut taut_contra [("p", q)] [disch (negation q) contradiction]
+  | _ -> fail "choose: not a statement about some"
+
+-- functions that always agree are equal: from f x = g x, f = g
+extension : Term -> Thm -> Thm
+extension v th =
+  let e = abs_rule v th
+  let strip t = match t with
+    | Lam _ _ (App f (Bound 0)) -> eta f
+    | _ -> fail "extension"
+  chain_eq [sym (strip (left_of e)), e, strip (right_of e)]
+
+-- strip all leading ∀, with fresh variables
+spec_all : List Term -> Thm -> Thm
+spec_all avoid th = match said th with
+  | App (Const "∀" _) (Lam x ty b) ->
+    let v = Named (variant (frees b avoid) x) ty
+    spec_all (v :: avoid) (spec v th)
+  | _ -> th
+
+-- ---------------------------------------------------------------- theorems as rules
+
+-- The rules a theorem amounts to. What is said under conditions becomes a rule with
+-- conditions, if these speak of nothing that the place of its use does not tell: that tells
+-- the variables on the left, and a condition  a = b  can tell those in b.
+rules_from : Thm -> List Rule
+rules_from th =
+  let fixed = fold (\s t -> frees t s) [] (assumed th)
+  let usable conditions e =
+    let all_told told t = every (\v -> has_term v told) (frees t [])
+    let go told cs = match cs with
+      | [] -> True
+      | c :: more -> all_told told c && go told more || (match c with
+        | App (App (Const "=" _) a) b when all_told told a -> go (frees b told) more
+        | _ -> False)
+    go (frees (left_of e) fixed) conditions
+  let go th conditions =
+    let th = spec_all (fold (\s t -> frees t s) fixed conditions) th
+    let rule e = if usable conditions e then [rule_if conditions fixed e] else []
+    match said th with
+      | App (App (Const "∧" _) _) _ -> go (conj_left th) conditions ++ go (conj_right th) conditions
+      | App (App (Const "⇒" _) p) _ -> (if conditions == [] then rule (is_true th) else []) ++ go (undisch th) (conditions ++ [p])
+      | App (App (Const "=" _) a) b when same_term a b -> []
+      | App (App (Const "=" _) _) _ -> rule th
+      -- what is not equal is not equal the other way round either
+      | App (Const "¬" _) (App (App (Const "=" _) a) b as p) -> rule (is_false th p) ++ rule (is_false (not_equal_back th) (eq_term b a))
+      | App (Const "¬" _) p -> rule (is_false th p)
+      | _ -> rule (is_true th)
+  go th []
+
+-- from a ≠ b, b ≠ a
+not_equal_back : Thm -> Thm
+not_equal_back th = match said th with
+  | App (Const "¬" _) (App (App (Const "=" _) a) b) ->
+    let back = assume (eq_term b a)
+    not_intro (eq_term b a) (not_elim th (sym back))
+  | _ -> fail "not_equal_back"
+
+taut_is_false = tautology "¬p ⇒ (p ⇔ F)"
+
+is_false th p = by_taut taut_is_false [("p", p)] [th]
+
+laws : List Thm -> List Rule
+laws ths = concat_map (\th ->
+  let known = !(if assumed th == [] then laws_known else givens_known)
+  match itbl_get known (addr th) with
+    | Some (_, rs) -> rs
+    | None ->
+      let rs = rules_from th
+      itbl_set known (addr th) (th, rs)
+      rs) ths
+
+-- What rules a theorem amounts to, by its address: for those that hold without assumptions,
+-- and for what is given in the proof at hand.
+laws_known : Ref (ITbl (Thm, List Rule))
+laws_known = ref (itbl ())
+
+givens_known : Ref (ITbl (Thm, List Rule))
+givens_known = ref (itbl ())
+
+-- simple facts about truth that tidy every statement
+tidy_facts : List Thm
+tidy_facts = map tautology ["(T ⇔ p) ⇔ p", "(p ⇔ T) ⇔ p", "(F ⇔ p) ⇔ ¬p", "(p ⇔ F) ⇔ ¬p", "¬¬p ⇔ p", "p ∧ T ⇔ p", "p ∧ F ⇔ F", "p ∧ p ⇔ p", "p ∨ T ⇔ T", "p ∨ F ⇔ p", "p ∨ p ⇔ p", "(p ⇒ T) ⇔ T", "(p ⇒ F) ⇔ ¬p", "(p ⇒ p) ⇔ T", "p ⊕ F ⇔ p", "p ⊕ T ⇔ ¬p", "p ⊕ p ⇔ F"]
+
+same_is_true : Thm
+same_is_true = is_true (refl (Named "x" (TyVar "a")))
+
+all_true : Thm
+all_true = is_true (gen (Named "x" (TyVar "a")) truth)
+
+tidy_rules : List Rule
+tidy_rules = map rule_of (same_is_true :: all_true :: tidy_facts) ++ table_rules
+
+-- What is tried beside the rules, where none of them has anything to say (see `with_help`).
+helper : Ref Conv
+helper = ref (\t -> None)
+
+-- Conditions of rules are shown by the same rules, and these may have conditions as well; but that must
+-- come to an end somewhere. (Four are enough for nearly everything, and the fewer the faster; see `deeply`
+-- in Tactics.)
+deepest_condition = ref 4
+
+-- rewrite with theorems, and tidy
+simplify : List Rule -> Conv
+simplify rs =
+  let avoid = fold (\s (r : Rule) -> fold (\s v -> if has_term v s then s else v :: s) s r.constants) [] rs
+  -- conditions are shown in the same way, but not conditions of conditions without end
+  let depth = ref 0
+  let deepest = !deepest_condition
+  let whole = ref (\t -> None)
+  -- (what cannot be changed so many conditions deep may be changed at the surface)
+  let plain = array_of (itbl ()) (map (\i -> itbl ()) (range 0 deepest))
+  let shown c =
+    if same_term c tru then Some truth
+    else if !depth >= deepest then None
+    else
+      depth := !depth + 1
+      let r = try (match deep_with plain.[!depth] avoid !whole c with
+          | Some th when same_term (right_of th) tru -> Some (from_true th)
+          | _ -> None) with
+        | Fail _ -> None
+      depth := !depth - 1
+      r
+  let plainly t =
+    if !depth >= deepest then refl t
+    else
+      depth := !depth + 1
+      let r = try (match deep_with plain.[!depth] avoid !whole t with
+          | Some th -> th
+          | None -> refl t) with
+        | Fail _ -> refl t
+      depth := !depth - 1
+      r
+  let c = any_conv [beta_conv, rules_conv_if { shown = shown, plainly = plainly } (rs ++ tidy_rules), !helper]
+  whole := c
+  \t -> deep_with plain.[0] avoid c t
+
+-- ---------------------------------------------------------------- shapes
+
+-- What is made differently is different, and what is equal was made of equal parts: for
+-- each type with a shape, as equations. Proved with functions that tell the makers
+-- apart and take them to pieces.
+freeness : String -> List Thm
+freeness name = match tbl_get shapes name with
+  | None -> fail name
+  | Some (s : Shape) ->
+    let me = TyOp name (map (\a -> TyVar a) s.shape_vars)
+    let vars tag parts = mapi (\i t -> Named (str_concat [tag, str_int i]) t) parts
+    let built tag (c, parts) = made_of c me (vars tag parts)
+    -- is it made by maker c?
+    let telling (c, _) = equations_for ("is " ^ c) (fun_ty me bool_ty) (map (\(d, parts) -> eq_term (App (Const ("is " ^ c) (fun_ty me bool_ty)) (built "x" (d, parts))) (if str_eq c d then tru else fls)) s.makers)
+    let tell = map (\m -> (fst m, map rule_of (telling m))) s.makers
+    let different m1 m2 = if str_eq (fst m1) (fst m2) then []
+      else
+        let e = eq_term (built "x" m1) (built "y" m2)
+        let test = Const ("is " ^ fst m1) (fun_ty me bool_ty)
+        let rules = match assoc (fst m1) tell with
+          | Some r -> r
+          | None -> []
+        let th = ap_term test (assume e)
+        let absurd_th = (match simplify rules (said th) with
+          | Some x -> eq_mp x th
+          | None -> fail "freeness")
+        [sym (deduct absurd_th (absurd e (assume fls)))]
+    -- part i of what c makes, or z if it is made otherwise
+    let same_made (c, parts) = if parts == [] then []
+      else
+        let e = eq_term (built "x" (c, parts)) (built "y" (c, parts))
+        let piece i ty =
+          let f = str_concat ["part ", str_int (i + 1), " of ", c]
+          let fty = fun_ty me (fun_ty ty ty)
+          let z = Named "z" ty
+          let defs = equations_for f fty (map (\(d, ps) -> eq_term (App (App (Const f fty) (built "x" (d, ps))) z) (if str_eq c d then nth (vars "x" ps) i else z)) s.makers)
+          let x = nth (vars "x" parts) i
+          let th = ap_thm (ap_term (Const f fty) (assume e)) x
+          match deep [] (rules_conv (map rule_of defs)) (said th) with
+            | Some r -> eq_mp r th
+            | None -> fail "freeness"
+        let ths = mapi piece parts
+        let all = foldr1 conj ths
+        -- and back: equal parts make equal things
+        let given = said all
+        let parts_eq th k = if k == 1 then [th] else conj_left th :: parts_eq (conj_right th) (k - 1)
+        let eqs = parts_eq (assume given) (length parts)
+        let maker = Const c (foldr fun_ty parts me)
+        let back = fold mk_comb (refl maker) eqs
+        [sym (deduct all back)]
+    let pairs = concat_map (\m -> concat_map (different m) s.makers) s.makers
+    pairs ++ concat_map same_made s.makers
+
+foldr1 : (a -> a -> a) -> List a -> a
+foldr1 f xs = match xs with
+  | [x] -> x
+  | x :: r -> f x (foldr1 f r)
+  | [] -> fail "foldr1"

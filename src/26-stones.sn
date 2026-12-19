@@ -1,0 +1,826 @@
+-- Stones: the henge on the plain, and light at work in it.
+--
+-- The plan gives every stone its place. This chapter paints them at any distance and
+-- moves the light: along a wire, cell by cell, to the next stone, which turns it and
+-- is turned. Nothing else ever happens in this computer. And because the law loses nothing,
+-- light can be sent back, and then it all happens the other way.
+
+-- a cell of the ground is four units wide on the plain, and the month stands at 0, 0
+cell_size = 1024
+
+on_plain x = (x - middle) * cell_size
+
+-- A piece of work for the light: how to tell, at the end of a day, that it is done,
+-- and what came of it.
+type Errand = { finished : Unit -> Bool, outcome : Unit -> String }
+
+type Show = {
+  sky_of : Sky,
+  plan : Ground,
+  -- the corners of every wire in order, as x << 16 | y, and where each wire's begin
+  corners : Array Int,
+  first_corner : Array Int,
+  -- the smallest box around each wire, and its length in cells
+  box_low : Array Int,
+  box_high : Array Int,
+  span_of_wire : Array Int,
+  -- when each wire last carried light, when each stone was last struck, and by which
+  -- wire that light came; by a clock that stands still when the light does
+  mut clock : Int,
+  lit : Array Int,
+  struck : Array Int,
+  came_by : Array Int,
+  -- the wire that ends at each way in, and after those at each exit
+  wire_into : Array Int,
+  -- the wires the window shows any of
+  shown_wires : Array Int,
+  mut shown_count : Int,
+  -- where the light is: a wire and how far along it, or -1
+  mut on_wire : Int,
+  mut along : Int,
+  -- light goes back by the way it came
+  mut backwards : Bool,
+  -- said when it cannot go back any further
+  mut remark : String,
+  -- where today's instruction is, and where those of the last days were
+  mut day_pc : Int,
+  day_pcs : Array Int,
+  -- rays still to rise today, with the number of photons in each
+  mut rays_due : List (Int, Int),
+  -- cells a second, as a power of two with 16 fractional bits
+  mut pace : Int,
+  mut owed : Int,
+  mut going : Bool,
+  mut following : Bool,
+  mut last_ms : Int,
+  mut errand : Maybe Errand,
+  mut asked : String,
+  mut told : String,
+  mut told_at : Int,
+  -- how long an answer stays up before the light looks for something else to do
+  mut patience : Int,
+  -- what to work out when nobody asks
+  mut pastimes : List String,
+  -- what a link to one of its stones begins with
+  mut link : String,
+  -- whether one hears light pass from part to part; the part that rang last, and when
+  mut listening : Bool,
+  mut rang_part : Int,
+  mut rang_at : Int
+}
+
+new_show : Sky -> Ground -> Show
+new_show (sky : Sky) (g : Ground) =
+  let n = len g.wire_from
+  let works = sky.henge.works
+  let into = array (len works.leads + works.net.exits.count) (0 - 1)
+  let first = words (n + 1)
+  let low = words n
+  let high = words n
+  let spans = words n
+  let base = peek grid_cell
+  -- The corners of a wire: its two doorsteps, its bends, and the stones at its ends. They are
+  -- counted first, so that their room is neither too small nor too large.
+  for i = 0 to n - 1 do first.[i + 1] <- first.[i] + 2 + (g.path_of.[i] .&. 255) + flag (g.wire_from.[i] >= 0) + flag (g.wire_to.[i] >= 0)
+  let out = words first.[n]
+  let mut at = 0
+  let corner x y =
+    out.[at] <- (x << 16) .|. y
+    at <- at + 1
+  let corner_at c = corner (urem (c - base) side_of_ground) (udiv (c - base) side_of_ground)
+  for i = 0 to n - 1 do
+    let from = g.wire_from.[i]
+    let to_ = g.wire_to.[i]
+    into.[if to_ >= 0 then to_ else len works.leads - 1 - to_] <- i
+    if from >= 0 then corner g.px_of.[from >> 2] g.py_of.[from >> 2]
+    corner_at (fst (start_of g i))
+    let path = g.path_of.[i]
+    for j = path >> 8 to (path >> 8) + (path .&. 255) - 1 do corner_at ((g.bends.[j] >> 2) + base)
+    corner_at (fst (end_of g i))
+    if to_ >= 0 then corner g.px_of.[to_ >> 2] g.py_of.[to_ >> 2]
+    let box k (x0, y0, x1, y1) = if k == first.[i + 1] then
+        low.[i] <- (x0 << 16) .|. y0
+        high.[i] <- (x1 << 16) .|. y1
+      else
+        let c = out.[k]
+        let x = c >>> 16
+        let y = c .&. 0xffff
+        if k > first.[i] then
+          let d = out.[k - 1]
+          spans.[i] <- spans.[i] + abs (x - (d >>> 16)) + abs (y - (d .&. 0xffff))
+        box (k + 1) (min x x0, min y y0, max x x1, max y y1)
+    box first.[i] (9999, 9999, 0, 0)
+  { sky_of = sky, plan = g, corners = out, first_corner = first, box_low = low, box_high = high, span_of_wire = spans, clock = 1, lit = words n, struck = words sky.henge.works.net.size_of_net, came_by = words sky.henge.works.net.size_of_net, wire_into = into, shown_wires = words n, shown_count = 0, on_wire = 0 - 1, along = 0, backwards = False, remark = "", day_pc = 0, day_pcs = words 4096, rays_due = [], pace = 20 << 16, owed = 0, going = True, following = False, last_ms = 0, errand = None, asked = "", told = "", told_at = 0, patience = 700, pastimes = [], link = "stone:", listening = False, rang_part = 0 - 1, rang_at = 0 }
+
+-- ---------------------------------------------------------------- moving light
+
+-- the next photon of today, if there is one
+next_photon : Show -> Unit
+next_photon (s : Show) =
+  s.along <- 0
+  match s.rays_due with
+    | (k, photons) :: r ->
+      s.rays_due <- if photons > 1 then (k, photons - 1) :: r else r
+      s.on_wire <- s.plan.wire_at.[4 * s.plan.works_of.net.size_of_net + k]
+    | [] -> s.on_wire <- 0 - 1
+
+-- the rays of a day: first the trains of dawn, then the one that works
+day_rays : Henge -> List (Int, Int)
+day_rays h = h.dawn ++ [(0 - 1 - h.heel, 1)]
+
+begin_day : Show -> Unit
+begin_day (s : Show) =
+  let sky = s.sky_of
+  s.day_pc <- light_pc sky
+  s.day_pcs.[sky.day .&. 4095] <- s.day_pc
+  s.rays_due <- day_rays sky.henge
+  next_photon s
+
+-- light has left by an exit
+light_left : Show -> Int -> Unit
+light_left (s : Show) e =
+  let sky = s.sky_of
+  let back = beyond sky e
+  if back != nowhere then
+    s.on_wire <- s.plan.wire_at.[4 * s.plan.works_of.net.size_of_net - 1 - back]
+    s.along <- 0
+  else
+    let working = s.rays_due == []
+    see_off sky e
+    if working then
+      sky.day <- sky.day + 1
+      match s.errand with
+        | Some (e : Errand) when e.finished () ->
+          s.on_wire <- 0 - 1
+          s.rays_due <- []
+          s.told_at <- now ()
+          s.told <- e.outcome ()
+        | _ -> begin_day s
+    else next_photon s
+
+-- Light goes on by so many cells. This loop is the whole computer.
+shine : Show -> Int -> Unit
+shine (s : Show) cells =
+  let g = s.plan
+  let lean = g.works_of.lean
+  let heat = s.sky_of.heat
+  let strikes = s.sky_of.strikes_cell
+  let t = s.clock
+  let go cells =
+    let w = s.on_wire
+    if w >= 0 then
+      let left = s.span_of_wire.[w] - s.along
+      if cells < left then s.along <- s.along + cells
+      else
+        -- why: 'At that moment light went along this road. What light does follows the law, and the law has no why.'
+        s.lit.[w] <- t
+        s.along <- 0
+        let x = g.wire_to.[w]
+        if x >= 0 then
+          let stone = x >> 2
+          let state = lean.[stone]
+          lean.[stone] <- 1 - state
+          heat.[stone] <- heat.[stone] + 1
+          s.struck.[stone] <- t
+          s.came_by.[stone] <- w
+          strikes.[0] <- strikes.[0] + 1
+          let next = g.wire_at.[way_out x state]
+          if next >= 0 then s.on_wire <- next else lose_light s
+        else light_left s x
+        go (cells - left)
+  go cells
+
+-- The same the other way. Light is at the beginning of a road and strikes the stone from which
+-- that leads, by the side from which it had left. It is the same law; but the stone has changed
+-- its mind since then. So it turns the light to where it came from, and leans as it did before.
+-- (In some worlds all stones have to be turned over for that: see `way_home`.)
+shine_back : Show -> Int -> Unit
+shine_back (s : Show) cells =
+  let g = s.plan
+  let lean = g.works_of.lean
+  let heat = s.sky_of.heat
+  let strikes = s.sky_of.strikes_cell
+  let t = s.clock
+  let go cells =
+    let w = s.on_wire
+    if w >= 0 && s.backwards then
+      if cells < s.along then s.along <- s.along - cells
+      else
+        let left = cells - s.along
+        -- why: 'At that moment light went back along this road. What light does follows the law, either way, and the law has no why.'
+        s.lit.[w] <- t
+        s.along <- 0
+        let y = g.wire_from.[w]
+        if y >= 0 then
+          let stone = y >> 2
+          let state = lean.[stone]
+          lean.[stone] <- 1 - state
+          heat.[stone] <- heat.[stone] - 1
+          s.struck.[stone] <- t
+          s.came_by.[stone] <- w
+          strikes.[0] <- strikes.[0] - 1
+          let next = s.wire_into.[way_back y state]
+          if next >= 0 then to_end_of s next else lose_light s
+        else light_back_at s y
+        go left
+  go cells
+
+-- Light has left a stone by a side where no road begins. (By the law as it is that cannot happen;
+-- but the law can be changed.)
+lose_light : Show -> Unit
+lose_light (s : Show) =
+  s.on_wire <- 0 - 1
+  s.rays_due <- []
+  s.backwards <- False
+  s.told_at <- now ()
+  s.told <- "! light has lost its way"
+
+to_end_of (s : Show) w =
+  s.on_wire <- w
+  s.along <- s.span_of_wire.[w]
+
+-- the wire that ends at exit e
+wire_to_exit (s : Show) e = s.wire_into.[4 * s.plan.works_of.net.size_of_net - 1 - e]
+
+-- light that goes back is where it came in by ray r
+light_back_at : Show -> Int -> Unit
+light_back_at (s : Show) r =
+  let e = before_beyond s.sky_of r
+  if e != nowhere then to_end_of s (wire_to_exit s e) else photon_before s
+
+-- Going back, the photon that left last comes down from the sky. If that cannot be, light turns
+-- round once more and waits.
+photon_before : Show -> Unit
+photon_before (s : Show) =
+  let sky = s.sky_of
+  if not (sky_remembers sky) then
+    s.backwards <- False
+    s.going <- False
+    s.remark <- if sky.sent == 0 then "There it began: nothing has been worked out yet." else "The sky does not remember what was before this."
+  else
+    let rays = day_rays sky.henge
+    -- how many rose today before the one that has just gone back
+    let before = if s.on_wire < 0 then 0 else photons_in rays - photons_in s.rays_due - 1
+    if before == 0 then
+      sky.day <- sky.day - 1
+      s.day_pc <- s.day_pcs.[sky.day .&. 4095]
+      s.rays_due <- []
+    else s.rays_due <- rays_after rays before
+    to_end_of s (wire_to_exit s (call_down sky))
+
+-- what is left of these rays when so many photons have risen
+rays_after : List (Int, Int) -> Int -> List (Int, Int)
+rays_after rays k = match rays with
+  | (r, n) :: more -> if k >= n then rays_after more (k - n) else (r, n - k) :: more
+  | [] -> []
+
+-- send light back, or let it go on
+turn_round : Show -> Unit
+turn_round (s : Show) =
+  if way_home < 0 then s.remark <- "Under this law light that is sent back does not find its way."
+  else
+    s.backwards <- not s.backwards
+    s.going <- True
+    s.remark <- ""
+    -- if the work is done, the last photon has to come back first, and the answer is none any more
+    if s.backwards && s.on_wire < 0 then
+      s.told <- ""
+      photon_before s
+
+-- Are all stones turned over just now? (Whether that is needed to send light back depends on the
+-- law.)
+all_over (s : Show) = s.backwards && way_home == 1
+
+-- how stone i leans, as one sees it
+lean_seen : Show -> Int -> Int
+lean_seen (s : Show) i =
+  let lean = s.plan.works_of.lean.[i]
+  if all_over s then 1 - lean else lean
+
+-- light goes on, or back, by so many cells
+move_on (s : Show) cells = if s.backwards then shine_back s cells else shine s cells
+
+-- light goes to the end of its present wire, and not a cell further
+one_strike : Show -> Unit
+one_strike (s : Show) = move_on s (if s.backwards then s.along else s.span_of_wire.[s.on_wire] - s.along)
+
+-- how many cells light covers in so many milliseconds
+cells_due : Show -> Int -> Int
+cells_due (s : Show) ms =
+  let n = s.pace >> 16
+  let m = exp2 (s.pace .&. 0xffff)
+  let a_second = if n >= 16 then m << (n - 16) else m >> (16 - n)
+  if n >= 20 then a_second / 1000 * ms
+  else
+    let due = s.owed + a_second * ms
+    s.owed <- due % 1000
+    due / 1000
+
+-- Give the light something to do. The stones have been set for it.
+send_light : Show -> String -> Errand -> Unit
+send_light (s : Show) name e =
+  s.errand <- Some e
+  s.asked <- name
+  s.told <- ""
+  s.remark <- ""
+  s.backwards <- False
+  s.owed <- 0
+  for i = 0 to len s.lit - 1 do s.lit.[i] <- 0
+  for i = 0 to len s.struck - 1 do s.struck.[i] <- 0
+  begin_day s
+
+-- Have the light work out an expression; fails at once if it makes no sense.
+set_task : Show -> String -> Unit
+set_task (s : Show) text =
+  let d = begin_dream s.sky_of text
+  send_light s text { finished = \() -> s.sky_of.halted_light || out_of_room s.sky_of, outcome = \() -> wake d }
+
+-- when an answer has been up for a while, take the next pastime
+pass_time : Show -> Unit
+pass_time (s : Show) = if s.on_wire < 0 && now () - s.told_at > s.patience then
+    s.patience <- 5000
+    match s.pastimes with
+      | t :: r ->
+        s.pastimes <- r ++ [t]
+        set_task s t
+      | [] -> ()
+
+-- ---------------------------------------------------------------- painting
+
+-- how long a wire glows after light has passed
+glow_time = 1400
+
+turf = rgb 17 23 24
+wire_grey = rgb 84 98 112
+ember = rgb 214 122 62
+light_colour = rgb 255 236 184
+
+-- a straight wire between two points of the screen
+bar ax ay bx by w c a =
+  let h = w >> 1
+  rect (min ax bx - h) (min ay by - h) (max ax bx - h + w) (max ay by - h + w) c a
+
+screen_x x = sx (on_plain x) >> 8
+
+screen_y y = sy (on_plain y) >> 8
+
+paint_wire : Show -> Int -> Int -> Int -> Int -> Unit
+paint_wire (s : Show) i w c a =
+  let upto = s.first_corner.[i + 1] - 1
+  let go k x y = if k <= upto then
+      let b = s.corners.[k]
+      let x2 = screen_x (b >>> 16)
+      let y2 = screen_y (b .&. 0xffff)
+      bar x y x2 y2 w c a
+      go (k + 1) x2 y2
+  let a0 = s.corners.[s.first_corner.[i]]
+  go (s.first_corner.[i] + 1) (screen_x (a0 >>> 16)) (screen_y (a0 .&. 0xffff))
+
+-- the fixed stones at the bends of a wire, seen from close by
+paint_bends : Show -> Int -> Int -> Unit
+paint_bends (s : Show) i c =
+  for k = s.first_corner.[i] + 1 to s.first_corner.[i + 1] - 2 do
+    let p = s.corners.[k]
+    let a = s.corners.[k - 1]
+    let b = s.corners.[k + 1]
+    let x = p >>> 16
+    let y = p .&. 0xffff
+    -- on a screen, where y grows downwards, a right turn has a positive cross product
+    let turn = sign (x - (a >>> 16)) * sign ((b .&. 0xffff) - y) - sign (y - (a .&. 0xffff)) * sign ((b >>> 16) - x)
+    -- (for light that goes back, each of them has to turn the other way)
+    if turn != 0 then small_stone (sx (on_plain x)) (sy (on_plain y)) c ((turn > 0) != s.backwards)
+
+-- a fixed stone: a little wheel that shows which way it turns light
+small_stone x y c right =
+  let r = c * 3 / 8
+  let q = c / 8
+  let colour = if right then rgb 150 134 110 else rgb 108 130 150
+  if c < 4000 then disc x y (r * 2 / 3) colour 256
+  else
+    disc x y (r * 3 / 5) colour 256
+    for i = 0 to 3 do
+      let h = step_x.[i]
+      let v = step_y.[i]
+      let t = if right then 1 else 0 - 1
+      line (x + h * q) (y + v * q) (x + h * r - v * r * t) (y + v * r + h * r * t) (c / 6) colour 256
+
+-- a balanced stone leans the way it will turn the next light
+big_stone x y c lean hot =
+  let side = if lean == 1 then c * 5 / 16 else 0 - c * 5 / 16
+  let colour = if hot > 0 then light_colour else if lean == 1 then bone else stone_grey
+  disc x (y + c * 6 / 16) (c * 7 / 16) (rgb 9 11 14) 200
+  line (x - side / 2) (y + c / 2) (x + side) (y - c * 5 / 8) (c * 9 / 16) colour 256
+
+-- the great circle: its ground, and what stands on it
+paint_henge : Show -> Unit
+paint_henge (s : Show) =
+  if size_of cell_size < 3000 then spot 0 0 (cell_size * 930) turf 256 else rect 0 0 (screen_w ()) (screen_h ()) turf 256
+  paint_works s
+
+-- roads, stones and light
+paint_works : Show -> Unit
+paint_works (s : Show) =
+  let c = size_of cell_size
+  let g = s.plan
+  let t = s.clock
+  -- cells the window shows
+  let left = max 0 ((view.vx / cell_size) + middle - 1)
+  let top = max 0 ((view.vy / cell_size) + middle - 1)
+  let right = min side_of_ground ((px (screen_w ()) / cell_size) + middle + 1)
+  let bottom = min side_of_ground ((py (screen_h ()) / cell_size) + middle + 1)
+  let wide = max 1 (c / 8 >> 8)
+  let grey = clamp 0 150 ((c - 130) / 5)
+  choose_wires s left top right bottom
+  let faint_light = clamp 70 256 (c * 2)
+  let each f = for k = 0 to s.shown_count - 1 do f s.shown_wires.[k]
+  -- (of less grey nobody would see anything, but to paint all roads takes its time)
+  if grey >= 8 then
+    let colour = mix_colours turf wire_grey grey
+    each (\i -> paint_wire s i wide colour 256)
+  each (\i ->
+    -- why: at
+    let at = s.lit.[i]
+    let age = t - at
+    if at != 0 && age < glow_time then
+      let a = (glow_time - age) * 256 / glow_time
+      paint_wire s i wide (if a > 170 then gold else ember) (a * faint_light >> 8))
+  if c >= 1500 then each (\i -> paint_bends s i c)
+  -- the part of its present wire that light has covered
+  if s.on_wire >= 0 then paint_way s wide
+  paint_stones s c left top right bottom
+  if s.on_wire >= 0 then paint_photon s
+
+-- note which wires pass through a rectangle of cells
+choose_wires : Show -> Int -> Int -> Int -> Int -> Unit
+choose_wires (s : Show) left top right bottom =
+  let low = addr s.box_low + 1
+  let high = addr s.box_high + 1
+  let out = addr s.shown_wires + 1
+  let n = len s.box_low
+  let go i k = if i == n then s.shown_count <- k
+    else
+      let l = peek (low + i)
+      let h = peek (high + i)
+      if l >>> 16 <= right && h >>> 16 >= left && l .&. 0xffff <= bottom && h .&. 0xffff >= top then
+        poke (out + k) i
+        go (i + 1) (k + 1)
+      else go (i + 1) k
+  go 0 0
+
+-- colour a with b laid over it at opacity k of 256
+mix_colours a b k =
+  let part sh = (((a >>> sh) .&. 255) * (256 - k) + ((b >>> sh) .&. 255) * k) >> 8
+  rgb (part 0) (part 8) (part 16)
+
+-- The present wire from corner to corner: calls f for each straight part, with whether it lies
+-- before the place of the light; returns that place.
+present_way : Show -> (Bool -> Int -> Int -> Int -> Int -> Unit) -> (Int, Int)
+present_way (s : Show) f =
+  let upto = s.first_corner.[s.on_wire + 1] - 1
+  let mut here = (0, 0)
+  -- `left`: how far it still is to the light; less than nothing if we are past it
+  let go k left =
+    let a = s.corners.[k]
+    let ax = a >>> 16
+    let ay = a .&. 0xffff
+    if k == upto then (if left >= 0 then here <- (on_plain ax, on_plain ay))
+    else
+      let b = s.corners.[k + 1]
+      let bx = b >>> 16
+      let by = b .&. 0xffff
+      let d = abs (bx - ax) + abs (by - ay)
+      if left < 0 || left >= d then
+        f (left >= 0) (on_plain ax) (on_plain ay) (on_plain bx) (on_plain by)
+        go (k + 1) (if left < 0 then left else left - d)
+      else
+        let x = on_plain ax + sign (bx - ax) * left * cell_size
+        let y = on_plain ay + sign (by - ay) * left * cell_size
+        here <- (x, y)
+        f True (on_plain ax) (on_plain ay) x y
+        f False x y (on_plain bx) (on_plain by)
+        go (k + 1) (0 - 1)
+  go s.first_corner.[s.on_wire] s.along
+  here
+
+where_light_is : Show -> (Int, Int)
+where_light_is s = present_way s (\before a b c d -> ())
+
+-- what light has covered of its present wire, whichever way it goes
+paint_way (s : Show) wide = ignore (present_way s (\before ax ay bx by -> if before != s.backwards then bar (sx ax >> 8) (sy ay >> 8) (sx bx >> 8) (sy by >> 8) wide light_colour 256))
+
+paint_photon s =
+  let (x, y) = where_light_is s
+  let r = max (cell_size / 3) (ratio 600 view.zoom)
+  spot x y (r * 5) gold 24
+  spot x y (r * 3) gold 50
+  spot x y (r * 3 / 2) light_colour 140
+  spot x y r white 256
+
+white = rgb 255 255 255
+
+paint_stones : Show -> Int -> Int -> Int -> Int -> Int -> Unit
+paint_stones (s : Show) c left top right bottom =
+  let g = s.plan
+  let lean = g.works_of.lean
+  let t = s.clock
+  let mouse_x = (px input.mx + cell_size / 2) / cell_size + middle
+  let mouse_y = (py input.my + cell_size / 2) / cell_size + middle
+  let turned = all_over s
+  for i = 0 to len lean - 1 do
+    let x = g.px_of.[i]
+    let y = g.py_of.[i]
+    if x >= left && x <= right && y >= top && y <= bottom then
+      -- why: up
+      let up = if turned then 1 - lean.[i] else lean.[i]
+      let hot = if s.struck.[i] == 0 then 0 else max 0 (500 - t + s.struck.[i])
+      let colour = if hot > 0 then light_colour else if up == 1 then bone else stone_grey
+      if c < 500 then
+        let d = max 1 (c * 5 / 2 >> 8)
+        let a = screen_x x - d / 2
+        let b = screen_y y - d / 2
+        rect a b (a + d) (b + d) colour 256
+      else if c < 1600 then disc (sx (on_plain x)) (sy (on_plain y)) (c * 7 / 8) colour 256
+      else
+        big_stone (sx (on_plain x)) (sy (on_plain y)) c up hot
+        if abs (x - mouse_x) <= 1 && abs (y - mouse_y) <= 1 && over (on_plain x - cell_size * 3 / 2) (on_plain y - cell_size * 3 / 2) (on_plain x + cell_size * 3 / 2) (on_plain y + cell_size * 3 / 2) then
+          hovered := s.link ^ str_int i
+          hoop (on_plain x) (on_plain y) (cell_size * 5 / 4) (cell_size / 10) gold 200
+          if click_in (on_plain x - cell_size) (on_plain y - cell_size) (on_plain x + cell_size) (on_plain y + cell_size) then follow !hovered
+
+-- ---------------------------------------------------------------- names in the circles
+
+-- What to write in the middle of each circle, and what it holds.
+paint_names : Show -> Unit
+paint_names (s : Show) =
+  let sky = s.sky_of
+  let label x y r name value =
+    if visible (x - r) (y - r) (x + r) (y + r) then
+      let size = r * 5 / 8
+      let a = 150
+      write_part name 0 (str_len name) (x - text_width name size / 2) (y + size / 4) size 110 gold a
+      if value != "" then
+        let z = r / 4
+        write_part value 0 (str_len value) (x - text_width value z / 2) (y + size * 3 / 4) z 100 bone 200
+  iter (\(name, cx, cy, r) ->
+    let x = on_plain cx
+    let y = on_plain cy
+    let big = r * cell_size * 7 / 8
+    if str_eq name "necklace" then label x y (big * 2 / 3) ("×" ^ str_int (max 2 ((r * 32 + 30) / 61))) ""
+    else if str_eq name "month" then label x y (big * 2 / 3) "month" ""
+    else if starts_with "R " name then
+      let k = match parse_int (str_sub name 2 (str_len name - 2)) with
+        | Some k -> k
+        | None -> 0
+      label x y (big * 4 / 5) ("r" ^ str_int k) (short_hex (light_reg sky k))
+    else match find (\(c : Circle) -> str_eq c.circle_name name) sky.henge.works.net.all_circles with
+      | Some c -> label x y big name (short_hex (circle_value sky.henge.works c))
+      | None -> ()) s.plan.ring_centres
+
+short_hex v = str_sub (str_hex v) 2 (str_len (str_hex v) - 2)
+
+-- ---------------------------------------------------------------- about a stone
+
+owner_of (s : Show) i =
+  let n = s.sky_of.henge.works.net
+  vec_get n.owner_names (vec_get n.owners i)
+
+-- which bit of which register or word stands here, if any
+bit_kept : Show -> Int -> String
+bit_kept (s : Show) i =
+  let find_row rows = match rows with
+    | [] -> ""
+    | (name, faces, cells) :: r ->
+      let k = length cells
+      let seek_cell cs j = match cs with
+        | [] -> find_row r
+        | c :: more -> if i >= c && i < c + faces then (if str_eq name "necklace" || str_eq name "month" then str_concat ["stone ", str_int (j + 1), " of a ", name, " of ", str_int k] else str_concat ["bit ", str_int (k - j - (if starts_with "R " name then 1 else 0)), " of ", name]) else seek_cell more (j + 1)
+      seek_cell cells 0
+  find_row s.sky_of.henge.works.net.rows
+
+about_stone : Show -> Int -> String
+about_stone (s : Show) i =
+  let kept = bit_kept s i
+  let f = light_came_from s i
+  let where_from = if s.struck.[i] == 0 then "no light has struck it yet"
+    else str_concat ["struck ", with_commas s.sky_of.heat.[i], if s.sky_of.heat.[i] == 1 then " time" else " times", ", last by light from ", if f >= 0 then "stone " ^ str_int (f >> 2) else "the sky"]
+  let proved = match theorem_of_part (owner_of s i) with
+    | Some (l : Lintel) -> "   (what that does is proved: " ^ l.lintel_name ^ ")"
+    | None -> ""
+  join "\n" ([str_concat ["stone ", str_int i, if kept == "" then "" else ": " ^ kept], str_concat ["part of: ", owner_of s i, proved], leaning_words (lean_seen s i), where_from] ++ (if s.struck.[i] == 0 then [] else ["click to go where that light came from"]))
+
+-- the port from which the light came that struck this stone last, or a ray
+light_came_from : Show -> Int -> Int
+light_came_from (s : Show) i =
+  let w = s.came_by.[i]
+  let from = s.plan.wire_from.[w]
+  let to_ = s.plan.wire_to.[w]
+  -- (if this road leads away from the stone, that light was going back)
+  if from >= 0 && from >> 2 == i && not (to_ >= 0 && to_ >> 2 == i) then to_ else from
+
+with_commas n =
+  let s = str_int n
+  let go s = if str_len s <= 3 then s else str_concat [go (str_sub s 0 (str_len s - 3)), ",", str_sub s (str_len s - 3) 3]
+  if n < 0 then s else go s
+
+-- look at a stone closely, or from where its light came if we are looking already
+visit_stone : Show -> Int -> Unit
+visit_stone (s : Show) i =
+  let here = !hovered == "stone:" ^ str_int i
+  let f = light_came_from s i
+  let k = if here && s.struck.[i] != 0 && f >= 0 then f >> 2 else i
+  remember_view ()
+  fly_view (on_plain s.plan.px_of.[k]) (on_plain s.plan.py_of.[k]) (max view.zoom (5 << 16))
+
+-- ---------------------------------------------------------------- the board
+
+-- what the light is at: the instruction, whose code it belongs to, and the part of
+-- the mechanism it is in
+paint_board : Show -> Unit
+paint_board (s : Show) =
+  let w = min (u 700) (px (screen_w ()) - u 24)
+  let x = u 12
+  let y = py (screen_h ()) - u 12 - u 98
+  rounded x y (x + w) (y + u 98) (u 8) (rgb 22 27 34) 240
+  let sky = s.sky_of
+  -- the first row: what one can do
+  let mut at = x + u 12
+  let press name f =
+    if button name at (y + u 10) then f ()
+    at <- at + text_width name (u 13) + u 22
+  press (if s.going then "pause" else "run") (\() ->
+    s.going <- not s.going
+    s.remark <- "")
+  press "one strike" (\() ->
+    s.going <- False
+    s.remark <- ""
+    if s.on_wire >= 0 then
+      s.clock <- s.clock + 60
+      one_strike s)
+  press "one day" (\() ->
+    s.going <- False
+    s.remark <- ""
+    let d = sky.day
+    let way = s.backwards
+    s.clock <- s.clock + glow_time
+    while sky.day == d && s.on_wire >= 0 && s.backwards == way do one_strike s)
+  press (if s.backwards then "let it go on" else "send it back") (\() -> turn_round s)
+  press (if s.following then "let go" else "follow") (\() -> s.following <- not s.following)
+  -- (on a narrow window there is no room for this)
+  if w >= u 420 then press (if s.listening then "be quiet" else "listen") (\() -> s.listening <- not s.listening)
+  let room = x + w - at - u 12
+  if room > u 120 then
+    let v = slider "pace" (at + u 6) (y + u 21) (min (u 130) (room / 2)) (ratio (s.pace - (4 << 16)) (24 << 16))
+    s.pace <- (4 << 16) + v * 24
+    let a_second = if s.pace >> 16 >= 30 then 0 else cells_a_second s
+    write (with_commas a_second ^ " cells a second") (at + u 18 + min (u 130) (room / 2)) (y + u 26) (u 12) 100 faint
+  -- the second and third: what is going on
+  let line2 = if s.remark != "" then s.remark else if s.on_wire < 0 then (if s.told == "" then "" else str_concat [s.asked, "  =  ", s.told])
+    else day_in_words s
+  let line3 = if s.on_wire < 0 then str_concat [with_commas sky.day, " days, ", with_commas sky.strikes_cell.[0], " strikes, ", with_commas sky.sent, " bits sent to the sky"]
+    else str_concat ["light is in: ", doing s, "   ·   ", with_commas sky.strikes_cell.[0], " strikes"]
+  clipped (sx x >> 8) (sy y >> 8) (sx (x + w - u 8) >> 8) (sy (y + u 98) >> 8) (\() ->
+    write line2 (x + u 12) (y + u 58) (u 14) 100 bone
+    write line3 (x + u 12) (y + u 82) (u 13) 100 faint)
+  -- while the light stands still, one can ask what the part does that it is in
+  (if s.on_wire >= 0 && not s.going then match theorem_of_part (doing s) with
+    | Some l -> if button "what does it do?" (x + w - u 124) (y + u 66) then open_proof l
+    | None -> ())
+  if over x y (x + w) (y + u 98) then cover ()
+
+cells_a_second (s : Show) =
+  let n = s.pace >> 16
+  let m = exp2 (s.pace .&. 0xffff)
+  if n >= 16 then m << (n - 16) else m >> (16 - n)
+
+day_in_words (s : Show) =
+  let sky = s.sky_of
+  let pc = s.day_pc
+  let dawn = s.rays_due != []
+  let day = "day " ^ with_commas (sky.day + 1)
+  if dawn && s.backwards then day ^ ", dawn: yesterday comes back from the sky"
+  else str_concat [day, if dawn then ", dawn: yesterday leaves.  Next: " else if all_over s then ", undone, with all stones turned over:  " else if s.backwards then ", undone:  " else ":  ", show_instruction (sky.outside.fetch_word pc) pc, match global_at pc with
+    | Some (g : Global) -> if g.gid == 0 then "   in what was asked" else "   in  " ^ g.gname
+    | None -> ""]
+
+doing (s : Show) =
+  let f = s.plan.wire_from.[s.on_wire]
+  if f < 0 then "the sky" else
+    let name = owner_of s (f >> 2)
+    if str_eq name "gates" then "a gate" else name
+
+-- ---------------------------------------------------------------- the henge as a thing
+
+the_henge : Ref (Maybe Show)
+the_henge = ref None
+
+-- Light goes on for a frame by so many cells, whoever asks for it first.
+light_works : Show -> Int -> Unit
+light_works (s : Show) cells =
+  let t = now ()
+  if t != s.last_ms && s.on_wire >= 0 then
+    s.clock <- s.clock + clamp 0 50 (t - s.last_ms)
+    s.last_ms <- t
+    move_on s cells
+
+-- Stones ring when they are struck. Light is too fast for one to hear every one of them; but each
+-- part of the mechanism has a note of its own, and that of the part light is in is struck a few
+-- times a second. The same instruction always makes the same tune, if it goes at the same pace.
+listen_to : Show -> Unit
+listen_to (s : Show) =
+  let t = now ()
+  let from = s.plan.wire_from.[s.on_wire]
+  if from >= 0 && t - s.rang_at >= 110 then
+    let n = s.sky_of.henge.works.net
+    let part = vec_get n.owners (from >> 2)
+    let name = vec_get n.owner_names part
+    if part != s.rang_part && not (str_eq name "gates") then
+      s.rang_part <- part
+      s.rang_at <- t
+      -- the registers have the middle of the scale, necklaces the low end, all else what comes
+      let place names = fold (\(i, k) x -> (i + 1, if str_eq x name then i else k)) (0, 0 - 1) names |> snd
+      let register = place ["P", "I", "A", "B", "X", "K", "G1", "G2", "G3"]
+      ring_note (if register >= 0 then 4 + register else if starts_with "necklace" name then str_hash name % 4 else 6 + str_hash name % 10)
+
+run_henge : Show -> Unit
+run_henge (s : Show) =
+  let t = now ()
+  if s.going && not !stillness then
+    pass_time s
+    light_works s (cells_due s (clamp 0 50 (t - s.last_ms)))
+    if s.listening && s.on_wire >= 0 then listen_to s
+    keep_moving 100
+  s.last_ms <- t
+  if s.following && s.on_wire >= 0 then
+    let (x, y) = where_light_is s
+    let cx = centre_x ()
+    let cy = centre_y ()
+    set_view (cx + (x - cx) / 6) (cy + (y - cy) / 6) view.zoom
+  paint_henge s
+  paint_names s
+
+-- the great circle on its ground, with nothing to do yet
+circle_of : Henge -> Ground -> Show
+circle_of h g =
+  let s = new_show (new_sky h (words_outside (words 16))) g
+  s.pastimes <- ["1 + 1", "gcd 12 18", "str_len \"Stonehenge\"", "rev [3, 1, 2]", "sum (range 1 10)"]
+  s
+
+-- how a visitor has set the circle: its pace, whether light goes on, whether it is followed and
+-- heard; and what it does when nobody asks
+type Habits = { was_pace : Int, was_going : Bool, was_followed : Bool, was_heard : Bool, was_to_do : List String }
+
+circle_habits : Unit -> Maybe Habits
+circle_habits () = match !the_henge with
+  | Some (s : Show) -> Some { was_pace = s.pace, was_going = s.going, was_followed = s.following, was_heard = s.listening, was_to_do = s.pastimes }
+  | None -> None
+
+-- the ground that the circle stands on is kept, for whoever comes back to its plan
+keep_this_ground : Unit -> Unit
+keep_this_ground () = match (!the_henge, !ground_key_now) with
+  | (Some (s : Show), key) when key != "" -> remember_ground key (pack_ground s.plan)
+  | _ -> ()
+
+-- by which key the ground is known that the circle stands on
+ground_key_now = ref ""
+
+-- When its plan has become another, the circle is laid again, if the ground for that is known. What
+-- light was at is given up. Returns whether it could be done. (There is hardly room for two of them.
+-- So the old one is cleared away first, and nobody here holds on to it.)
+lay_circle_again : Unit -> Bool
+lay_circle_again () = match (circle_habits (), known_ground the_plan.works) with
+  | (Some (h : Habits), Some g) ->
+    keep_this_ground ()
+    the_henge := None
+    let s = circle_of the_plan g
+    s.pace <- h.was_pace
+    s.going <- h.was_going
+    s.following <- h.was_followed
+    s.listening <- h.was_heard
+    s.pastimes <- h.was_to_do
+    the_henge := Some s
+    ground_key_now := ground_key the_plan.works
+    True
+  | _ -> False
+
+raise_henge : (String -> Unit) -> Unit
+raise_henge tell =
+  let g = ground_for the_plan.works tell
+  the_henge := Some (circle_of the_plan g)
+  ground_key_now := ground_key the_plan.works
+  close_ground ()
+  -- (the circle may be laid again: so nobody keeps it, everybody looks for it when it is needed)
+  let with_circle f = match !the_henge with
+    | Some (s : Show) -> f s
+    | None -> ()
+  let r = cell_size * 930
+  place { label = "henge", tx = 0 - r, ty = 0 - r, tw = 2 * r, th = 2 * r, paint = \t -> with_circle run_henge }
+  let stone_number f other t = match (parse_int t, !the_henge) with
+    | (Some i, Some (s : Show)) when i >= 0 && i < len s.struck -> f s i
+    | _ -> other
+  link_kinds := { kind_name = "stone", go_there = stone_number visit_stone (), about = stone_number about_stone "" } :: !link_kinds
+  let shown () = visible (0 - r) (0 - r) r r && size_of cell_size >= 90
+  overlays := { olabel = "board", first_look = \() -> (if shown () then unseen (\() -> on_glass (\() -> with_circle paint_board))), paint_over = \() -> (if shown () then on_glass (\() -> with_circle paint_board)) } :: !overlays
+
+-- greatest common divisor, the oldest program there is
+gcd : Int -> Int -> Int
+gcd a b = if b == 0 then a else gcd b (a % b)

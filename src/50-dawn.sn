@@ -1,0 +1,397 @@
+-- Dawn: how yesterday's scraps leave.
+--
+-- The law loses nothing, so what is no longer wanted has to be sent away. Before the photon
+-- that works, trains of light come and go through the circles that hold scraps: each photon
+-- brings nothing in at the top, and takes what was lowest with it to the sky. Here it is
+-- shown that after the trains all is clean, whatever there was, and that nothing else was
+-- touched.
+
+-- ---------------------------------------------------------------- one rail in, two out
+
+-- light that comes from p without a bit goes on by q0 or q1, as the first of g v says
+enters_def =
+  calm_def
+  imp_defs
+  state_def
+  turns_def
+  fst_defs
+  snd_defs
+  equation_of (name_for "enters" (term_of "λw z l p q0 q1 g. ∀v r. calm l r ⇒ turns w z p (state v r) (if fst (g v) then q1 else q0) (state (snd (g v)) r)")) 7
+
+enter_plain = theorem "enter_plain" "passes w z l p0 p1 q0 q1 g ⇒ enters w z l p0 q0 q1 (g F)" [
+  rewrite [passes_def, enters_def], unpack, spec_given 0 ["F", "v", "r"], further [], given_each [], using []]
+
+-- the first cell of a train: no light with a bit comes to it, so its copy is turned only
+-- on the way out
+enter_first = theorem "enter_first" "passes w z l p0 p1 q0 q1 (snap b b) ⇒ does w z l q1 q2 (flip t) ⇒ t ≠ b ⇒ enters w z l p0 q0 q2 (snap b t F)" [
+  rewrite (passes_def :: enters_def :: does_def :: rail_laws), unpack,
+  spec_only 0 ["F", "v"], spec_only 1 ["set b F v"], further [],
+  have "(if v b then flip t (set b F v) else set b F v) = set b F (set t (v t ⊕ (F ⊕ v b)) v)" [pointwise, crunch [set_def, flip_def]],
+  split_on "v b", by_ways [set_again], by_ways [set_again]]
+
+enter_hoop = theorem "enter_hoop" "enters w z l p q0 q1 (snap (Ring c (Suc i)) (beside c (Suc i)) F) ⇒ passes w z l q0 q1 r0 r1 (thread (hoop i c)) ⇒ enters w z l p r0 r1 (thread (hoop (Suc i) c) F)" [
+  rewrite (enters_def :: passes_def :: concat [hoop_defs, thread_defs, fst_defs, snd_defs]), unpack,
+  spec_only 0 ["v"], spec_only 1 ["fst (snap (Ring c (Suc i)) (beside c (Suc i)) F v)", "snd (snap (Ring c (Suc i)) (beside c (Suc i)) F v)"], further [], light_goes]
+
+-- in one state
+enters_now =
+  calm_def
+  state_def
+  theorem "enters_now" "enters w z l p q0 q1 g ⇒ calm l r ⇒ turns w z p (state v r) (if fst (g v) then q1 else q0) (state (snd (g v)) r)" [
+    rewrite [enters_def], unpack, spec_given 0 ["v", "r"], further [], using []]
+
+-- one photon of a train: the cells move down by one place
+train_photon = theorem "train_photon" "c x = h :: l ⇒ length l = 31 ⇒ thread (hoop 31 x) F (stands c f s m) = (first (l ++ [F]), stands (upd x (h :: rest (l ++ [F])) c) f s m)" [
+  unpack, recall [("zs", "rev l"), ("x", "x"), ("g", "h"), ("f", "f"), ("s", "s"), ("m", "m")] hoop_threads,
+  spec_given (0 - 1) ["c", "F", "[]"], given_by (concat [[rev_rev, length_rev, append_nil], list_free]), further [], given_each [], using []]
+
+-- ---------------------------------------------------------------- light that leaves for good
+
+-- The ways out from which nothing comes back: all but those to the memory outside.
+gone_def =
+  less_def
+  let h = the_plan
+  let number e = 0 - 1 - e
+  let all = map number (h.word_out0 :: h.word_out1 :: array_list h.lane_out)
+  equation_of (name_for "gone" (term_of (str_concat ["λe. e < ", str_int (fold min 9999 all), " ∨ ", str_int (fold max 0 all), " < e"]))) 1
+
+-- a photon comes to p and leaves for good; before it the bits are as v says, after it as v'
+goes_def =
+  and_defs
+  gone_def
+  hush_def
+  turns_def
+  state_def
+  equation_of (name_for "goes" (term_of "λw z (o : Num → Spot) p v v'. ∃e. gone e ∧ turns w z p (state v hush) (o e) (state v' hush)")) 6
+
+goes_by = theorem "goes_by" "turns w z p (state v hush) (o e) (state v' hush) ⇒ gone e ⇒ goes w z o p v v'" [
+  rewrite [goes_def], unpack, witness "e", using []]
+
+goes_by_either = theorem "goes_by_either" "turns w z p (state v hush) (if q then o a else o b) (state v' hush) ⇒ gone a ⇒ gone b ⇒ goes w z o p v v'" [
+  rewrite [goes_def], unpack, split_on "q", witness "a", by_ways [], witness "b", by_ways []]
+
+-- one photon after another, each from its place
+shine_defs =
+  and_defs
+  goes_def
+  list_shape
+  exists_def
+  recursive "shines" "List Spot → ((Stone → Side → Spot) → ((Bit → Num) → ((Num → Spot) → ((Bit → Bool) → ((Bit → Bool) → Bool)))))" [
+    "shines [] w z o v v' = (v = v')",
+    "shines (p :: ps) w z o v v' = (∃u. goes w z o p v u ∧ shines ps w z o u v')"]
+
+shines_one = theorem "shines_one" "goes w z o p v v' ⇒ shines [p] w z o v v'" [rewrite shine_defs, unpack, witness "v'", using []]
+
+shines_on = theorem "shines_on" "∀v. shines xs w z o v u ⇒ shines ys w z o u v' ⇒ shines (xs ++ ys) w z o v v'" [
+  induction "xs", rewrite (shine_defs ++ append_defs), unpack, using [],
+  rewrite (shine_defs ++ append_defs), unpack, further [], witness "u'", using []]
+
+-- ---------------------------------------------------------------- the trains
+
+r_enter_first = ready "enter_first" enter_first
+r_enter_plain = ready "enter_plain" enter_plain
+r_enter_hoop = ready "enter_hoop" enter_hoop
+r_enters_now = ready "enters_now" enters_now
+r_goes = ready "goes_by" goes_by
+r_goes_either = ready "goes_by_either" goes_by_either
+
+-- The sky's way through a circle, from where a train comes to its top cell: what it does, and
+-- the two ways out.
+sky_way : Reader -> Circle -> Term -> Int -> Int -> (Thm, Int, Int)
+sky_way (r : Reader) (c : Circle) name p l =
+  let s = c.cells.[0]
+  let top = len c.cells
+  let (in0, _, out0, out1) = rails_of r True s
+  if p != in0 then fail "the train misses the circle"
+  let alone = cell_alone r True s l
+  let q0 = r.lead.[out0]
+  let (th, q1) = match tap_at c name top with
+    | None -> (by_ready r_enter_plain [] [alone], r.lead.[out1])
+    | Some t ->
+      let (turned, q) = step_on r r.lead.[out1] l
+      (by_ready r_enter_first [] [alone, turned, different t (bit_in r s)], q)
+  let there = match said th with
+    | App goes_on (App (App snap _) _) -> eq_mp (ap_term goes_on (ap_thm (ap_term snap (sym (what_is_beside name top))) fls)) th
+    | _ -> fail "sky_way"
+  let (more, e0, e1) = through_hoop r True c name l 1 q0 q1
+  (by_ready r_enter_hoop [] [there, more], e0, e1)
+
+-- a statement that can be seen at once by these laws
+plainly_so : List Thm -> Term -> Thm
+plainly_so ls t = match simplify (laws ls) t with
+  | Some e when same_term (right_of e) tru -> from_true e
+  | _ -> fail ("this cannot be seen at once:  " ^ show_term t)
+
+gone_at e = plainly_so (gone_def :: order_laws ++ [either_order]) (App (con "gone") (num (0 - 1 - e)))
+
+-- in this chapter things may also be called h and l
+dawn_names : List Term
+dawn_names = day_names ++ [Named "h" bool_ty, Named "l" (list_ty bool_ty)]
+
+given_so : String -> Thm
+given_so s = assume (read_statement dawn_names s)
+
+the_state : Term
+the_state =
+  stands_def
+  read_as [] day_names "stands c f s m" (hty "Bit → Bool")
+
+-- Is a photon of this ray asked first whether long work is under way? If it is, the photon is
+-- turned away.
+may_be_turned_away : Int -> Bool
+may_be_turned_away ray =
+  let r = reading ()
+  let b = r.base_of.[ray_port ray >> 2]
+  r.kind_of.[b] == ask_kind && same_term r.chains.[r.chain_of.[b]].kept (App (con "Lone") (con "fBusy"))
+
+-- what has to be known of that for a photon of this ray to do its work
+if_not_busy : Int -> List String
+if_not_busy ray = if may_be_turned_away ray then ["¬f fBusy"] else []
+
+-- One photon of the train that empties circle x: if it is not turned away, everything in the
+-- cells moves down by one place.
+photon_through : Circle -> String -> Int -> Thm
+photon_through (c : Circle) x ray =
+  let r = reading ()
+  let facts = map given_so ([str_concat ["c ", x, " = h :: l"], "length l = 31"] ++ if_not_busy ray)
+  let p = ray_port ray
+  let spared = may_be_turned_away ray
+  let plain = simplify (laws (facts ++ [stands_def] ++ seen_defs))
+  let (start, q) = if not spared then (None, p)
+    else
+      let (q, _, th) = stretch r plain p the_state
+      (Some th, q)
+  let l = level_between r q nowhere
+  let (th, e0, e1) = sky_way r c (con x) q l
+  let moved = by_ready_given r_enters_now [("v", the_state), ("r", con "hush")] [th, inst [(Named "l" num_ty, num l)] calm_hush]
+  -- what it does to the state, worked out
+  let seen = fold (\th p -> cut_hyp p th) (form_of (open_law train_photon) [("x", con x)]) facts
+  let worked = match simplify (rule_of seen :: laws (fst_defs ++ snd_defs)) (said moved) with
+    | Some e -> eq_mp e moved
+    | None -> fail "photon_through"
+  let all = match start with
+    | Some a -> by_ready_given r_on [] [a, worked]
+    | None -> worked
+  by_ready_given r_goes_either [] [all, gone_at e0, gone_at e1]
+
+-- ---------------------------------------------------------------- so many photons
+
+copies_defs =
+  num_shape
+  list_shape
+  recursive "copies" "Num → a → List a" ["copies 0 p = []", "copies (Suc n) p = p :: copies n p"]
+
+-- what stands in the cells after n photons
+pushed_defs =
+  num_shape
+  rest_defs
+  append_defs
+  recursive "pushed" "Num → List Bool → List Bool" ["pushed 0 l = l", "pushed (Suc n) l = pushed n (rest (l ++ [F]))"]
+
+zeros_more = theorem "zeros_more" "zeros n ++ [F] = F :: zeros n" [induction "n", rewrite (zeros_defs ++ append_defs), using (zeros_defs ++ append_defs)]
+
+pushed_out = theorem "pushed_out" "∀k. pushed (length l) (l ++ zeros k) = zeros (length l + k)" [
+  induction "l", rewrite (concat [pushed_defs, length_defs, append_defs, add_defs]),
+  rewrite (concat [pushed_defs, length_defs, append_defs, add_defs, rest_defs, [append_assoc, zeros_more]]), intro, spec_given 0 ["Suc k"], given_by (concat [zeros_defs, [add_suc]]), using (concat [zeros_defs, [add_suc]])]
+
+-- after as many as there are cells nothing is left
+pushed_all = theorem "pushed_all" "length l = n ⇒ pushed n l = zeros n" [
+  unpack, recall [("l", "l")] pushed_out, spec_given (0 - 1) ["0"], given_by [head zeros_defs, append_nil, add_zero], given_each [], using []]
+
+-- a train of n photons, if each does what one does
+train_goes =
+  stands_def
+  theorem "train_goes" "(∀c l. c x = h :: l ⇒ length l = 31 ⇒ goes w z o p (stands c f s m) (stands (upd x (h :: rest (l ++ [F])) c) f s m)) ⇒ (∀c l. c x = h :: l ⇒ length l = 31 ⇒ shines (copies n p) w z o (stands c f s m) (stands (upd x (h :: pushed n l) c) f s m))" [
+    intro, induction "n",
+    rewrite (concat [copies_defs, shine_defs, pushed_defs]), unpack, using [upd_idle],
+    rewrite (concat [copies_defs, shine_defs, pushed_defs]), unpack,
+    witness "stands (upd x (h :: rest (l ++ [F])) c) f s m",
+    have "length (rest (l ++ [F])) = 31" [rewrite [length_rest, length_append], using (concat [length_defs, add_defs, [add_suc, add_zero], pred_defs])],
+    have "goes w z o p (stands c f s m) (stands (upd x (h :: rest (l ++ [F])) c) f s m)" [further [], using []],
+    spec_given 1 ["upd x (h :: rest (l ++ [F])) c", "rest (l ++ [F])"], given_by [upd_def, upd_again], further [], using []]
+
+-- the same if the photons are turned away, as while long work is under way
+train_idles = theorem "train_idles" "goes w z o p v v ⇒ shines (copies n p) w z o v v" [
+  unpack, induction "n", rewrite (copies_defs ++ shine_defs), rewrite (copies_defs ++ shine_defs), witness "v", using []]
+
+-- ---------------------------------------------------------------- one photon, followed for each thing it may find
+
+-- what is needed to follow a photon of dawn
+dawn_laws : List Thm
+dawn_laws = concat [[stands_def, place_first, hand_flips, lone_flips, upd_idle], upd_laws, seen_defs, tapped_defs, order_laws, first_defs, rest_defs, list_free, circle_free, flag_free]
+
+-- where the photons of ray number k come in
+ray_port k = the_plan.works.ray_to.[k]
+
+-- a photon that comes in at p, if this is given: it leaves for good
+photon_goes : Int -> List String -> Thm
+photon_goes p facts =
+  let (e, _, th) = to_the_end (reading ()) (simplify (laws (map given_so facts ++ dawn_laws))) p the_state
+  by_ready_given r_goes [] [th, gone_at e]
+
+-- A theorem of which something is assumed about these variables, as one about all of them:
+-- what is assumed of them becomes a condition.
+for_any : List String -> Thm -> Thm
+for_any names th =
+  let vars = filter (\v -> match v with
+    | Named x _ -> mem_str x names
+    | _ -> False) dawn_names
+  let about = filter (\h -> exists (\v -> occurs v h) vars) (assumed th)
+  let order a b = (if exists (\v -> occurs v a) (take 1 vars) then 0 else 1) - (if exists (\v -> occurs v b) (take 1 vars) then 0 else 1)
+  foldr gen vars (foldr disch (sort order about) th)
+
+
+-- What the photons of dawn do, each with a name of its own, as laws about any state. First
+-- for rays that empty circles, then for those that clear a hand, then for lone bits.
+
+unless_busy ray = str_concat (map (\s -> " ⇒ " ^ s) (if_not_busy ray))
+
+train_law : String -> Circle -> String -> Int -> Thm
+train_law name (c : Circle) x ray =
+  let p = show_term (spot_at (reading ()) (ray_port ray))
+  theorem name (str_concat ["henge w z o", unless_busy ray, " ⇒ c ", x, " = h :: l ⇒ length l = 31 ⇒ shines (copies 31 (", p, ")) w z o (stands c f s m) (stands (upd ", x, " (h :: zeros 31) c) f s m)"]) [
+    unpack,
+    have (str_concat ["∀c l. c ", x, " = h :: l ⇒ length l = 31 ⇒ goes w z o (", p, ") (stands c f s m) (stands (upd ", x, " (h :: rest (l ++ [F])) c) f s m)"]) [known (for_any ["c", "l"] (photon_through c x ray)), using []],
+    by_law [("n", "31"), ("x", x), ("h", "h"), ("f", "f"), ("s", "s"), ("m", "m")] [] train_goes, given_each [pushed_all], using []]
+
+hand_law : String -> String -> Int -> Thm
+hand_law name x ray =
+  let p = ray_port ray
+  let facts = str_concat ["c ", x, " = h :: l"] :: if_not_busy ray
+  theorem name (str_concat ["henge w z o", unless_busy ray, " ⇒ c ", x, " = h :: l ⇒ shines [", show_term (spot_at (reading ()) p), "] w z o (stands c f s m) (stands (upd ", x, " (F :: l) c) f s m)"]) [
+    unpack, split_on "h",
+    known (photon_goes p ("h" :: facts)), forward [] shines_one, given_each [upd_idle], using [upd_idle],
+    known (photon_goes p ("¬h" :: facts)), forward [] shines_one, given_each [upd_idle], using [upd_idle]]
+
+lone_law : String -> String -> Int -> Thm
+lone_law name k ray =
+  let p = ray_port ray
+  theorem name (str_concat ["henge w z o ⇒ shines [", show_term (spot_at (reading ()) p), "] w z o (stands c f s m) (stands c (upd ", k, " F f) s m)"]) [
+    unpack, split_on ("f " ^ k),
+    known (photon_goes p ["f " ^ k]), forward [] shines_one, given_each [upd_idle], using [upd_idle],
+    known (photon_goes p ["¬f " ^ k]), forward [] shines_one, given_each [upd_idle], using [upd_idle]]
+
+-- ---------------------------------------------------------------- the dawn as a whole
+
+-- The rays in the order in which they rise. Of each: the list of places at which its photons
+-- come in, what it empties, and its law. (x: a circle, its hand, or a lone bit)
+type Dawn_ray = { falls_on : Term, clears : String, ray_law : Thm }
+
+dawn_rays : List Dawn_ray
+dawn_rays =
+  let h = the_plan
+  let w = h.works.net
+  let circle n = match assoc n circle_names with
+    | Some x -> x
+    | None -> fail ("a ray for no circle: " ^ n)
+  map (\(ray, many) ->
+    let name = vec_get w.ray_names ray
+    let spot = spot_at (reading ()) (ray_port ray)
+    let spots = list_ty (type_of spot)
+    let one = applied (Const "::" (fun_ty (type_of spot) (fun_ty spots spots))) [spot, Const "[]" spots]
+    if many > 1 then (match find (\(c : Circle) -> str_eq c.circle_name name) w.all_circles with
+      | Some c -> { falls_on = applied (Const (now_called "copies") (fun_ty num_ty (fun_ty (type_of spot) spots))) [num many, spot], clears = circle name, ray_law = train_law ("train of " ^ name) c (circle name) ray }
+      | None -> fail name)
+    else
+      let bare = after_sign name 1
+      match assoc bare lone_names with
+        | Some k -> { falls_on = one, clears = k, ray_law = lone_law ("ray of " ^ bare) k ray }
+        | None -> { falls_on = one, clears = circle bare, ray_law = hand_law ("ray of " ^ bare) (circle bare) ray }) h.dawn
+
+-- what the hand and the cells of a circle hold at night, by names of their own
+hand_name x = Named ("hand of " ^ x) bool_ty
+
+cells_name x = Named ("cells of " ^ x) (list_ty bool_ty)
+
+night_facts : String -> List Thm
+night_facts x =
+  let c = Named "c" (hty "Circle → List Bool")
+  let word = list_ty bool_ty
+  let cons = applied (Const "::" (fun_ty bool_ty (fun_ty word word))) [hand_name x, cells_name x]
+  [assume (eq_term (App c (con x)) cons), assume (eq_term (App (Const (now_called "length") (fun_ty word num_ty)) (cells_name x)) (num 31))]
+
+shines_then = theorem "shines_then" "shines xs w z o v u ⇒ shines ys w z o u v' ⇒ shines (xs ++ ys) w z o v v'" [unpack, forward [] shines_on, using []]
+
+r_shines = ready "shines_then" shines_then
+
+-- (there is no word for that before the plan was read)
+the_wiring : Thm
+the_wiring =
+  ignore (reading ())
+  assume (applied (con "henge") [the_wires, the_sizes, the_exits])
+
+-- All photons of these rays, one after another, for any night of which `seen` is known: what
+-- they do, as one theorem, and the circles and lone bits they leave behind.
+follow_rays : List Thm -> List Dawn_ray -> (Thm, Term, Term)
+follow_rays seen rays =
+  let go (rays : List Dawn_ray) so_far c f emptied = match rays with
+    | [] -> (match so_far with
+      | Some th -> (th, c, f)
+      | None -> fail "there is no dawn")
+    | d :: more ->
+      let x = d.clears
+      let law = ready ("the ray for " ^ x) d.ray_law
+      let here = [("c", c), ("f", f)] ++ (if not (mem_str x scraps) then [] else [("h", hand_name x), ("l", if mem_str x emptied then App (con "zeros") (num 31) else cells_name x)])
+      let values = filter_map (\v -> match v with
+        | Named y _ -> (match assoc y here with
+          | Some t -> Some (v, t)
+          | None -> None)
+        | _ -> None) law.speaks_of
+      let premise t = if foundation t then the_wiring else plainly_so seen (put_in ([], values) t)
+      let th = by_ready_given law here (map premise law.wants)
+      let all = match so_far with
+        | None -> th
+        | Some a -> by_ready_given r_shines [] [a, th]
+      match said th with
+        | App _ (App (App (App (App _ c2) f2) _) _) -> go more (Some all) c2 f2 (x :: emptied)
+        | _ -> fail "follow_rays"
+  go rays None (Named "c" (hty "Circle → List Bool")) (Named "f" (hty "Flag → Bool")) []
+
+dawn_followed : (Thm, Term, Term)
+dawn_followed = follow_rays (concat [[given_so "¬f fBusy"], concat_map night_facts scraps, upd_laws, circle_free, flag_free]) dawn_rays
+
+-- All the photons of dawn, as a list of the places where they come in.
+dawn_def : Thm
+dawn_def =
+  let (th, _, _) = dawn_followed
+  match spread (said th) with
+    | (_, rays :: _) -> name_for "dawn" rays
+    | _ -> fail "dawn_def"
+
+-- What the hand and the cells hold is named, for each of these circles.
+name_words : List String -> Tactic
+name_words scraps g =
+  let one x = and_then (by_law [("l", "c " ^ x), ("n", "31")] [] list_split) (take_as (hand_name x) (take_as (cells_name x) opened))
+  (foldr (\x t -> and_then (one x) t) scraps (\g -> ([g], head))) g
+
+-- the last of what is given says that there is something: let it be called v; then go on
+take_as : Term -> Tactic -> Tactic
+take_as v next (Goal given t) = match rev given with
+  | th :: before -> (match said th with
+    | App (Const "∃" _) (Lam _ _ b) -> then_all ([Goal (rev before ++ [assume (open_with v b)]) t], \ths -> choose v th (head ths)) next
+    | _ -> fail "take_as: not a statement about some")
+  | [] -> fail "take_as: nothing is given"
+
+-- the dawn followed, and what it leaves named as what there is
+by_dawn : (Thm, Term, Term) -> Tactic
+by_dawn (th, c, f) g =
+  and_then (known th) (and_then (witness_term c) (witness_term f)) g
+
+-- From any night to a clean dawn, with everything else as it was.
+dawn_cleans = theorem "dawn_cleans" "henge w z o ⇒ night c f s m p g u ⇒ (∃c' f'. shines dawn w z o (stands c f s m) (stands c' f' s m) ∧ night c' f' s m p g u ∧ clean c' f')" [
+  unpack, given_by [night_def], opened, name_words scraps,
+  by_dawn dawn_followed, split_goal, using [dawn_def], using (concat [[night_def, clean_def], upd_laws, size_laws, zeros_defs, list_free, circle_free, flag_free])]
+
+-- ---------------------------------------------------------------- a whole day
+
+a_day_def =
+  dawn_def
+  heel_def
+  name_for "a_day" (read_as [] [] "dawn ++ [heel]" (hty "List Spot"))
+
+-- One day: the photons of dawn, and the one that works. From any night to the next, as the
+-- instruction set says, for every instruction that takes one day.
+day_works = theorem "day_works" "henge w z o ⇒ beyond w z o ⇒ night c f s m p g u ⇒ u (cut 24 0 p) = i ⇒ one_day (op_of i) ⇒ (∃c' f' m'. shines a_day w z o (stands c f s m) (stands c' f' s m') ∧ night c' f' s m' (next_p i p g) (next_g i p g u) (next_u i g u))" [
+  unpack, forward [] dawn_cleans, opened, forward [] one_day_goes, opened,
+  have "goes w z o heel (stands c' f' s m) (stands c'' f'' s m')" [given_by [sky_def], forward (gone_def :: order_laws) goes_by, using []],
+  forward [] shines_one, forward [] shines_then, witness "c''", witness "f''", witness "m'", rewrite [a_day_def], using []]

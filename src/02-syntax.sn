@@ -1,0 +1,847 @@
+-- Syntax: from text to tree.
+--
+-- A definition is a piece of text that begins in the first column; everything
+-- below it that is indented belongs to it. The parser works on one definition
+-- at a time, so positions are offsets into the definition's own text and stay
+-- valid when other definitions change.
+
+-- Types. TVar is an unknown being solved for, TGen a quantified variable of a
+-- polymorphic type, TNam a variable named in source text.
+type Ty = TCon String (List Ty) | TFun Ty Ty | TVar (Ref Tv) | TGen Int | TNam String
+
+type Tv = Free Int Int | Link Ty
+
+-- A local variable. Every binding occurrence makes a fresh one, so nothing
+-- later needs to worry about shadowing.
+type V = { vname : String, vid : Int, vspan : Int, mut vty : Ty, mut vgens : Int, mut vmut : Bool, mut boxed : Bool, mut owner : Int, mut vfn : Maybe Fn }
+
+-- What a name in an expression turned out to mean.
+type Use = Unknown | Local V | Global String
+
+type Pat =
+    PAny
+  | PVar V
+  | PInt Int
+  | PStr Int String
+  | PTup (List Pat)
+  | PCon Int String (List Pat)
+  | PAs V Pat
+  | PTyped Pat Ty
+
+-- Every expression carries its span: start offset in the high half, length in
+-- the low half. Where a record is made, the last part will tell whether it can be changed.
+type Exp =
+    EInt Int Int
+  | EStr Int String
+  | EVar Int String (Ref Use)
+  | ECon Int String
+  | EApp Int Exp (List Exp)
+  | EFn Int Fn
+  | EOp Int String Exp Exp (Ref Ty)
+  | EIf Int Exp Exp (Maybe Exp)
+  | EMatch Int Exp (List Arm)
+  | ETup Int (List Exp)
+  | EList Int (List Exp)
+  | ERec Int (List (String, Exp)) (Ref (List Int)) (Ref Bool)
+  | EUpd Int Exp (List (String, Exp)) (Ref (List Int)) (Ref Int) (Ref Bool)
+  | EDot Int Exp String (Ref Int)
+  | EIdx Int Exp Exp
+  | EGet Int Exp
+  | ETyped Exp Ty
+  | ELet Int Pat Exp Exp
+  | ELetMut Int V Exp Exp
+  | ELetFn Int V Fn Exp
+  | EThen Exp Exp
+  | EFor Int V Exp Exp Bool Exp
+  | EWhile Int Exp Exp
+  | ESet Int String (Ref Use) Exp
+  | ESetDot Int Exp String (Ref Int) Exp
+  | ESetIdx Int Exp Exp Exp
+  | ESetRef Int Exp Exp
+
+-- A function: parameters and body. `kind` says how it will be compiled
+-- (see Lower) and `free` which outer variables it needs.
+type Fn = { fid : Int, params : List Pat, body : Exp, mut kind : Int, mut free : List V }
+
+type Arm = Arm Int Pat (Maybe Exp) Exp
+
+type Stmt = SLet Int Pat Exp | SMut Int V Exp | SFn Int V Fn | SExp Exp
+
+type Decl =
+    DData String (List String) (List (String, List Ty)) Bool
+  | DRec String (List String) (List (String, Bool, Ty))
+  | DAlias String (List String) Ty
+  | DSig String Ty
+  | DDef Int String Fn
+
+t_int = TCon "Int" []
+
+t_bool = TCon "Bool" []
+
+t_str = TCon "String" []
+
+t_unit = TCon "Unit" []
+
+t_list a = TCon "List" [a]
+
+id_counter = ref 0
+
+fresh_id : Unit -> Int
+fresh_id () =
+  id_counter := !id_counter + 1
+  !id_counter
+
+new_var : String -> Int -> V
+new_var name sp = { vname = name, vid = fresh_id (), vspan = sp, vty = t_unit, vgens = 0, vmut = False, boxed = False, owner = 0, vfn = None }
+
+new_fn ps e = { fid = fresh_id (), params = ps, body = e, kind = 0 - 1, free = [] }
+
+span a b = (a << 16) .|. (b - a)
+
+span_start s = s >>> 16
+
+span_len s = s .&. 0xffff
+
+-- the span of an expression
+exp_span : Exp -> Int
+exp_span e = match e with
+  | EInt s _ -> s
+  | EStr s _ -> s
+  | EVar s _ _ -> s
+  | ECon s _ -> s
+  | EApp s _ _ -> s
+  | EFn s _ -> s
+  | EOp s _ _ _ _ -> s
+  | EIf s _ _ _ -> s
+  | EMatch s _ _ -> s
+  | ETup s _ -> s
+  | EList s _ -> s
+  | ERec s _ _ _ -> s
+  | EUpd s _ _ _ _ _ -> s
+  | EDot s _ _ _ -> s
+  | EIdx s _ _ -> s
+  | EGet s _ -> s
+  | ETyped e _ -> exp_span e
+  | ELet s _ _ _ -> s
+  | ELetMut s _ _ _ -> s
+  | ELetFn s _ _ _ -> s
+  | EThen a _ -> exp_span a
+  | EFor s _ _ _ _ _ -> s
+  | EWhile s _ _ -> s
+  | ESet s _ _ _ -> s
+  | ESetDot s _ _ _ _ -> s
+  | ESetIdx s _ _ _ -> s
+  | ESetRef s _ _ -> s
+
+-- ---------------------------------------------------------------- the lexer
+
+type Kind = KEnd | KName | KCon | KInt | KStr | KOp | KWord
+
+-- `first` marks the first token of a line, `spaced` a token after a blank.
+type Tok = { tkind : Kind, text : String, value : Int, start : Int, stop : Int, col : Int, first : Bool, spaced : Bool }
+
+keywords = ["let", "if", "then", "else", "match", "with", "do", "for", "to", "mut", "type", "when", "while", "try", "as", "abstract", "downto", "alias"]
+
+-- where the thing being compiled went wrong; read by whoever reports the error
+error_span = ref 0
+
+complain : Int -> String -> a
+complain sp msg =
+  error_span := sp
+  fail msg
+
+-- length of the operator starting with c at i, or 0
+symbol_length : String -> Int -> Int -> Int
+symbol_length s i c =
+  let at k = if i + k < str_len s then str_at s (i + k) else 0
+  let d = at 1
+  if c == '.' then
+    if d == '[' then 2 else if (d == '&' || d == '|' || d == '^') && at 2 == '.' then 3 else 1
+  else if c == '>' then
+    if d == '>' then (if at 2 == '>' then 3 else 2) else if d == '=' then 2 else 1
+  else if c == '<' then (if d == '<' || d == '-' || d == '=' || d == '|' then 2 else 1)
+  else if c == '-' then (if d == '>' then 2 else 1)
+  else if c == ':' then (if d == '=' || d == ':' then 2 else 1)
+  else if c == '=' then (if d == '=' then 2 else 1)
+  else if c == '!' then (if d == '=' then 2 else 1)
+  else if c == '|' then (if d == '|' || d == '>' then 2 else 1)
+  else if c == '+' then (if d == '+' then 2 else 1)
+  else if c == '&' then (if d == '&' then 2 else 0)
+  else if str_index single_symbols c 0 < str_len single_symbols then 1
+  else 0
+
+single_symbols = "*/%;,()[]{}\\^_"
+
+hex_value c = if is_digit c then c - '0' else if c >= 'a' && c <= 'f' then c - 'a' + 10 else if c >= 'A' && c <= 'F' then c - 'A' + 10 else 0 - 1
+
+escape_char c = if c == 'n' then '\n' else if c == 't' then 9 else if c == '0' then 0 else c
+
+lex : String -> Array Tok
+lex s =
+  let n = str_len s
+  let token kind text value a b col first spaced = { tkind = kind, text = text, value = value, start = a, stop = b, col = col, first = first, spaced = spaced }
+  let out = vec (token KEnd "end of definition" 0 n n 0 True True)
+  let mut i = 0
+  let mut line = 0
+  let mut first = True
+  let mut spaced = True
+  while i < n do
+    let c = str_at s i
+    if c == '\n' then
+      i <- i + 1
+      line <- i
+      first <- True
+      spaced <- True
+    else if c == ' ' then
+      i <- i + 1
+      spaced <- True
+    else if c == '-' && i + 1 < n && str_at s (i + 1) == '-' then i <- str_index s '\n' i
+    else
+      let a = i
+      let col = a - line + 1
+      if is_lower c && not (c == '_' && not (a + 1 < n && is_ident (str_at s (a + 1)))) then
+        while i < n && is_ident (str_at s i) do i <- i + 1
+        let w = str_sub s a (i - a)
+        push out (token (if mem_str w keywords then KWord else KName) w 0 a i col first spaced)
+      else if is_upper c then
+        while i < n && is_ident (str_at s i) do i <- i + 1
+        push out (token KCon (str_sub s a (i - a)) 0 a i col first spaced)
+      else if is_digit c then
+        let mut v = 0
+        if c == '0' && a + 1 < n && str_at s (a + 1) == 'x' then
+          i <- i + 2
+          while i < n && (hex_value (str_at s i) >= 0 || str_at s i == '_') do
+            if str_at s i != '_' then v <- v * 16 + hex_value (str_at s i)
+            i <- i + 1
+        else
+          while i < n && (is_digit (str_at s i) || str_at s i == '_') do
+            if str_at s i != '_' then v <- v * 10 + str_at s i - '0'
+            i <- i + 1
+        push out (token KInt (str_sub s a (i - a)) v a i col first spaced)
+      else if c == '"' then
+        let b = buf ()
+        i <- i + 1
+        while i < n && str_at s i != '"' do
+          if str_at s i == '\n' then complain (span a i) "this string is not closed"
+          if str_at s i == '\\' && i + 1 < n then
+            i <- i + 1
+            if str_at s i == 'x' && i + 2 < n then
+              put_char b (hex_value (str_at s (i + 1)) * 16 + hex_value (str_at s (i + 2)))
+              i <- i + 2
+            else put_char b (escape_char (str_at s i))
+          else put_char b (str_at s i)
+          i <- i + 1
+        if i >= n then complain (span a n) "this string is not closed"
+        i <- i + 1
+        push out (token KStr (buf_str b) 0 a i col first spaced)
+      else if c == '\'' then
+        if a + 2 >= n then complain (span a n) "this character is not closed"
+        let esc = str_at s (a + 1) == '\\'
+        let v = if esc then escape_char (str_at s (a + 2)) else str_at s (a + 1)
+        i <- if esc then a + 4 else a + 3
+        if i > n || str_at s (i - 1) != '\'' then complain (span a (a + 1)) "this character is not closed"
+        push out (token KInt (str_sub s a (i - a)) v a i col first spaced)
+      else
+        let k = symbol_length s a c
+        if k == 0 then complain (span a (a + 1)) ("I do not know the character " ^ chr c)
+        i <- a + k
+        push out (token KOp (str_sub s a k) 0 a i col first spaced)
+      first <- False
+      spaced <- False
+  push out (token KEnd "end of definition" 0 n n 0 True True)
+  let toks = array out.count out.filler
+  blit out.items 0 toks 0 out.count
+  toks
+
+-- ---------------------------------------------------------------- the parser
+--
+-- Layout: an expression ends at the first token that begins a line at or left
+-- of the current block's column. A block opens after = -> then else do with try
+-- when the next token begins a new line further right.
+
+type Parser = { toks : Array Tok, mut at : Int, mut indent : Int }
+
+peek_tok (p : Parser) = p.toks.[p.at]
+
+peek_next (p : Parser) = p.toks.[min (p.at + 1) (len p.toks - 1)]
+
+advance : Parser -> Tok
+advance (p : Parser) =
+  let t = p.toks.[p.at]
+  if p.at < len p.toks - 1 then p.at <- p.at + 1
+  t
+
+tok_span (t : Tok) = span t.start t.stop
+
+tok_is : Tok -> String -> Bool
+tok_is (t : Tok) s = (match t.tkind with
+  | KOp -> True
+  | KWord -> True
+  | _ -> False) && str_eq t.text s
+
+sees p s = tok_is (peek_tok p) s
+
+skip_if : Parser -> String -> Bool
+skip_if p s =
+  if sees p s then
+    ignore (advance p)
+    True
+  else False
+
+expect : Parser -> String -> Unit
+expect p s = if not (skip_if p s) then
+    let t = peek_tok p
+    complain (tok_span t) (str_concat ["expected ", s, " but found ", t.text])
+
+-- the token cannot belong to the current block's current item
+stops (p : Parser) (t : Tok) = t.tkind == KEnd || (t.first && t.col <= p.indent)
+
+-- span from token position a to the end of the last token read
+span_from (p : Parser) a = span a p.toks.[p.at - 1].stop
+
+name_of : Parser -> String
+name_of p =
+  let t = advance p
+  if t.tkind != KName then complain (tok_span t) ("expected a name but found " ^ t.text)
+  t.text
+
+-- types
+
+parse_atype : Parser -> Ty
+parse_atype p =
+  let t = advance p
+  if t.tkind == KCon then TCon t.text []
+  else if t.tkind == KName then TNam t.text
+  else if tok_is t "(" then
+    if skip_if p ")" then t_unit
+    else
+      let first = parse_type p
+      if skip_if p ")" then first
+      else
+        let go acc = if skip_if p "," then go (parse_type p :: acc) else rev acc
+        let ts = go [first]
+        expect p ")"
+        TCon "(,)" ts
+  else complain (tok_span t) ("expected a type but found " ^ t.text)
+
+type_starts p =
+  let t = peek_tok p
+  not (stops p t) && (t.tkind == KCon || t.tkind == KName || tok_is t "(")
+
+parse_atypes : Parser -> List Ty
+parse_atypes p = if type_starts p then
+    let t = parse_atype p
+    t :: parse_atypes p
+  else []
+
+parse_type : Parser -> Ty
+parse_type p =
+  let t = peek_tok p
+  let a = if t.tkind == KCon then
+      ignore (advance p)
+      TCon t.text (parse_atypes p)
+    else parse_atype p
+  if skip_if p "->" then TFun a (parse_type p) else a
+
+-- patterns
+
+pat_starts : Parser -> Bool
+pat_starts p =
+  let t = peek_tok p
+  not (stops p t) && (match t.tkind with
+    | KName -> True
+    | KCon -> True
+    | KInt -> True
+    | KStr -> True
+    | KOp -> tok_is t "(" || tok_is t "[" || tok_is t "_"
+    | _ -> False)
+
+parse_apats : Parser -> List Pat
+parse_apats p = if pat_starts p then
+    let q = parse_apat p
+    q :: parse_apats p
+  else []
+
+parse_apat : Parser -> Pat
+parse_apat p =
+  let t = advance p
+  match t.tkind with
+    | KName -> PVar (new_var t.text (tok_span t))
+    | KCon -> PCon (tok_span t) t.text []
+    | KInt -> PInt t.value
+    | KStr -> PStr (tok_span t) t.text
+    | _ ->
+      if tok_is t "_" then PAny
+      else if tok_is t "-" then PInt (0 - (advance p).value)
+      else if tok_is t "(" then
+        if skip_if p ")" then PTyped PAny t_unit
+        else
+          let one () =
+            let q = parse_pat p
+            if skip_if p ":" then PTyped q (parse_type p) else q
+          let go acc = if skip_if p "," then go (one () :: acc) else rev acc
+          let ps = go [one ()]
+          expect p ")"
+          match ps with
+            | [q] -> q
+            | _ -> PTup ps
+      else if tok_is t "[" then
+        let sp = tok_span t
+        let go () = if skip_if p "]" then PCon sp "Nil" []
+          else
+            let q = parse_pat p
+            if not (sees p "]") then expect p ","
+            let r = go ()
+            PCon sp "Cons" [q, r]
+        go ()
+      else complain (tok_span t) ("expected a pattern but found " ^ t.text)
+
+-- `as` names everything before it: in x :: y as z, z is the whole list
+parse_pat : Parser -> Pat
+parse_pat p =
+  let q = parse_cons p
+  if skip_if p "as" then
+    let u = peek_tok p
+    PAs (new_var (name_of p) (tok_span u)) q
+  else q
+
+parse_cons : Parser -> Pat
+parse_cons p =
+  let t = peek_tok p
+  let q = if t.tkind == KCon then
+      ignore (advance p)
+      PCon (tok_span t) t.text (parse_apats p)
+    else parse_apat p
+  if skip_if p "::" then PCon (tok_span t) "Cons" [q, parse_cons p] else q
+
+-- blocks and statements
+
+-- tokens that can begin a line at a block's own column without starting an item
+closes : Tok -> Bool
+closes t = match t.tkind with
+  | KWord -> mem_str t.text ["then", "else", "with", "do", "when", "to", "downto", "as"]
+  | KOp -> mem_str t.text [")", "]", "}", ",", "|"]
+  | _ -> False
+
+seal : Int -> List Stmt -> Exp
+seal sp stmts = match stmts with
+  | [SExp e] -> e
+  | [] -> complain sp "a block must end with an expression"
+  | [_] -> complain sp "a block must end with an expression"
+  | SLet s q e :: r -> ELet s q e (seal sp r)
+  | SMut s v e :: r -> ELetMut s v e (seal sp r)
+  | SFn s v f :: r -> ELetFn s v f (seal sp r)
+  | SExp e :: r -> EThen e (seal sp r)
+
+-- absorb: whether `a; b` on one line belongs to this block
+parse_block : Parser -> Bool -> Exp
+parse_block (p : Parser) absorb =
+  let t = peek_tok p
+  if t.first then
+    if t.tkind == KEnd || t.col <= p.indent then complain (tok_span t) "expected an indented block"
+    let save = p.indent
+    p.indent <- t.col
+    let go acc =
+      let acc2 = parse_stmt p :: acc
+      let u = peek_tok p
+      if tok_is u ";" && not (u.first && u.col < p.indent) then
+        ignore (advance p)
+        go acc2
+      else if u.tkind != KEnd && u.first && u.col == p.indent && not (closes u) then go acc2
+      else if u.tkind != KEnd && u.first && u.col > p.indent then complain (tok_span u) ("unexpected " ^ u.text)
+      else rev acc2
+    let stmts = go []
+    p.indent <- save
+    seal (tok_span t) stmts
+  else
+    let go acc = if absorb && sees p ";" then
+        ignore (advance p)
+        if stops p (peek_tok p) then rev acc else go (parse_stmt p :: acc)
+      else rev acc
+    seal (tok_span t) (go [parse_stmt p])
+
+parse_stmt : Parser -> Stmt
+parse_stmt p =
+  let t = peek_tok p
+  if t.tkind == KWord && str_eq t.text "let" then
+    ignore (advance p)
+    parse_let p t
+  else if t.tkind == KWord && str_eq t.text "for" then
+    ignore (advance p)
+    let u = peek_tok p
+    let v = new_var (name_of p) (tok_span u)
+    expect p "="
+    let a = parse_exp p
+    let down = sees p "downto"
+    if not (skip_if p "downto") then expect p "to"
+    let b = parse_exp p
+    expect p "do"
+    let e = parse_block p True
+    SExp (EFor (span_from p t.start) v a b down e)
+  else if t.tkind == KWord && str_eq t.text "while" then
+    ignore (advance p)
+    let c = parse_exp p
+    expect p "do"
+    let e = parse_block p True
+    SExp (EWhile (span_from p t.start) c e)
+  else
+    let e = parse_exp p
+    let u = peek_tok p
+    if tok_is u "<-" && not (stops p u) then
+      ignore (advance p)
+      let v = parse_block p False
+      let sp = span_from p t.start
+      SExp (match e with
+        | EVar _ name use -> ESet sp name use v
+        | EDot _ o f slot -> ESetDot sp o f slot v
+        | EIdx _ o i -> ESetIdx sp o i v
+        | _ -> complain (exp_span e) "this cannot be assigned to")
+    else if tok_is u ":=" && not (stops p u) then
+      ignore (advance p)
+      let v = parse_block p False
+      SExp (ESetRef (span_from p t.start) e v)
+    else SExp e
+
+parse_let : Parser -> Tok -> Stmt
+parse_let p (t : Tok) =
+  let u = peek_tok p
+  if skip_if p "mut" then
+    let w = peek_tok p
+    let v = new_var (name_of p) (tok_span w)
+    v.vmut <- True
+    expect p "="
+    let e = parse_block p False
+    SMut (span_from p t.start) v e
+  else
+    let n = peek_next p
+    if u.tkind == KName && not (n.tkind == KOp && mem_str n.text ["=", ",", "::", ":"]) && n.tkind != KWord then
+      let v = new_var (name_of p) (tok_span u)
+      let ps = parse_apats p
+      expect p "="
+      let e = parse_block p False
+      SFn (span_from p t.start) v (new_fn ps e)
+    else
+      let q = parse_pat p
+      let q2 = if skip_if p ":" then PTyped q (parse_type p) else q
+      expect p "="
+      let e = parse_block p False
+      SLet (span_from p t.start) q2 e
+
+-- expressions
+
+-- binding strength of an operator (0: not an operator)
+precedence : String -> Int
+precedence s =
+  let c = str_at s 0
+  let n = str_len s
+  if n == 1 then
+    if c == '+' || c == '-' then 11
+    else if c == '*' || c == '/' || c == '%' then 12
+    else if c == '<' || c == '>' then 5
+    else if c == '^' then 6
+    else 0
+  else if n == 3 then
+    if c == '>' then 10
+    else if str_eq s ".|." then 7
+    else if str_eq s ".^." then 8
+    else 9
+  else
+    if str_eq s "<|" then 1
+    else if str_eq s "|>" then 2
+    else if str_eq s "||" then 3
+    else if str_eq s "&&" then 4
+    else if str_eq s "==" || str_eq s "!=" || str_eq s "<=" || str_eq s ">=" then 5
+    else if str_eq s "::" || str_eq s "++" then 6
+    else if str_eq s "<<" || str_eq s ">>" then 10
+    else 0
+
+right_assoc k = k == 1 || k == 3 || k == 4 || k == 6
+
+parse_exp : Parser -> Exp
+parse_exp p = parse_op p 1
+
+apply_to f args sp = match f with
+  | EApp _ g as1 -> EApp sp g (as1 ++ args)
+  | _ -> EApp sp f args
+
+parse_op : Parser -> Int -> Exp
+parse_op (p : Parser) least =
+  let t = peek_tok p
+  let left = if tok_is t "-" then
+      ignore (advance p)
+      match parse_op p 13 with
+        | EInt _ v -> EInt (span_from p t.start) (0 - v)
+        | e -> EOp (span_from p t.start) "-" (EInt (tok_span t) 0) e (ref t_int)
+    else parse_app p
+  let go left =
+    let u = peek_tok p
+    let k = if u.tkind == KOp then precedence u.text else 0
+    if k == 0 || k < least then left
+    else if u.first && u.col <= p.indent && not (u.col == p.indent && p.indent > 1 && not (str_eq u.text "-")) then left
+    else
+      ignore (advance p)
+      let right = parse_op p (if right_assoc k then k else k + 1)
+      let sp = span_from p t.start
+      if k == 2 then go (apply_to right [left] sp)
+      else if k == 1 then go (apply_to left [right] sp)
+      else go (EOp sp u.text left right (ref t_int))
+  go left
+
+atom_starts : Parser -> Bool
+atom_starts p =
+  let t = peek_tok p
+  not (stops p t) && (match t.tkind with
+    | KName -> True
+    | KCon -> True
+    | KInt -> True
+    | KStr -> True
+    | KOp -> mem_str t.text ["(", "[", "{", "!", "\\"]
+    | _ -> False)
+
+parse_args : Parser -> List Exp
+parse_args p = if atom_starts p then
+    let a = parse_atom p
+    a :: parse_args p
+  else []
+
+parse_app : Parser -> Exp
+parse_app (p : Parser) =
+  let t = peek_tok p
+  if t.tkind == KWord && str_eq t.text "if" then
+    ignore (advance p)
+    let c = parse_block p False
+    expect p "then"
+    let a = parse_block p False
+    let u = peek_tok p
+    let b = if tok_is u "else" && not (u.first && u.col < p.indent) then
+        ignore (advance p)
+        Some (parse_block p False)
+      else None
+    EIf (span_from p t.start) c a b
+  else if t.tkind == KWord && str_eq t.text "match" then
+    ignore (advance p)
+    let e = parse_exp p
+    expect p "with"
+    let arms = parse_arms p
+    EMatch (span_from p t.start) e arms
+  else if t.tkind == KWord && str_eq t.text "try" then
+    ignore (advance p)
+    let e = parse_block p False
+    expect p "with"
+    let arms = parse_arms p
+    let sp = span_from p t.start
+    -- try e with arms  =  try_ (\() -> e) (\x -> match x with arms | other -> raise other)
+    let var v = EVar sp v.vname (ref (Local v))
+    let x = new_var "exception" sp
+    let o = new_var "other" sp
+    let again = Arm sp (PVar o) None (EApp sp (EVar sp "raise" (ref Unknown)) [var o])
+    EApp sp (EVar sp "try_" (ref Unknown)) [EFn sp (new_fn [PAny] e), EFn sp (new_fn [PVar x] (EMatch sp (var x) (arms ++ [again])))]
+  else
+    let f = parse_atom p
+    match parse_args p with
+      | [] -> f
+      | args -> EApp (span_from p t.start) f args
+
+parse_arm : Parser -> Arm
+parse_arm p =
+  let t = peek_tok p
+  let q = parse_pat p
+  let g = if skip_if p "when" then Some (parse_exp p) else None
+  expect p "->"
+  let e = parse_block p True
+  Arm (span_from p t.start) q g e
+
+parse_arms : Parser -> List Arm
+parse_arms (p : Parser) =
+  let t = peek_tok p
+  if t.first then
+    if t.tkind == KEnd || t.col < p.indent || (t.col == p.indent && not (tok_is t "|")) then complain (tok_span t) "expected the arms of a match"
+    let save = p.indent
+    p.indent <- t.col
+    let go acc =
+      ignore (skip_if p "|")
+      let acc2 = parse_arm p :: acc
+      let u = peek_tok p
+      if u.tkind != KEnd && u.first && u.col == p.indent && (tok_is u "|" || not (closes u)) then go acc2 else rev acc2
+    let arms = go []
+    p.indent <- save
+    arms
+  else
+    ignore (skip_if p "|")
+    let go acc = if sees p "|" && not (stops p (peek_tok p)) then
+        ignore (advance p)
+        go (parse_arm p :: acc)
+      else rev acc
+    go [parse_arm p]
+
+parse_fields : Parser -> List (String, Exp)
+parse_fields p =
+  let t = peek_tok p
+  let f = name_of p
+  let e = if skip_if p "=" then parse_exp p else EVar (tok_span t) f (ref Unknown)
+  if skip_if p "," then (f, e) :: parse_fields p
+  else
+    expect p "}"
+    [(f, e)]
+
+parse_atom : Parser -> Exp
+parse_atom (p : Parser) =
+  let t = advance p
+  let sp = tok_span t
+  match t.tkind with
+    | KName -> parse_suffix p t.start (EVar sp t.text (ref Unknown))
+    | KCon -> ECon sp t.text
+    | KInt -> EInt sp t.value
+    | KStr -> EStr sp t.text
+    | _ ->
+      if tok_is t "!" then
+        let e = parse_atom p
+        EGet (span_from p t.start) e
+      else if tok_is t "\\" then
+        let ps = parse_apats p
+        expect p "->"
+        let e = parse_block p True
+        EFn (span_from p t.start) (new_fn ps e)
+      else if tok_is t "(" then parse_suffix p t.start (parse_paren p t)
+      else if tok_is t "[" then
+        let go () = if skip_if p "]" then []
+          else
+            let e = parse_exp p
+            if not (sees p "]") then expect p ","
+            e :: go ()
+        let es = go ()
+        EList (span_from p t.start) es
+      else if tok_is t "{" then
+        let n = peek_next p
+        if (peek_tok p).tkind == KName && (tok_is n "=" || tok_is n "," || tok_is n "}") then
+          let fs = parse_fields p
+          ERec (span_from p t.start) fs (ref []) (ref False)
+        else
+          let o = parse_exp p
+          expect p "with"
+          let fs = parse_fields p
+          EUpd (span_from p t.start) o fs (ref []) (ref 0) (ref False)
+      else complain sp ("unexpected " ^ t.text)
+
+parse_paren : Parser -> Tok -> Exp
+parse_paren (p : Parser) (t : Tok) =
+  let u = peek_tok p
+  if skip_if p ")" then ETup (span_from p t.start) []
+  else if u.tkind == KOp && precedence u.text > 0 && tok_is (peek_next p) ")" then
+    ignore (advance p)
+    ignore (advance p)
+    let sp = span_from p t.start
+    let a = new_var "a" sp
+    let b = new_var "b" sp
+    EFn sp (new_fn [PVar a, PVar b] (EOp sp u.text (EVar sp "a" (ref (Local a))) (EVar sp "b" (ref (Local b))) (ref t_int)))
+  else
+    let first = parse_stmt p
+    if sees p "," then
+      let go acc = if skip_if p "," then go (parse_exp p :: acc) else rev acc
+      let es = go [seal (tok_span t) [first]]
+      expect p ")"
+      ETup (span_from p t.start) es
+    else if skip_if p ":" then
+      let ty = parse_type p
+      expect p ")"
+      ETyped (seal (tok_span t) [first]) ty
+    else
+      let go acc = if skip_if p ";" then go (parse_stmt p :: acc) else rev acc
+      let e = seal (tok_span t) (go [first])
+      expect p ")"
+      e
+
+-- .field and .[index], which must touch what they follow
+parse_suffix : Parser -> Int -> Exp -> Exp
+parse_suffix p a e =
+  let t = peek_tok p
+  if t.spaced || t.tkind != KOp then e
+  else if str_eq t.text "." then
+    ignore (advance p)
+    let f = name_of p
+    parse_suffix p a (EDot (span_from p a) e f (ref 0))
+  else if str_eq t.text ".[" then
+    ignore (advance p)
+    let i = parse_exp p
+    expect p "]"
+    parse_suffix p a (EIdx (span_from p a) e i)
+  else e
+
+-- declarations
+
+parse_names p = if (peek_tok p).tkind == KName then
+    let n = name_of p
+    n :: parse_names p
+  else []
+
+parse_type_decl : Parser -> Decl
+parse_type_decl p =
+  let hidden = skip_if p "abstract"
+  let t = advance p
+  if t.tkind != KCon then complain (tok_span t) "expected the name of a type"
+  let vars = parse_names p
+  expect p "="
+  if skip_if p "{" then
+    let go () = if skip_if p "}" then []
+      else
+        let m = skip_if p "mut"
+        let f = name_of p
+        expect p ":"
+        let ty = parse_type p
+        if not (sees p "}") then expect p ","
+        (f, m, ty) :: go ()
+    DRec t.text vars (go ())
+  else
+    ignore (skip_if p "|")
+    let go () =
+      let c = advance p
+      if c.tkind != KCon then complain (tok_span c) "expected a constructor"
+      let args = parse_atypes p
+      if skip_if p "|" then (c.text, args) :: go () else [(c.text, args)]
+    DData t.text vars (go ()) hidden
+
+-- parse the text of one definition
+parse_decl : String -> Decl
+parse_decl s =
+  let p = { toks = lex s, at = 0, indent = 1 }
+  let t = advance p
+  let d = if tok_is t "type" then parse_type_decl p
+    else if tok_is t "alias" then
+      let n = advance p
+      if n.tkind != KCon then complain (tok_span n) "expected the name of a type"
+      let vars = parse_names p
+      expect p "="
+      DAlias n.text vars (parse_type p)
+    else if t.tkind == KName then
+      if skip_if p ":" then DSig t.text (parse_type p)
+      else
+        let ps = parse_apats p
+        expect p "="
+        let e = parse_block p False
+        DDef (tok_span t) t.text (new_fn ps e)
+    else complain (tok_span t) ("a definition cannot begin with " ^ t.text)
+  let u = peek_tok p
+  if u.tkind != KEnd then complain (tok_span u) ("unexpected " ^ u.text)
+  d
+
+-- Cut a chapter into definitions. Comment lines belong to the definition that
+-- follows them, unless a blank line intervenes; a signature joins the definition
+-- below it only for display. Returns the texts in order.
+split_definitions : String -> List String
+split_definitions s =
+  let n = str_len s
+  let line_end i = min n (str_index s '\n' i + 1)
+  let blank i = i >= n || str_at s i == '\n'
+  let starts i = i < n && is_lower (str_at s i)
+  let comment i = i + 1 < n && str_at s i == '-' && str_at s (i + 1) == '-'
+  -- end of the definition whose first line is at i: the next line in column one
+  let finish i = if i >= n || starts i || comment i then i else finish (line_end i)
+  let trim a b = if b > a && str_at s (b - 1) == '\n' then trim a (b - 1) else str_sub s a (b - a)
+  let go a i =
+    if i >= n then []
+    else if comment i then go a (line_end i)
+    else if starts i then
+      let e = finish (line_end i)
+      trim a e :: go e e
+    else go (line_end i) (line_end i)
+  go 0 0

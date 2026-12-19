@@ -1,0 +1,482 @@
+-- A day: what one photon does between the heel stone and the sky.
+--
+-- The parts are known. Here light is followed through a whole day: past the question whether
+-- long work is under way, through fetching and counting, through the five questions that
+-- find out which instruction it is, and through the parts that this one is made of. What
+-- stands in the end is what the instruction set says, for every instruction that takes one
+-- day, and for whatever is in the registers and in the memory.
+
+-- ---------------------------------------------------------------- sizes, and parts still without a law
+
+-- what is done to each place of two words
+and_word_def =
+  map_defs
+  fst_defs
+  and_defs
+  snd_defs
+  pairs_defs
+  equation_of (name_for "and_word" (term_of "λa b. map (λp. fst p ∧ snd p) (pairs a b)")) 2
+
+or_word_def =
+  map_defs
+  fst_defs
+  or_defs
+  snd_defs
+  pairs_defs
+  equation_of (name_for "or_word" (term_of "λa b. map (λp. fst p ∨ snd p) (pairs a b)")) 2
+
+xor_word_def =
+  map_defs
+  fst_defs
+  xor_defs
+  snd_defs
+  pairs_defs
+  equation_of (name_for "xor_word" (term_of "λa b. map (λp. fst p ⊕ snd p) (pairs a b)")) 2
+
+bitwise_works : String -> String -> Thm -> String -> String -> Thm -> Thm
+bitwise_works name part word_def word trace law =
+  theorem name (str_concat ["length (c rA) = 32 ⇒ length (c rB) = 32 ⇒ c rG2 = zeros 32 ⇒ “", part, "” (stands c f s m) = stands (upd rA (", word, " (c rA) (c rB)) (upd rG2 (map (λp. ", trace, ") (pairs (c rA) (c rB))) c)) f s m"])
+    (rewrite [means part, word_def] :: whole_words law "c rA" "c rB" [("f", "f"), ("s", "s"), ("m", "m")] ["c", "[]", "[]", "[]"])
+
+and_works = bitwise_works "and_works" "A := A and B" and_word_def "and_word" "fst p ∧ ¬snd p" and_rounds
+
+or_works = bitwise_works "or_works" "A := A or B" or_word_def "or_word" "¬fst p ∧ snd p" or_rounds
+
+xor_works = bitwise_works "xor_works" "A := A xor B" xor_word_def "xor_word" "F" xor_rounds
+
+plus_length = theorem "plus_length" "length (plus a b k) = length a" [rewrite [plus_def, sums_length, pairs_length]]
+
+minus_length = theorem "minus_length" "length (minus a b) = length a" [rewrite [minus_def, sums_length, turned_over_length, pairs_length]]
+
+stretched_length = theorem "stretched_length" "length (stretched n k l) = n + k" [rewrite [stretched_def, length_append, taken_length, same_length]]
+
+and_word_length = theorem "and_word_length" "length (and_word a b) = length a" [rewrite [and_word_def, length_map, pairs_length]]
+
+or_word_length = theorem "or_word_length" "length (or_word a b) = length a" [rewrite [or_word_def, length_map, pairs_length]]
+
+xor_word_length = theorem "xor_word_length" "length (xor_word a b) = length a" [rewrite [xor_word_def, length_map, pairs_length]]
+
+down_length = theorem "down_length" "¬length l < n ⇒ length (down n x l) = length l" [
+  rewrite [down_def, length_append, length_dropped, same_length, add_comm], unpack, using [less_by_back, add_comm]]
+
+up_length = theorem "up_length" "¬32 < n ⇒ length (up n x l) = 32" [
+  rewrite [up_def, length_append, taken_length, same_length], unpack, using [less_by_back]]
+
+top_turned_length = theorem "top_turned_length" "∀l. length l = Suc n ⇒ length (top_turned n l) = Suc n" [
+  intro, unpack, using [top_turned_is, length_append, taken_length], rewrite size_laws]
+
+-- nothing plus a word is the word
+sum_of_nothing = theorem "sum_of_nothing" "∀n. length w = n ⇒ sums (pairs (zeros n) w) F = w" [
+  induction "w", rewrite length_defs, intro, induction "n", rewrite (concat [zeros_defs, pairs_defs, sums_defs]), rewrite num_free,
+  intro, induction "n", rewrite size_laws, rewrite (concat [zeros_defs, pairs_defs, sums_defs, size_laws, word_laws, fst_defs, snd_defs]), unpack, for_all_of ["b"] (using [sum_def, carry_def])]
+
+plus_nothing = theorem "plus_nothing" "length w = n ⇒ plus (zeros n) w F = w" [rewrite [plus_def], unpack, using [sum_of_nothing]]
+
+-- whichever it is, it is as long
+length_either_way =
+  length_defs
+  theorem "length_either_way" "length (if q then a else b) = (if q then length a else length b)" [split_on "q", using [], using []]
+
+either_way_same = theorem "either_way_same" "(if q then x else x) = x" [split_on "q", using [], using []]
+
+-- if a bit does not hold, 1 is added to an empty hand
+answer_works = theorem "answer_works" "c x = h :: l ⇒ either b still (flip (Ring x 0)) (stands c f s m) = stands (upd x ((h ⊕ ¬stands c f s m b) :: l) c) f s m" [
+  rewrite [either_def, still_def], unpack, have "upd x (h :: l) c = c" [using [upd_idle]],
+  split_on "stands c f s m b", using (hand_flips :: word_laws), using (hand_flips :: word_laws)]
+
+answer_alone = theorem "answer_alone" "c x = zeros (Suc n) ⇒ either b still (flip (Ring x 0)) (stands c f s m) = stands (upd x ((¬stands c f s m b) :: zeros n) c) f s m" [
+  rewrite zeros_defs, unpack, forward [] answer_works, using []]
+
+-- P and A change places if a bit does not hold; or if it does
+stay_or_jump = theorem "stay_or_jump" "length (c rP) = 32 ⇒ length (c rA) = 32 ⇒ either b still “exchange P and A” (stands c f s m) = stands (upd rP (if stands c f s m b then c rP else c rA) (upd rA (if stands c f s m b then c rA else c rP) c)) f s m" [
+  rewrite [either_def, still_def], unpack, split_on "stands c f s m b", using (concat [[jump_works, upd_idle], upd_laws, circle_free]), using (concat [[jump_works, upd_idle], upd_laws, circle_free])]
+
+jump_or_stay = theorem "jump_or_stay" "length (c rP) = 32 ⇒ length (c rA) = 32 ⇒ either b “exchange P and A” still (stands c f s m) = stands (upd rP (if stands c f s m b then c rA else c rP) (upd rA (if stands c f s m b then c rP else c rA) c)) f s m" [
+  rewrite [either_def, still_def], unpack, split_on "stands c f s m b", using (concat [[jump_works, upd_idle], upd_laws, circle_free]), using (concat [[jump_works, upd_idle], upd_laws, circle_free])]
+
+-- ---------------------------------------------------------------- one state, followed
+
+-- nobody is inside any part
+hush_def =
+  num_shape
+  equation_of (name_for "hush" (term_of "λ(l : Num) (g : Num). F")) 2
+
+calm_hush = theorem "calm_hush" "calm l hush" [rewrite [calm_def, hush_def]]
+
+does_now = theorem "does_now" "does w z l p q f ⇒ turns w z p (state v hush) q (state (f v) hush)" [
+  rewrite [does_def], unpack, spec_given 0 ["v", "hush"], given_by [calm_hush], using []]
+
+asked_yes =
+  hush_def
+  theorem "asked_yes" "asks w z b i x y ⇒ v b ⇒ turns w z (Into (St (Kept b) i) W) (state v hush) y (state v hush)" [
+    unpack, by_law [("v", "v"), ("r", "hush")] [] bit_asked, given_each [], using []]
+
+asked_no =
+  hush_def
+  theorem "asked_no" "asks w z b i x y ⇒ ¬v b ⇒ turns w z (Into (St (Kept b) i) W) (state v hush) x (state v hush)" [
+    unpack, by_law [("v", "v"), ("r", "hush")] [] bit_asked, given_each [], using []]
+
+met_yes =
+  hush_def
+  theorem "met_yes" "meets w z b i o ⇒ v b ⇒ turns w z (Into (St (Kept b) i) E) (state v hush) o (state v hush)" [
+    unpack, by_law [("v", "v"), ("r", "hush")] [] ways_meet, given_each [], using []]
+
+met_no =
+  hush_def
+  theorem "met_no" "meets w z b i o ⇒ ¬v b ⇒ turns w z (Into (St (Kept b) i) W) (state v hush) o (state v hush)" [
+    unpack, by_law [("v", "v"), ("r", "hush")] [] ways_meet, given_each [], using []]
+
+r_now = ready "does_now" does_now
+r_yes = ready "asked_yes" asked_yes
+r_no = ready "asked_no" asked_no
+r_met_yes = ready "met_yes" met_yes
+r_met_no = ready "met_no" met_no
+r_on = ready "turns_on" turns_on
+
+taut_is_not = tautology "(p ⇔ F) ⇒ ¬p"
+
+-- is it so or not? What can be told of a truth value, as a theorem for or against it.
+told_by : Conv -> Term -> Maybe (Bool, Thm)
+told_by plain t = match plain t with
+  | Some e when same_term (right_of e) tru -> Some (True, from_true e)
+  | Some e when same_term (right_of e) fls -> Some (False, by_taut taut_is_not [("p", t)] [e])
+  | _ -> None
+
+-- From port p, where the bits are as v says, one stretch on: where light is then, how the
+-- bits are, and the theorem.
+stretch : Reader -> Conv -> Int -> Term -> (Int, Term, Thm)
+stretch (r : Reader) plain p v =
+  let b = if p < 0 then 0 else r.base_of.[p >> 2]
+  let k = if p < 0 then 0 - 1 else r.kind_of.[b]
+  let bit () = r.chains.[r.chain_of.[b]].kept
+  -- a theorem t that light comes to q with the bits as f makes them, and what that comes to
+  let come_to t f q =
+    let e = match plain (App f v) with
+      | Some e -> e
+      | None -> refl (App f v)
+    let v2 = right_of e
+    (match in_words v2 with
+      | ("stands", _) -> ()
+      | _ -> fail (str_concat ["it cannot be told what this comes to:  ", show_term v2]))
+    match said t with
+      | App so_far (App (App st _) h) -> (q, v2, eq_mp (ap_term so_far (ap_thm (ap_term st e) h)) t)
+      | _ -> fail "stretch"
+  let by_part th q = come_to (by_ready_given r_now [("v", v)] [th]) (done_in th) q
+  let whole_step () =
+    let q = afterwards r p
+    by_part (fst (step_on r p (level_between r p q))) q
+  let here = match itbl_get r.sections p with
+    | Some l -> filter (\(s : Section) -> mem_str s.section_name single_parts) l
+    | None -> []
+  match here with
+    | (s : Section) :: _ -> by_part (section_done r s (level_between r s.comes_in s.follows)) s.follows
+    | [] ->
+      if k == ask_kind && p == way_of r b 'i' && is_none (itbl_get r.wheels b) then (match told_by plain (App v (bit ())) with
+        | Some (True, th) -> (r.lead.[way_of r b 'b'], v, by_ready_given r_yes [] [asks_at r b, th])
+        | Some (False, th) -> (r.lead.[way_of r b 'a'], v, by_ready_given r_no [] [asks_at r b, th])
+        | None -> whole_step ())
+      else if k == meet_kind && (p == way_of r b 'a' || p == way_of r b 'b') then (match told_by plain (App v (bit ())) with
+        | Some (yes, th) ->
+          if yes != (p == way_of r b 'b') then fail "light comes to the meeting by the wrong way"
+          (r.lead.[way_of r b 'o'], v, by_ready_given (if yes then r_met_yes else r_met_no) [] [meets_at r b, th])
+        | None -> fail ("it cannot be told by which way light comes: " ^ show_term (App v (bit ()))))
+      -- (the next two are explained in the chapter on the month)
+      else if k == cell_kind && is_none (itbl_get r.loops b) then pass_month plain p v
+      else if k == gate_kind && begins_long b then
+        let (t, f) = long_begun plain p v
+        come_to t f (afterwards r p)
+      else whole_step ()
+
+-- parts that are met outside any gate, because there is only one way to come to them
+single_parts = ["one day of long work", "last day of long work", "fetch", "P + 1", "operands", "A := P", "B := off << 9", "A := A << B", "A := A >>> B", "A := A >> B", "A := A and B", "A := A or B", "signed A - B", "X := M[A]", "M[A] := X"]
+
+-- Follow light until it leaves for good.
+to_the_end : Reader -> Conv -> Int -> Term -> (Int, Term, Thm)
+to_the_end (r : Reader) plain p v =
+  let gone p = p < 0 && is_none (find (\(e, _, _) -> e == p) (lanes_of r))
+  let go (p, v, th) k = if gone p then (p, v, th)
+    else if k == 0 then fail "a day without an end"
+    else
+      let (q, v2, t) = stretch r plain p v
+      go (q, v2, by_ready_given r_on [] [th, t]) (k - 1)
+  go (stretch r plain p v) 200
+
+-- ---------------------------------------------------------------- the morning
+
+-- What is so when the photon comes over the heel stone: P holds p, the registers g and the
+-- memory u, and the word at p is i. Everything else is empty; both memories are at rest.
+day_names : List Term
+day_names =
+  name_shape
+  map (\(x, ty) -> Named x (hty ty)) [("c", "Circle → List Bool"), ("f", "Flag → Bool"), ("s", "Circle → List Bool"), ("m", "Circle → List Bool → List Bool"), ("p", "List Bool"), ("i", "List Bool"), ("g", "List Bool → List Bool"), ("u", "List Bool → List Bool")]
+
+morning : List String
+morning = [
+  "c rP = p", "length p = 32", "c rR = [F]", "c rM = [F]", "s rR = zeros 4", "s rM = zeros 24", "m rR = g", "m rM = u",
+  "∀q. length (g q) = 32", "∀q. length (u q) = 32", "u (cut 24 0 p) = i", "length i = 32"]
+  ++ map (\x -> str_concat ["c ", x, " = zeros 32"]) ["rI", "rA", "rB", "rX", "rK", "rG1", "rG2", "rG3"]
+  ++ map (\x -> "¬f " ^ x) ["fBusy", "fC1", "fC2", "fC3", "fY", "fT", "fS"]
+
+-- how long everything is
+word_lengths : List Thm
+word_lengths = [plus_length, minus_length, stretched_length, bumped_length, bumps_length, sums_length, carries_length, and_word_length, or_word_length, xor_word_length, down_length, up_length, top_turned_length, low_over_length, finds_length, turned_over_length, marked_length, rolled_length, pairs_length, taken_length, amount_within, amount_room]
+
+-- the laws by which a day is worked out
+day_laws : List Thm
+day_laws = concat [
+  [fetch_works, next_P_works, load_A_works, load_B_works, load_X_works, imm_15_works, imm_23_works, upper_works, adder_works, minus_works, signed_works],
+  [and_works, or_works, xor_works, right_works, right_signed_works, left_works, put_A_works, put_X_works, load_mem_works, store_mem_works, jump_works, link_works],
+  [stay_or_jump, jump_or_stay, find_works, answer_alone, means "operands", means "A := P, B := off, add", compose_def, hand_copied, lone_copied],
+  [stands_def, place_first, place_next, upd_idle, plus_nothing, length_either_way, either_way_same],
+  word_lengths,
+  upd_laws, seen_defs, tapped_defs, size_laws, order_laws, circle_free, flag_free]
+
+-- A day on which the five highest bits of the instruction are these: by which way light leaves,
+-- what the bits are then, and the theorem.
+day_of : List Bool -> (Int, Term, Thm)
+day_of op =
+  let bit k b = str_concat [if b then "" else "¬", "place ", str_int (31 - k), " i"]
+  let facts = map (\s -> assume (read_statement day_names s)) (morning ++ mapi bit op)
+  let h = (reading ()).henge_read
+  to_the_end (reading ()) (simplify (laws (facts ++ day_laws))) h.works.ray_to.[0 - 1 - h.heel] (read_as [] day_names "stands c f s m" (hty "Bit → Bool"))
+
+op_bits : Int -> List Bool
+op_bits op = path_of 5 op
+
+-- ---------------------------------------------------------------- what the instruction set says
+--
+-- The same as in Mirror, as functions of the logic. i is the instruction, p what P holds,
+-- g the registers and u the memory; registers and words are found by the bits of their
+-- numbers, highest first. What an operation is called stands for its five bits.
+
+op_codes : List Thm
+op_codes = mapi (\op name -> name_for name (path_term (op_bits op))) op_names
+
+-- 1 or 0 as a word
+small_def =
+  zeros_defs
+  equation_of (name_for "small" (term_of "λq. q :: zeros 31")) 1
+
+-- What the operations compute. (The product and the division are explained in the chapter on
+-- the month: what they are in numbers is shown there.)
+computes_def =
+  and_word_def
+  or_word_def
+  xor_word_def
+  up_def
+  amount_def
+  down_def
+  place_defs
+  some_defs
+  top_turned_defs
+  op_codes
+  small_def
+  product_def
+  division_def
+  equation_of (name_for "computes" (term_of (str_concat ["λop a b. ",
+    "if op = ADD then plus a b F else ",
+    "if op = SUB then minus a b else ",
+    "if op = MUL then fst (product a b) else ",
+    "if op = MULH then snd (product a b) else ",
+    "if op = DIV then fst (division a b) else ",
+    "if op = REM then snd (division a b) else ",
+    "if op = AND then and_word a b else ",
+    "if op = OR then or_word a b else ",
+    "if op = XOR then xor_word a b else ",
+    "if op = SHL then up (amount b) F a else ",
+    "if op = SHR then down (amount b) F a else ",
+    "if op = SAR then down (amount b) (place 31 a) a else ",
+    "if op = EQ then small (¬some (xor_word a b)) else ",
+    "if op = LT then small (¬at_least (top_turned 31 a) (top_turned 31 b)) else ",
+    "small (¬at_least a b)"]))) 3
+
+-- the operation, the first operand, the second, the number in register d, and a jump's goal
+op_of_def =
+  cut_defs
+  equation_of (name_for "op_of" (term_of "λi. cut 5 27 i")) 1
+
+a_of_def =
+  list_shape
+  cut_defs
+  equation_of (name_for "a_of" (term_of "λi (g : List Bool → List Bool). g (cut 4 19 i)")) 2
+
+b_of_def =
+  plus_def
+  cut_defs
+  stretched_def
+  equation_of (name_for "b_of" (term_of "λi g. plus (g (cut 4 15 i)) (stretched 14 18 i) F")) 2
+
+d_of_def =
+  list_shape
+  cut_defs
+  equation_of (name_for "d_of" (term_of "λi (g : List Bool → List Bool). g (cut 4 23 i)")) 2
+
+sum_of_def =
+  plus_def
+  a_of_def
+  b_of_def
+  equation_of (name_for "sum_of" (term_of "λi g. plus (a_of i g) (b_of i g) F")) 2
+
+goal_of_def =
+  plus_def
+  bumped_defs
+  stretched_def
+  equation_of (name_for "goal_of" (term_of "λi p. plus (bumped p T) (stretched 22 10 i) F")) 2
+
+-- what P holds afterwards
+next_p_def =
+  if_defs
+  op_of_def
+  sum_of_def
+  goal_of_def
+  some_defs
+  d_of_def
+  bumped_defs
+  op_codes
+  equation_of (name_for "next_p" (term_of (str_concat ["λi p g. ",
+    "if op_of i = JR then sum_of i g else ",
+    "if op_of i = JAL then goal_of i p else ",
+    "if op_of i = BZ then (if some (d_of i g) then bumped p T else goal_of i p) else ",
+    "if op_of i = BNZ then (if some (d_of i g) then goal_of i p else bumped p T) else ",
+    "bumped p T"]))) 3
+
+-- the registers afterwards
+next_g_def =
+  op_of_def
+  or_defs
+  stored_def
+  cut_defs
+  sum_of_def
+  bumped_defs
+  a_of_def
+  b_of_def
+  op_codes
+  computes_def
+  equation_of (name_for "next_g" (term_of (str_concat ["λi p g (u : List Bool → List Bool). ",
+    "if op_of i = ST ∨ op_of i = BZ ∨ op_of i = BNZ then g else stored (cut 4 23 i) (",
+    "if op_of i = LD then u (cut 24 0 (sum_of i g)) else ",
+    "if op_of i = JR ∨ op_of i = JAL then bumped p T else ",
+    "if op_of i = LUI then zeros 9 ++ taken 23 i else ",
+    "computes (op_of i) (a_of i g) (b_of i g)) g"]))) 4
+
+-- and the memory
+next_u_def =
+  if_defs
+  op_of_def
+  upd_def
+  cut_defs
+  sum_of_def
+  d_of_def
+  op_codes
+  equation_of (name_for "next_u" (term_of "λi g u. if op_of i = ST then upd (cut 24 0 (sum_of i g)) (d_of i g) u else u")) 3
+
+-- is it one of those that take one day?
+one_day_def =
+  not_defs
+  or_defs
+  and_defs
+  first_defs
+  rest_defs
+  op_codes
+  equation_of (name_for "one_day" (term_of "λop. ¬(op = MUL ∨ op = MULH ∨ op = DIV ∨ op = REM) ∧ (¬first op ∨ ¬first (rest op) ∧ (¬first (rest (rest op)) ∨ ¬first (rest (rest (rest op)))))")) 1
+
+set_laws : List Thm
+set_laws = concat [op_codes, [small_def, computes_def, op_of_def, a_of_def, b_of_def, d_of_def, sum_of_def, goal_of_def, next_p_def, next_g_def, next_u_def, one_day_def]]
+
+-- ---------------------------------------------------------------- between the days
+
+scraps = ["rI", "rA", "rB", "rX", "rK", "rG1", "rG2", "rG3"]
+
+lone_scraps = ["fC1", "fC2", "fC3", "fY", "fT", "fS"]
+
+-- What is so whenever no light is in the henge: P holds p, the registers g, the memory u.
+-- Both memories are at rest, no long work is under way, and what else there is are scraps.
+night_def =
+  circle_shape
+  list_shape
+  flag_shape
+  and_defs
+  length_defs
+  zeros_defs
+  all_def
+  not_defs
+  equation_of (name_for "night" (term_of (str_concat ["λ(c : Circle → List Bool) (f : Flag → Bool) (s : Circle → List Bool) (m : Circle → List Bool → List Bool) p g u. ",
+    join " ∧ " (["c rP = p", "length p = 32", "c rR = [F]", "c rM = [F]", "s rR = zeros 4", "s rM = zeros 24", "m rR = g", "m rM = u", "(∀q. length (g q) = 32)", "(∀q. length (u q) = 32)", "c rMonth = zeros 32", "¬f fBusy"]
+      ++ map (\x -> str_concat ["length (c ", x, ") = 32"]) scraps)]))) 7
+
+-- and when dawn has taken the scraps away
+clean_def =
+  circle_shape
+  list_shape
+  flag_shape
+  and_defs
+  zeros_defs
+  not_defs
+  equation_of (name_for "clean" (term_of (str_concat ["λ(c : Circle → List Bool) (f : Flag → Bool). ",
+    join " ∧ " (map (\x -> str_concat ["c ", x, " = zeros 32"]) scraps ++ map (\x -> "¬f " ^ x) lone_scraps)]))) 2
+
+-- where light comes in over the heel stone, and where it goes
+heel_def = name_for "heel" (spot_at (reading ()) (the_plan.works.ray_to.[0 - 1 - the_plan.heel]))
+
+sky_def = equation_of (name_for "sky" (close_over "o" (hty "Num → Spot") (spot_at (reading ()) the_plan.sky))) 1
+
+-- ---------------------------------------------------------------- one day, for all instructions that take one
+
+one_day_ops = [0, 1, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20, 21]
+
+-- Each of them followed from the heel stone to the sky. They are kept as long as they may be
+-- needed (see Henge).
+days_followed : Ref (ITbl (Int, Term, Thm))
+days_followed = ref (itbl ())
+
+day_for : Int -> (Int, Term, Thm)
+day_for op = match itbl_get !days_followed op with
+  | Some d -> d
+  | None ->
+    let d = day_of (op_bits op)
+    itbl_set !days_followed op d
+    d
+
+code_bits = theorem "code_bits" "cut 5 27 i = [place 31 i, place 30 i, place 29 i, place 28 i, place 27 i]" [rewrite (cut_defs ++ add_defs)]
+
+stored_length =
+  length_defs
+  theorem "stored_length" "length w = 32 ⇒ (∀q. length (g q) = 32) ⇒ length (stored d w g q) = 32" [
+    rewrite [stored_def], unpack, split_on "d = zeros 4", using [], using (concat [[length_either_way, either_way_same], upd_laws])]
+
+small_length = theorem "small_length" "length (small q) = 32" [rewrite (small_def :: size_laws)]
+
+-- to see that the evening is as the instruction set says
+evening_laws : List Thm
+evening_laws = concat [set_laws, word_lengths, [code_bits, stored_length, small_length, length_either_way, either_way_same, night_def], upd_laws, size_laws, order_laws, list_free, first_defs, rest_defs, circle_free, flag_free]
+
+-- The day of the instruction whose highest bits are given: what is known of it is brought
+-- in, and what it leaves is shown to be right.
+its_day : Tactic
+its_day (Goal given t as g) =
+  let holds k =
+    let b = read_statement day_names (str_concat ["place ", str_int k, " i"])
+    if exists (\th -> same_term (said th) b) given then 1 else 0
+  let op = fold (\n k -> 2 * n + holds k) 0 [31, 30, 29, 28, 27]
+  if not (mem_int op one_day_ops) then impossible (set_laws ++ concat [[code_bits], list_free, first_defs, rest_defs]) g
+  else
+    let (_, v, th) = day_for op
+    match spread v with
+      | (_, [c, f, _, m]) -> and_then (known th) (and_then (witness_term c) (and_then (witness_term f) (and_then (witness_term m) (using evening_laws)))) g
+      | _ -> fail "its_day"
+
+one_day_goes = theorem "one_day_goes" "henge w z o ⇒ beyond w z o ⇒ night c f s m p g u ⇒ clean c f ⇒ u (cut 24 0 p) = i ⇒ one_day (op_of i) ⇒ (∃c' f' m'. turns w z heel (state (stands c f s m) hush) (sky o) (state (stands c' f' s m') hush) ∧ night c' f' s m' (next_p i p g) (next_g i p g u) (next_u i g u))" [
+  rewrite [heel_def, sky_def], unpack, given_by [night_def, clean_def], opened,
+  have "length i = 32" [spec_that "∀q. length (u q) = 32" ["cut 24 0 p"], given_each [], using []],
+  for_all_of ["place 31 i", "place 30 i", "place 29 i", "place 28 i", "place 27 i"] its_day]
+
+-- ---------------------------------------------------------------- afterwards
+
+-- What was only needed while the theorems of this world were proved.
+put_away : Unit -> Unit
+put_away () =
+  found_good := itbl ()
+  laws_known := itbl ()
+  givens_known := itbl ()
+  the_reader := None
+  days_followed := itbl ()

@@ -1,0 +1,175 @@
+-- The collector under stress: a heap in small pieces, then requests for larger blocks.
+memory_seed = ref 1
+wrong_place = ref 0
+
+toss n =
+  memory_seed := !memory_seed * 1103515245 + 12345
+  (!memory_seed >>> 9) % n
+
+-- a block whose every word says which block it is
+signed n k =
+  let a = words n
+  for i = 0 to n - 1 do a.[i] <- k * 1000003 + i
+  a
+
+intact a k =
+  let go i = i == len a || (a.[i] == k * 1000003 + i && go (i + 1))
+  go 0
+
+-- how many blocks the large heap is made of, if they lie end to end; otherwise -1
+links_of_heap () =
+  let go a n = if a >= large_high then (if a == large_high then n else 0 - 1) else go (a + (peek a >>> 10) + 1) (n + 1)
+  go large_low 0
+
+memory_main u =
+  begin_world ()
+  -- Large blocks come and go, full of numbers that look like the beginnings of blocks.
+  -- Once they are gone there is more free room in one piece than a header can tell.
+  let big = array 40 (words 0)
+  for k = 0 to 399 do
+    let a = words (600 + toss 60000)
+    for i = 0 to len a - 1 do a.[i] <- ((1 + toss 4000) << 10) .|. 250
+    big.[k % 40] <- a
+  for i = 0 to 39 do big.[i] <- words 0
+  collect_now ()
+  -- one that stays, as near as can be to the place where lending begins; none may lie across
+  let under = array 1 (words 0)
+  let size_of_near = (lend_low - large_low) / 2
+  under.[0] <- words (lend_low - large_low - size_of_near - 60000)
+  let near = words size_of_near
+  under.[0] <- words 0
+  let end_of_near = (addr near .&. 0x7fffffff) + size_of_near
+  if end_of_near >= lend_low || end_of_near < lend_low - 100000 then wrong_place := 1
+  for i = 0 to len near - 1 do near.[i] <- (i .&. 1023) << 10 .|. 250
+  collect_now ()
+  let first = words 700
+  let second = words 70000
+  let links = links_of_heap ()
+  collect_now ()
+  -- (enough of them to fill the better part of the small heap)
+  let count = (heap_high - heap_low) / 67
+  let kept = array count (words 0)
+  let wrong = ref 0
+  let check_all () = for k = 0 to count - 1 do if not (intact kept.[k] k) then wrong := !wrong + 1
+  -- long-lived blocks of 1 to 40 words, with much in between that is dropped at once
+  for k = 0 to count - 1 do
+    kept.[k] <- signed (1 + toss 40) k
+    ignore (signed (1 + toss 60) 7)
+  check_all ()
+  -- drop half of them: much room, nowhere a large piece
+  for k = 0 to count - 1 do if toss 2 == 0 then kept.[k] <- signed 1 k
+  collect_now ()
+  let before = peek cell_collections
+  let lent = ref 0
+  -- larger blocks, up to just below those that live among the large ones anyway
+  let mid = array 600 (words 0)
+  for k = 0 to 5999 do
+    let i = k % 600
+    if k >= 600 && not (intact mid.[i] (k - 600)) then wrong := !wrong + 1
+    let a = signed (300 + toss 211) k
+    if (addr a .&. 0x7fffffff) >= large_low then lent := !lent + 1
+    mid.[i] <- a
+    -- and small things all the while
+    kept.[toss count] |> ignore
+    ignore (map (\x -> x + 1) (range 1 (toss 30)))
+  check_all ()
+  for i = 0 to 599 do if not (intact mid.[i] (5400 + i)) then wrong := !wrong + 1
+  -- and blocks between the sizes, of all ages, through many collections
+  let middle = array 3000 (words 0)
+  let born = words 3000
+  for k = 0 to 199999 do
+    let i = toss 3000
+    if len middle.[i] > 0 && not (intact middle.[i] born.[i]) then wrong := !wrong + 1
+    middle.[i] <- signed (60 + toss (if toss 3 == 0 then 440 else 60)) k
+    born.[i] <- k
+    ignore (map (\x -> x + 1) (range 1 (toss 20)))
+  for i = 0 to 2999 do if len middle.[i] > 0 && not (intact middle.[i] born.[i]) then wrong := !wrong + 1
+  check_all ()
+  for i = 0 to len near - 1 do if near.[i] != (i .&. 1023) << 10 .|. 250 then wrong := !wrong + 1
+  wrong := !wrong + !wrong_place
+  -- what is too large to be told is refused
+  (try ignore (words 5000000) with
+    | Fail m -> wrong := !wrong - 1)
+  wrong := !wrong + 1
+  let small_links = (let go a n = if a >= heap_high then (if a == heap_high then n else 0 - 1) else go (a + (peek a >>> 10) + 1) (n + 1); (collect_now (); go heap_low 0))
+  poke 65 (addr (str_concat ["wrong ", str_int !wrong, ", lent ", str_int !lent, " of 6000, collections ", str_int (peek cell_collections - before), ", links ", str_int links, ", and ", str_int small_links]))
+  poke 64 5
+  halt ()
+
+-- Things that last, made among many that do not: gaps everywhere, and none of them large.
+-- The collector must be content with small ones, or it would collect for every few words.
+gaps_main u =
+  begin_world ()
+  let grow n l = if n == 0 then l
+    else
+      ignore (n, n, n)
+      grow (n - 1) (n :: l)
+  let first = grow 500000 []
+  let before = peek cell_collections
+  let second = grow 250000 []
+  let third = fold (\sum x -> sum + x) 0 (map (\x -> x + 1) (take 1000 second))
+  let sound = length first == 500000 && length second == 250000 && head first == 1 && last second == 250000 && third == 501500
+  ask_world (str_concat [if sound then "sound" else "DAMAGED", ", ", str_int (peek cell_collections - before), " collections"])
+
+-- Small, middling and large things together, some kept and some not, when the small heap is
+-- nearly full: so places among the large blocks are lent all the time, while others look for
+-- large ones there. Nothing may ever be laid over anything else.
+mixed_main u =
+  begin_world ()
+  -- (so much is left of the large heap at first: 1.2 and 1.6 million words)
+  let large = (large_high - large_low) * 5 / 9
+  try ask_world (str_concat [mixed (large - 1200000) False, "; ", mixed (large - 1600000) True]) with
+    | Fail m -> ask_world (str_concat ["FAILED ", m])
+
+-- `more`: how full the large heap is at first; `stays`: whether what is alive may then stay
+mixed more stays =
+  let seed = ref 5
+  let rand n =
+    seed := !seed * 1664525 + 1013904223
+    urem (!seed >>> 7) n
+  -- fill the small heap with things that last, and leave small gaps
+  let grow n l = if n == 0 then l
+    else
+      ignore (n, n)
+      grow (n - 1) ((n, n) :: l)
+  let lasting = grow ((heap_high - heap_low) / 8) []
+  -- and the large one, at last nearly up to the place where lending begins, so that both meet
+  let ballast = ref [words ((large_high - large_low) * 4 / 9), words more]
+  let fill_up () =
+    let a = words 60000
+    if (addr a .&. 0x7fffffff) < lend_low - 160000 then
+      ballast := a :: !ballast
+      fill_up ()
+  -- (as many as find a place where lending begins, with some room to spare)
+  let many = (large_high - lend_low) / 1165
+  let kept = array many (words 0)
+  let stamps = words many
+  let bad = ref 0
+  let sound k =
+    let a = kept.[k]
+    let v = stamps.[k]
+    let go i = i == len a || (a.[i] == v + i && go (i + 1))
+    go 0
+  -- (some of what stays is changed all the time from here on)
+  if stays then
+    let_stay ()
+    if peek cell_settled == 0 then bad := 1000
+    fill_up ()
+  for round = 1 to 30000 do
+    let k = rand many
+    if not (sound k) then bad := !bad + 1
+    let size = if rand 25 == 0 then 512 + rand 5000 else 65 + rand 440
+    let a = words size
+    let v = round * 8192
+    for i = 0 to size - 1 do a.[i] <- v + i
+    kept.[k] <- a
+    stamps.[k] <- v
+  for k = 0 to many - 1 do if not (sound k) then bad := !bad + 1
+  let lasts = fold (\s (a, b) -> if a == b then s + 1 else s) 0 lasting
+  iter (\a -> if a.[0] != 0 || a.[len a - 1] != 0 then bad := !bad + 1) !ballast
+  str_concat [if !bad == 0 && lasts == (heap_high - heap_low) / 8 then "sound" else "DAMAGED " ^ str_int !bad, ", ", str_int (peek cell_collections), " collections"]
+
+ask_world s =
+  poke 64 5
+  poke 65 (addr s)
+  halt ()

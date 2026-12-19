@@ -1,0 +1,461 @@
+-- Pages: typesetting, links, and things that live on pages.
+--
+-- A page is written in plain text:
+--   # Title        ## Section       : small print
+--   *emphasis*     `code`           [[kind:target|words]] a link
+--   - an item      four spaces: code
+--   {{ expression }}   a live thing: an expression of type Widget
+--   > expression       a question, shown with its answer, that can be changed
+--   >> more            another line of the question above
+-- Typesetting turns it into pieces with positions; painting a page is only
+-- painting its pieces.
+
+-- Something live on a page: its size, and how to paint it with its corner at a
+-- point of the plain. Its height may change; what is below it makes room.
+type Widget = { wide : Int, mut high : Int, live : Int -> Int -> Unit }
+
+-- Words: x, baseline, size, weight, colour, text, link. Bar: x, y, width, height,
+-- colour. Alive: x, y, and the height it had when the page was set.
+type Piece = Words Int Int Int Int Int String String | Bar Int Int Int Int Int | Alive Int Int Int Widget
+
+-- ---------------------------------------------------------------- links
+
+-- what to do with a link of each kind, and what to say about it
+type LinkKind = { kind_name : String, go_there : String -> Unit, about : String -> String }
+
+link_kinds : Ref (List LinkKind)
+link_kinds = ref []
+
+split_link : String -> (String, String)
+split_link l =
+  let i = str_index l ':' 0
+  if i >= str_len l then ("", l) else (str_sub l 0 i, str_sub l (i + 1) (str_len l - i - 1))
+
+with_link : String -> (LinkKind -> String -> a) -> a -> a
+with_link l f other =
+  let (kind, target) = split_link l
+  match find (\(k : LinkKind) -> str_eq k.kind_name kind) !link_kinds with
+    | Some k -> f k target
+    | None -> other
+
+follow : String -> Unit
+follow l =
+  with_link l (\(k : LinkKind) t -> k.go_there t) ()
+  tell_place l
+
+-- what the mouse is resting on, if it is a link
+hovered : Ref String
+hovered = ref ""
+
+-- ---------------------------------------------------------------- painting pieces
+
+-- Paint pieces in order; returns how far they have grown beyond their setting.
+paint_pieces : List Piece -> Int -> Int -> Int
+paint_pieces ps ox oy =
+  let go ps grown = match ps with
+    | [] -> grown
+    | p :: r ->
+      paint_piece p ox (oy + grown)
+      match p with
+        | Alive _ _ h w -> go r (grown + w.high - h)
+        | _ -> go r grown
+  go ps 0
+
+paint_piece : Piece -> Int -> Int -> Unit
+paint_piece p ox oy = match p with
+  | Words x y size weight c s l ->
+    let by = oy + y
+    if by + size > view.vy && by - size < view.vy + ratio (screen_h () << 8) view.zoom then
+      if str_len l > 0 && size_of size > 1200 then paint_link s l (ox + x) by size weight c
+      else write s (ox + x) by size weight c
+  | Bar x y w h c -> if visible (ox + x) (oy + y) (ox + x + w) (oy + y + h) then box (ox + x) (oy + y) (ox + x + w) (oy + y + h) c 256
+  | Alive x y _ w -> if visible (ox + x) (oy + y) (ox + x + w.wide) (oy + y + w.high) then w.live (ox + x) (oy + y)
+
+paint_link s l x y size weight c =
+  let w = text_width s size
+  let x1 = x + w
+  let top = y - size * 3 / 4
+  let bottom = y + size / 4
+  let here = over x top x1 bottom
+  if here then
+    hovered := l
+    box x (y + size / 8) x1 (y + size / 8 + max (size / 16) (ratio 256 view.zoom)) c 200
+  write s x y size weight (if here then gold else c)
+  if click_in x top x1 bottom then follow l
+
+-- ---------------------------------------------------------------- colouring code
+
+code_plain = bone
+code_word = lilac
+code_type = sky
+code_fixed = moss
+code_mark = rgb 160 165 170
+code_remark = rgb 120 128 120
+
+-- Cut code into coloured stretches: calls f start length colour link.
+colour_code : String -> (Int -> Int -> Int -> String -> Unit) -> Unit
+colour_code s f =
+  let n = str_len s
+  let w = !the_world
+  let run p i = if i < n && p (str_at s i) then run p (i + 1) else i
+  let is_symbol c = not (is_ident c) && c != ' ' && c != '\n' && c != '"'
+  let close_string i = if i >= n || str_at s i == '\n' then i else if str_at s i == '\\' then close_string (i + 2) else if str_at s i == '"' then i + 1 else close_string (i + 1)
+  let go i = if i < n then
+      let c = str_at s i
+      if c == ' ' || c == '\n' then go (i + 1)
+      else if c == '-' && i + 1 < n && str_at s (i + 1) == '-' then
+        let e = str_index s '\n' i
+        f i (e - i) code_remark ""
+        go e
+      else if is_lower c then
+        let e = run is_ident i
+        let name = str_sub s i (e - i)
+        if mem_str name keywords then f i (e - i) code_word ""
+        else f i (e - i) code_plain (if tbl_has w.globals name then "def:" ^ name else "")
+        go e
+      else if is_upper c then
+        let e = run is_ident i
+        let name = str_sub s i (e - i)
+        let target = match tbl_get w.cons name with
+          | Some (k : Con) -> k.con_type
+          | None -> name
+        f i (e - i) code_type (if tbl_has w.types target then "type:" ^ target else "")
+        go e
+      else if is_digit c then
+        let e = run is_ident i
+        f i (e - i) code_fixed ""
+        go e
+      else if c == '"' then
+        let e = close_string (i + 1)
+        f i (e - i) code_fixed ""
+        go e
+      else if c == '\'' && i + 2 < n && (str_at s (i + 2) == '\'' || str_at s (i + 1) == '\\') then
+        let e = if str_at s (i + 1) == '\\' then i + 4 else i + 3
+        f i (e - i) code_fixed ""
+        go e
+      else
+        let e = run is_symbol (i + 1)
+        f i (e - i) code_mark ""
+        go e
+  go 0
+
+-- code as pieces, first baseline one line below y
+code_pieces : String -> Int -> Int -> Int -> Int -> List Piece
+code_pieces s x y size leading =
+  let out = ref []
+  let mut start = 0
+  let mut row = 1
+  let place i n c l =
+    while str_index s '\n' start < i do
+      start <- str_index s '\n' start + 1
+      row <- row + 1
+    out := Words (x + text_units s start i * size / em) (y + row * leading) size 100 c (str_sub s i n) l :: !out
+  colour_code s place
+  rev !out
+
+count_lines s =
+  let go i n = if i >= str_len s then n else go (i + 1) (if str_at s i == '\n' then n + 1 else n)
+  go 0 1
+
+widest_line s size = fold (\m l -> max m (text_width l size)) 0 (split_lines s)
+
+-- ---------------------------------------------------------------- paragraphs
+
+-- A word with its look: 0 plain, 1 emphasis, 2 code, 3 link, 4 aside. Spaced: follows
+-- a blank.
+type Word = Word String Int String Bool
+
+read_words : String -> List Word
+read_words s =
+  let n = str_len s
+  let out = ref []
+  let mut spaced = False
+  let mut look = 0
+  let mut i = 0
+  while i < n do
+    let c = str_at s i
+    if c == ' ' then
+      spaced <- True
+      i <- i + 1
+    else if c == '*' && look != 2 then
+      look <- if look == 1 then 0 else 1
+      i <- i + 1
+    else if c == '`' then
+      look <- if look == 2 then 0 else 2
+      i <- i + 1
+    else if c == '[' && i + 1 < n && str_at s (i + 1) == '[' && look != 2 then
+      let e = str_search s "]]" i
+      let e = if e < 0 then n else e
+      let inner = str_sub s (i + 2) (e - i - 2)
+      let bar = str_index inner '|' 0
+      let target = str_sub inner 0 bar
+      let words = if bar < str_len inner then str_sub inner (bar + 1) (str_len inner - bar - 1) else snd (split_link target)
+      let mut first = True
+      iter (\w -> out := w :: !out) (mapi (\k w -> Word w 3 target (k > 0)) (filter (\w -> str_len w > 0) (split_at_spaces words)))
+      (match rev (take (length (split_at_spaces words)) !out) with
+        | Word w k t _ :: _ when spaced -> out := respace !out (length (split_at_spaces words))
+        | _ -> ())
+      spaced <- False
+      i <- e + 2
+    else
+      let stop c = c == ' ' || c == '`' || (c == '*' && look != 2) || (c == '[' && look != 2)
+      let end_word j = if j < n && (j == i || not (stop (str_at s j))) then end_word (j + 1) else j
+      let e = end_word i
+      out := Word (str_sub s i (e - i)) look "" spaced :: !out
+      spaced <- False
+      i <- e
+  rev !out
+
+-- mark the word k places down the (reversed) list as following a blank
+respace : List Word -> Int -> List Word
+respace ws k = match ws with
+  | [] -> []
+  | Word w l t s :: r -> if k <= 1 then Word w l t True :: r else Word w l t s :: respace r (k - 1)
+
+split_at_spaces : String -> List String
+split_at_spaces s =
+  let n = str_len s
+  let go i =
+    let e = str_index s ' ' i
+    let w = str_sub s i (e - i)
+    if e >= n then [w] else w :: go (e + 1)
+  go 0
+
+-- set words in lines between x0 and x1; returns the pieces (last first) and the
+-- baseline of the last line
+set_words : List Word -> Int -> Int -> Int -> Int -> Int -> Int -> List Piece -> (List Piece, Int)
+set_words ws x0 x1 y size leading colour acc =
+  let looks k = if k == 1 then (colour, 150) else if k == 2 then (moss, 100) else if k == 3 then (sky, 100) else if k == 4 then (faint, 100) else (colour, 100)
+  let blank = text_width " " size
+  -- the run being gathered: its text, start, look and link
+  let flush acc (run, rx, k, l) y = if run == [] then acc
+    else
+      let (c, weight) = looks k
+      Words rx y size weight c (str_concat (rev run)) l :: acc
+  let go ws x y (run, rx, k, l) acc = match ws with
+    | [] -> (flush acc (run, rx, k, l) y, y)
+    | Word w k2 l2 sp :: rest ->
+      let width = text_width w size
+      let gap = if sp && x > x0 then blank else 0
+      if x + gap + width > x1 && x > x0 then
+        let acc2 = flush acc (run, rx, k, l) y
+        go rest (x0 + width) (y + leading) ([w], x0, k2, l2) acc2
+      else if run != [] && k == k2 && str_eq l l2 then go rest (x + gap + width) y (w :: (if gap > 0 then " " :: run else run), rx, k, l) acc
+      else go rest (x + gap + width) y ([w], x + gap, k2, l2) (flush acc (run, rx, k, l) y)
+  go ws x0 y ([], x0, 0, "") acc
+
+-- ---------------------------------------------------------------- pages
+
+u n = n * one
+
+-- how `> question` lines become live; set by the chapter on editing
+question_maker : Ref (String -> Int -> Widget)
+question_maker = ref (\s w -> { wide = w, high = u 10, live = \x y -> () })
+
+no_widget msg = { wide = u 400, high = u 30, live = \x y -> write msg x (y + u 20) (u 14) 100 rust }
+
+-- evaluate an expression that should give a Widget
+make_widget : String -> Widget
+make_widget s = match ask_for s with
+  | Refused m -> no_widget (str_concat [s, ": ", m])
+  | Reply t v -> (match repr t with
+    | TCon "Widget" _ -> cast v
+    | _ -> no_widget (str_concat [s, " is not a Widget but ", show_ty t]))
+
+-- what lives on a page already, if it is only set again (see `set_pages_again`)
+spare_widgets : Ref (List Widget)
+spare_widgets = ref []
+
+spare_or_new : (Unit -> Widget) -> Widget
+spare_or_new make = match !spare_widgets with
+  | w :: r ->
+    spare_widgets := r
+    w
+  | [] -> make ()
+
+-- typeset a page of the given width; returns its pieces and height
+typeset : String -> Int -> (List Piece, Int)
+typeset s width =
+  let special l = l == "" || starts_with "# " l || starts_with "## " l || starts_with ": " l || starts_with "- " l || starts_with "    " l || starts_with "{{" l || starts_with "> " l || starts_with ">> " l
+  let rest_of l k = str_sub l k (str_len l - k)
+  let paragraph l ls = match ls with
+    | m :: r when not (special m) -> paragraph (str_concat [l, " ", m]) r
+    | _ -> (l, ls)
+  let go ls y acc = match ls with
+    | [] -> (acc, y)
+    | l :: r ->
+      if l == "" then go r (y + u 12) acc
+      else if starts_with "# " l then
+        let (acc2, y2) = set_words (read_words (rest_of l 2)) 0 width (y + u 40) (u 42) (u 48) gold acc
+        go r (y2 + u 16) acc2
+      else if starts_with "## " l then
+        let (acc2, y2) = set_words (read_words (rest_of l 3)) 0 width (y + u 28) (u 24) (u 30) gold acc
+        go r (y2 + u 8) acc2
+      else if starts_with ": " l then
+        let (p, r2) = paragraph (rest_of l 2) r
+        let (acc2, y2) = set_words (read_words p) 0 width (y + u 16) (u 14) (u 20) faint acc
+        go r2 (y2 + u 6) acc2
+      else if starts_with "- " l then
+        let (p, r2) = paragraph (rest_of l 2) r
+        let (acc2, y2) = set_words (read_words p) (u 24) width (y + u 20) (u 17) (u 25) bone (Words (u 6) (y + u 20) (u 17) 100 gold "•" "" :: acc)
+        go r2 (y2 + u 8) acc2
+      else if starts_with "    " l then
+        let gather ls got = match ls with
+          | m :: r when starts_with "    " m -> gather r (rest_of m 4 :: got)
+          | _ -> (rev got, ls)
+        let (code, r2) = gather ls []
+        let text = join "\n" code
+        let h = u 22 * length code + u 16
+        go r2 (y + h + u 10) (rev (code_pieces text (u 18) (y + u 2) (u 15) (u 22)) ++ (Bar 0 y (u 3) h panel_edge :: acc))
+      else if starts_with "{{" l then
+        let w = spare_or_new (\() -> make_widget (str_sub l 2 (max 0 (str_len l - 4))))
+        go r (y + w.high + u 14) (Alive 0 y w.high w :: acc)
+      else if starts_with "> " l then
+        let gather ls text = match ls with
+          | m :: r when starts_with ">> " m -> gather r (str_concat [text, "\n", rest_of m 3])
+          | _ -> (text, ls)
+        let (text, r2) = gather r (rest_of l 2)
+        let w = spare_or_new (\() -> (!question_maker) text width)
+        go r2 (y + w.high + u 8) (Alive 0 y w.high w :: acc)
+      else
+        let (p, r2) = paragraph l r
+        let (acc2, y2) = set_words (read_words p) 0 width (y + u 20) (u 17) (u 26) bone acc
+        go r2 (y2 + u 8) acc2
+  let (ps, y) = go (split_lines s) 0 []
+  (rev ps, y)
+
+-- ---------------------------------------------------------------- pages on the plain
+
+margin = 44
+
+-- A page: its text, what typesetting made of it, and an editor while it is being
+-- written. Pages made by a visitor can also be moved and taken away.
+type Page = { page_name : String, mut page_text : String, mut set_down : List Piece, mut set_high : Int, mut page_editor : Maybe Editor, made_here : Bool }
+
+set_page : Page -> Thing -> Unit
+set_page (p : Page) (t : Thing) =
+  let (ps, h) = typeset p.page_text (t.tw - u (2 * margin))
+  p.set_down <- ps
+  p.set_high <- h
+  t.th <- h + u (2 * margin)
+
+sheet : String -> String -> Int -> Int -> Int -> Thing
+sheet name text x y w = page_thing name text x y w False
+
+page_thing : String -> String -> Int -> Int -> Int -> Bool -> Thing
+page_thing name text x y w here =
+  let p = { page_name = name, page_text = text, set_down = [], set_high = 0, page_editor = None, made_here = here }
+  let t = { label = name, tx = u x, ty = u y, tw = u w, th = 0, paint = paint_page p }
+  set_page p t
+  all_pages := (p, t) :: !all_pages
+  t
+
+-- every page with its place
+all_pages : Ref (List (Page, Thing))
+all_pages = ref []
+
+-- What there is to be seen of a thing if one goes there: all of it. But a long page could not be
+-- read then; so of such a one only as much, from its top, as can be.
+readable_part : Thing -> (Int, Int, Int, Int)
+readable_part (t : Thing) =
+  let closest = ratio ((screen_w () * 15 / 16) << 8) (max 256 t.tw)
+  let most = ratio ((screen_h () * 14 / 16) << 8) (min closest least_readable)
+  let is_page = exists (\(_, o) -> same o t) !all_pages
+  (t.tx, t.ty, t.tw, if is_page then min t.th most else t.th)
+
+-- from how close a page can be read, as a zoom
+least_readable = 45875
+
+-- Set all pages again, and leave what lives on them as it is: for when the way pages are set was
+-- changed.
+set_pages_again : Unit -> Unit
+set_pages_again () =
+  let one ((p : Page), t) =
+    spare_widgets := filter_map (\q -> match q with
+      | Alive _ _ _ w -> Some w
+      | _ -> None) p.set_down
+    set_page p t
+    spare_widgets := []
+  try iter one !all_pages with
+    | e ->
+      spare_widgets := []
+      raise e
+
+paint_page : Page -> Thing -> Unit
+paint_page (p : Page) (t : Thing) =
+  rounded t.tx t.ty (t.tx + t.tw) (t.ty + t.th) (u 10) panel 256
+  let right = t.tx + t.tw - u 14
+  let close = size_of (u 13) >= 1800
+  match p.page_editor with
+    | None ->
+      let grown = paint_pieces p.set_down (t.tx + u margin) (t.ty + u margin)
+      let high = p.set_high + u (2 * margin) + grown
+      if t.th != high then
+        t.th <- high
+        keep_moving 1
+      if close && over t.tx t.ty (t.tx + t.tw) (t.ty + t.th) && button "edit" (right - u 42) (t.ty + u 12) then edit_page p
+    | Some e ->
+      let done () =
+        p.page_editor <- None
+        focus := None
+      let accept = run_editor e (t.tx + u margin) (t.ty + u 52) (t.tw - u (2 * margin))
+      let set = button "set it" (right - u 54) (t.ty + u 12)
+      if button "leave" (right - u 114) (t.ty + u 12) then done ()
+      if accept || set then
+        p.page_text <- e.body_text
+        done ()
+        set_page p t
+        keep_moving 1
+      else
+        t.th <- editor_height e + u 90
+        if p.made_here then
+          if button "take away" (right - u 208) (t.ty + u 12) then
+            done ()
+            all_pages := filter (\((q : Page), _) -> not (same q p)) !all_pages
+            things := filter (\(o : Thing) -> not (str_eq o.label p.page_name)) !things
+          move_by_handle t
+
+edit_page : Page -> Unit
+edit_page (p : Page) =
+  let e = { new_editor p.page_text False with prose = True }
+  e.caret <- 0
+  e.anchor <- 0
+  p.page_editor <- Some e
+  focus := Some e
+
+-- hold a page by this and it comes along
+move_by_handle : Thing -> Unit
+move_by_handle (t : Thing) =
+  let name = "move " ^ t.label
+  let x = t.tx + u margin
+  let y = t.ty + u 23
+  if press_in (x - u 12) (y - u 12) (x + u 70) (y + u 12) then
+    input.grasp <- name
+    held_x := px input.mx - t.tx
+    held_y := py input.my - t.ty
+  spot x y (u 6) (if str_eq input.grasp name then gold else faint) 256
+  write "hold to move" (x + u 14) (y + u 5) (u 12) 100 faint
+  if str_eq input.grasp name then
+    t.tx <- px input.mx - !held_x
+    t.ty <- py input.my - !held_y
+    keep_moving 100
+
+held_x = ref 0
+held_y = ref 0
+
+-- ---------------------------------------------------------------- texts
+
+-- A text among the sources, cut at its lines that begin with ===, which name the parts.
+text_parts : String -> List (String, String)
+text_parts name = match assoc name (stored_sources ()) with
+  | None -> fail ("there is no text called " ^ name)
+  | Some s -> cut_into_parts s
+
+cut_into_parts : String -> List (String, String)
+cut_into_parts s =
+  let go ls name got = match ls with
+    | [] -> [(name, join "\n" (rev got))]
+    | l :: r ->
+      if starts_with "=== " l then (name, join "\n" (rev got)) :: go r (str_sub l 4 (str_len l - 4)) []
+      else go r name (l :: got)
+  filter (\(n, _) -> n != "") (go (split_lines s) "" [])

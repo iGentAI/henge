@@ -1,0 +1,48 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, user-scalable=no">
+<title>Henge</title>
+<!--
+
+  H E N G E
+
+  Open this file in a browser. It needs nothing else.
+
+  Should there be no browsers any more: this is a world written down as numbers, and here is told how
+  to raise it again on another machine. What follows is a program in the language C, with remarks.
+  These three lines take it out of this file, make it ready, and give the file to it:
+
+    sed -n '/^.. HENGE BEGINS/,/^.. HENGE ENDS/p' henge.html > henge.c
+    cc -O2 -o henge henge.c
+    ./henge henge.html
+
+  And if there is no C either, the remarks say what has to be done. It is not much.
+
+@ELSEWHERE@
+
+-->
+<style>
+html, body { margin: 0; height: 100%; background: #0e1116; overflow: hidden; }
+canvas { display: block; outline: none; touch-action: none; cursor: default; }
+#busy { display: none; position: absolute; left: 0; right: 0; bottom: 24px; padding: 12px; text-align: center; color: #f0c46e; font: 16px sans-serif; text-shadow: 0 0 6px #000, 0 0 6px #000; cursor: pointer; }
+#note { position: absolute; left: 0; right: 0; top: 45%; text-align: center; color: #8a8e92; font: 16px sans-serif; }
+#keys { position: fixed; left: 50%; top: 50%; width: 1px; height: 24px; padding: 0; border: 0; opacity: 0; resize: none; font: 16px sans-serif; pointer-events: none; }
+</style>
+</head>
+<body>
+<canvas id="plain" tabindex="0" aria-label="Henge: a zoomable plain drawn by the machine itself"></canvas>
+<textarea id="keys" tabindex="-1" aria-hidden="true" autocomplete="off" autocorrect="off" autocapitalize="off" spellcheck="false"></textarea>
+<div id="note">raising the stones</div>
+<div id="busy" role="alert"></div>
+<noscript>Henge is a computer. It needs JavaScript and WebAssembly to run; or a C compiler, as is told at the beginning of this file.</noscript>
+<script type="application/json" id="state">@STATE@</script>
+<script type="text/plain" id="image">
+@IMAGE@
+</script>
+<script>
+@HOST@
+</script>
+</body>
+</html>

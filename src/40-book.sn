@@ -1,0 +1,445 @@
+-- Book: what one needs to be told, and the walk through it.
+--
+-- Each page stands beside, or holds, the thing it is about. The walk visits them in
+-- order; it can be left and taken up again at any point.
+
+-- ---------------------------------------------------------------- letting light answer
+
+-- A question for the light: an expression, worked out by the stones.
+light_question : String -> Widget
+light_question s =
+  let e = new_editor s False
+  let width = u 800
+  let answer = ref ""
+  let good = ref True
+  -- the errand this question has given, to know it again
+  let mine = ref False
+  let began = ref ""
+  let ask_it (h : Show) =
+    began := e.body_text
+    answer := ""
+    good := True
+    (try set_task h e.body_text with
+      | Fail m ->
+        good := False
+        answer := m)
+    mine := !good
+    h.patience <- 60000
+  let self = ref None
+  let live x y = match !the_henge with
+    | None -> ()
+    | Some (h : Show) ->
+      let tall = editor_height e
+      (match !self with
+        | Some (w : Widget) -> w.high <- tall + u 70
+        | None -> ())
+      rounded x y (x + width) (y + tall + u 66) (u 6) (if focused e then rgb 30 36 46 else rgb 18 22 28) 256
+      if run_editor e (x + u 16) (y + u 3) (width - u 120) then ask_it h
+      if button "ask the light" (x + width - u 104) (y + u 6) then ask_it h
+      let still_mine = !mine && str_eq h.asked !began
+      if still_mine && h.on_wire >= 0 then
+        light_works h 4000000
+        keep_moving 100
+      if still_mine && h.on_wire < 0 && h.told != "" then
+        answer := h.told
+        good := str_at h.told 0 != '!'
+        mine := False
+      let sky = h.sky_of
+      let line = if !answer != "" then !answer else if still_mine then "light is at work" else ""
+      if line != "" then write (if !good then "=" else "!") (x + u 16) (y + tall + u 22) (u 15) 130 (if !good then gold else rust)
+      clipped (sx x >> 8) (sy y >> 8) (sx (x + width) >> 8) (sy (y + tall + u 66) >> 8) (\() -> write line (x + u 34) (y + tall + u 22) (u 15) 100 (if !good then gold else rust))
+      if str_eq h.asked !began && !began != "" then
+        write (str_concat [with_commas sky.day, if sky.day == 1 then " day, " else " days, ", with_commas sky.strikes_cell.[0], " times a stone was struck"]) (x + u 34) (y + tall + u 46) (u 13) 100 faint
+        if still_mine && button "go and watch" (x + width - u 108) (y + tall + u 32) then
+          h.going <- True
+          go_to_thing "henge"
+  let w = { wide = width, high = editor_height e + u 70, live = live }
+  self := Some w
+  w
+
+-- ---------------------------------------------------------------- the opening
+
+-- The name of the place stands to the left of the henge, or above it if the window is
+-- narrow.
+wide_window () = screen_w () * 10 > screen_h () * 12
+
+title_words = [
+  "Everything here, down to each point of this picture,",
+  "is worked out by the machine you are looking at.",
+  "And each point can be asked why it is as it is."]
+
+how_to_move = [
+  "Or go where you like: drag the plain, and turn the wheel to come",
+  "closer. The map shows where things are. Escape leads back."]
+
+how_to_move_by_hand = [
+  "Or go where you like: drag the plain,",
+  "and come closer with two fingers."]
+
+paint_title : Thing -> Unit
+paint_title (t : Thing) =
+  let wide = wide_window ()
+  let x = if wide then u (0 - 9400) else u (0 - 3600)
+  let y = if wide then u (0 - 900) else u (0 - 5900)
+  write "HENGE" x y (u 1500) 100 gold
+  write "A computer that can answer why," x (y + u 560) (u 290) 90 bone
+  write "all the way down." x (y + u 940) (u 290) 90 bone
+  if wide then iteri (\i s -> write s x (y + u (1500 + i * 270)) (u 185) 100 faint) title_words
+  let below = y + u (if wide then 2480 else 1240)
+  if !walk_at < 0 && button_in_size 18 "take the walk" x below then go_to_stop 1
+  -- and how one gets about without it
+  if wide then iteri (\i s -> write s x (below + u (690 + i * 230)) (u 155) 100 faint) how_to_move
+  else iteri (\i s -> write s (x + u 2250) (below + u (150 + i * 230)) (u 165) 100 faint) how_to_move_by_hand
+
+opening_rect () = if wide_window () then (u (0 - 9700), u (0 - 3800), u 13500, u 7600) else (u (0 - 3900), u (0 - 7300), u 7800, u 11200)
+
+-- the view of the opening as it was last set, and for which size of the window
+opening_set : Ref (Int, Int, Int, Int, Int)
+opening_set = ref (0, 0, 0, 0, 0)
+
+show_opening : Unit -> Unit
+show_opening () =
+  let (x, y, w, h) = opening_rect ()
+  set_view (x + w / 2) (y + h / 2) (min (ratio (screen_w () << 8) w) (ratio (screen_h () << 8) h))
+  opening_set := (view.vx, view.vy, view.zoom, screen_w (), screen_h ())
+
+-- Nobody knows beforehand how large the window will be, and it may change. As long as nobody has
+-- moved, the opening is made to fit.
+keep_opening : Unit -> Unit
+keep_opening () =
+  let (x, y, z, w, h) = !opening_set
+  if (w != screen_w () || h != screen_h ()) && view.vx == x && view.vy == y && view.zoom == z && is_none !flight then show_opening ()
+
+-- ---------------------------------------------------------------- the pages
+--
+-- Their text is in pages.txt, which travels with the source. Here are the living things
+-- they speak of.
+
+page_width = 900
+
+keep_button : Widget
+keep_button = { wide = u 100, high = u 24, live = \x y -> if button "keep" x y then ask ask_save 0 0 0 }
+
+-- a line of small print that is worked out when it is painted
+counts_line : (Unit -> String) -> Widget
+counts_line f = { wide = u 800, high = u 22, live = \x y -> write (f ()) x (y + u 16) (u 14) 100 faint }
+
+henge_counts : Widget
+henge_counts = counts_line (\() -> match !the_henge with
+  | Some (s : Show) -> str_concat [with_commas (len s.struck), " balanced stones, ", with_commas s.plan.bends_used, " that only turn light round corners, ", with_commas (len s.lit), " roads between them"]
+  | None -> "")
+
+avenue_counts : Widget
+avenue_counts = counts_line (\() ->
+  let ms = array_list !menhirs
+  let needed = length (filter (\(m : Menhir) -> m.is_needed) ms)
+  str_concat [with_commas (length ms), " theorems, of which ", with_commas needed, " carry the last one; the kernel took ", with_commas !birth_steps, " steps"])
+
+source_counts : Widget
+source_counts = counts_line (\() ->
+  let w = !the_world
+  str_concat [str_int w.chapters.count, " chapters, ", with_commas (w.ids.count - 1), " definitions"])
+
+-- the quarry: its page, and the puzzles below it
+quarry_place : String -> Int -> Int -> Unit
+quarry_place text x y =
+  place (sheet "The quarry" text x y page_width)
+  iteri (\i z ->
+    let w = puzzle (i + 1)
+    place { label = str_concat ["puzzle ", str_int (i + 1)], tx = u (x - 480 + (i % 2) * 1000), ty = u (y + 1000 + (i / 2) * 500), tw = w.wide, th = w.high, paint = \(t : Thing) -> w.live t.tx t.ty }) puzzles
+
+-- ---------------------------------------------------------------- the walk
+
+-- a stop on the walk: its name and the part of the plain to look at
+type Stop = { stop_name : String, look_at : Unit -> (Int, Int, Int, Int) }
+
+the_walk : Ref (List Stop)
+the_walk = ref []
+
+-- which stop we are at, or -1 if we are not walking
+walk_at = ref (0 - 1)
+
+at_thing : String -> Unit -> (Int, Int, Int, Int)
+at_thing name () = match find_thing name with
+  | Some (t : Thing) -> readable_part t
+  | None -> (0, 0, u 1000, u 1000)
+
+go_to_stop : Int -> Unit
+go_to_stop i =
+  let n = length !the_walk
+  if i >= 0 && i < n then
+    walk_at := i
+    let stop = nth !the_walk i
+    let (x, y, w, h) = (stop : Stop).look_at ()
+    fly_to_rect x y w h
+    tell_place (if i == 0 then "" else "thing:" ^ stop.stop_name)
+  else walk_at := 0 - 1
+
+paint_walk : Unit -> Unit
+paint_walk () =
+  let stops = !the_walk
+  let i = !walk_at
+  let mut x = u 12
+  let press name f =
+    if button name x (u 12) then f ()
+    x <- x + text_width name (u 13) + u 22
+  if i < 0 then press "take the walk" (\() -> go_to_stop 1)
+  else
+    press "back" (\() -> go_to_stop (max 0 (i - 1)))
+    if i + 1 < length stops then press "next" (\() -> go_to_stop (i + 1))
+    press "end" (\() -> walk_at := 0 - 1)
+    if px (screen_w ()) > u 700 then write (str_concat [str_int i, " of ", str_int (length stops - 1), "   ", (nth stops i).stop_name]) (x + u 4) (u 28) (u 13) 100 faint
+
+-- pages that stand with the others, but are for whoever looks something up
+beside_the_way = ["How to write it", "How to paint"]
+
+set_up_book : Unit -> Unit
+set_up_book () =
+  place { label = "title", tx = u (0 - 9700), ty = u (0 - 7400), tw = u 13500, th = u 8400, paint = paint_title }
+  let (quarry, pages) = partition (\(n, _) -> str_eq n "The quarry") (text_parts "pages.txt")
+  let step = page_width + 160
+  let x0 = 0 - (length pages * step) / 2
+  iteri (\i (name, text) -> place (sheet name text (x0 + i * step) 4300 page_width)) pages
+  iter (\(_, text) -> quarry_place text (0 - 13600) (0 - 1400)) quarry
+  -- the gallery goes on westwards from the first page
+  let gallery = text_parts "gallery.txt"
+  iteri (\i (name, text) -> place (sheet name text (x0 - 400 - (i + 1) * step) 4300 page_width)) gallery
+  let stop (name, _) = { stop_name = name, look_at = at_thing name }
+  -- the gallery comes between what one can do here and what is always so
+  let (later, others) = partition (\(n, _) -> mem_str n ["Always", "The avenue", "The altar stone", "Other worlds", "Prove it yourself", "See for yourself", "Keep it, or send it", "What this is"]) (filter (\(n, _) -> not (mem_str n beside_the_way)) (text_parts "pages.txt"))
+  the_walk := { stop_name = "Henge", look_at = opening_rect } :: map stop (others ++ [head gallery] ++ later)
+  -- of a chapter one can read beforehand how it begins
+  let about n = if starts_with "source:" n then take_lines 7 (chapter_intro (after_sign n 7)) else ""
+  link_kinds := { kind_name = "thing", go_there = go_to_thing, about = about } :: !link_kinds
+  let keys () =
+    on_glass (\() ->
+      paint_walk ()
+      if not (narrow_glass ()) && button "new page" (px (screen_w ()) - u 204) (u 12) then new_page ())
+    if struck k_space then go_to_stop (!walk_at + 1)
+    if struck k_back && !walk_at > 0 then go_to_stop (!walk_at - 1)
+  overlays := !overlays ++ [{ olabel = "walk", first_look = keep_opening, paint_over = keys }]
+
+-- ---------------------------------------------------------------- making things
+
+pages_made = ref 0
+
+-- a page where we are looking, open for writing
+new_page : Unit -> Unit
+new_page () =
+  pages_made := !pages_made + 1
+  let name = str_concat ["page ", str_int !pages_made]
+  let text = "# A new page\nWrite here, then press *set it*. A question looks like this:\n> 1 + 1\n\nAnd something living like this:\n\n{{ patch \"........./..>...o../.........\" }}"
+  let (cx, cy, _) = here_on_plain ()
+  let x = (cx >> 8) - page_width / 2
+  let y = (cy >> 8) - 240
+  let p = { page_name = name, page_text = text, set_down = [], set_high = 0, page_editor = None, made_here = True }
+  let t = { label = name, tx = u x, ty = u y, tw = u page_width, th = 0, paint = paint_page p }
+  set_page p t
+  all_pages := (p, t) :: !all_pages
+  place t
+  edit_page p
+  fly_to t
+
+-- Something that lives, below the text it is made of. The text is an expression for a Widget, or a
+-- function that is given a corner on the plain and paints there. Change it, and see what becomes
+-- of it; as long as a new text makes no sense, the old thing lives on.
+living_text : String -> Widget
+living_text text = living_texts [("", text)]
+
+-- The same with several texts to begin with, each with a name to press.
+living_texts : List (String, String) -> Widget
+living_texts texts =
+  let e = new_editor (snd (head texts)) False
+  let wide = u 812
+  let made = ref (no_widget "")
+  let chosen = ref 0
+  -- what is wrong with the text, and what went wrong while it was painting
+  let refused = ref ""
+  let failed = ref ""
+  -- is it only a function that paints? Then it is painted again and again.
+  let paints = ref False
+  let take t v =
+    refused := ""
+    failed := ""
+    paints := not (str_eq (show_ty t) "Widget")
+    made := (if !paints then { wide = wide, high = u 250, live = cast v } else cast v)
+  let is_fine t = mem_str (show_ty t) ["Widget", "Int -> Int -> Unit"]
+  let make () = match ask_for e.body_text with
+    | Refused m -> refused := m
+    | Reply t v when is_fine t -> take t v
+    -- (a function may say less of its type than is wanted here)
+    | Reply t _ -> (match ask_for (str_concat ["let what_it_paints =\n  ", indent_lines e.body_text, "\n(what_it_paints : Int -> Int -> Unit)"]) with
+      | Reply t v -> take t v
+      | Refused _ -> refused := str_concat ["This should paint, as  \\x y -> …  does, or be a Widget; but it is of type  ", show_ty t])
+  make ()
+  let names_high = if length texts > 1 then u 32 else 0
+  let words () = if !refused != "" then !refused else !failed
+  let high () = names_high + editor_height e + u 16 + (if words () == "" then 0 else u 26) + (!made : Widget).high
+  let self = ref None
+  let live x y =
+    let mut at = x
+    if names_high > 0 then iteri (\i (name, text) ->
+      if i == !chosen then rounded (at - u 2) (y - u 2) (at + text_width name (u 13) + u 18) (y + u 24) (u 6) gold 200
+      if button name at y then
+        chosen := i
+        set_body e text (str_len text)
+        make ()
+      at <- at + text_width name (u 13) + u 24) texts
+    let y = y + names_high
+    let tall = editor_height e
+    rounded x y (x + wide) (y + tall + u 6) (u 6) (if focused e then rgb 30 36 46 else rgb 18 22 28) 256
+    if run_editor e (x + u 16) (y + u 3) (wide - u 110) || button "paint it" (x + wide - u 72) (y + u 6) then make ()
+    let mut top = y + tall + u 16
+    if words () != "" then
+      write (words ()) (x + u 16) (top + u 8) (u 14) 100 rust
+      top <- top + u 26
+    let below = top
+    let (m : Widget) = !made
+    rounded x below (x + wide) (below + m.high) (u 6) (rgb 18 22 28) 256
+    let paint () =
+      m.live x below
+      failed := ""
+    clipped (sx x >> 8) (sy below >> 8) (sx (x + wide) >> 8) (sy (below + m.high) >> 8) (\() -> try paint () with
+      | Fail why -> failed := why)
+    if !paints && not !stillness then keep_moving 100
+    match !self with
+      | Some (w : Widget) -> w.high <- high ()
+      | None -> ()
+  let w = { wide = wide, high = high (), live = live }
+  self := Some w
+  w
+
+-- For the page on making things: what one can begin with. None of them takes more than a dozen lines.
+-- (They are only texts here: what lives can be made of them when the world is there to be asked.)
+first_texts : List (String, String)
+first_texts = map (\(name, lines) -> (name, join "\n" lines)) [
+  ("a tree", [
+    "-- a tree in the wind",
+    "\\x y ->",
+    "  let wind = mulq (sine (now () * 10)) 700",
+    "  let branch ax ay turned long = if long > u 5 then",
+    "      let bx = ax + mulq (cosine turned) long",
+    "      let by = ay + mulq (sine turned) long",
+    "      stroke ax ay bx by (long / 9) moss 256",
+    "      branch bx by (turned - 4300 + wind) (long * 3 / 4)",
+    "      branch bx by (turned + 4300 + wind) (long * 3 / 4)",
+    "  branch (x + u 406) (y + u 246) 49152 (u 64)"]),
+  ("eyes", [
+    "-- it looks at you",
+    "\\x y ->",
+    "  let eye ex =",
+    "    let ey = y + u 125",
+    "    let a = turn_of (px input.mx - ex) (py input.my - ey)",
+    "    spot ex ey (u 70) bone 256",
+    "    spot (ex + mulq (cosine a) (u 34)) (ey + mulq (sine a) (u 34)) (u 28) night 256",
+    "  eye (x + u 310)",
+    "  eye (x + u 502)"]),
+  ("a clock", [
+    "-- what time it is where you are",
+    "\\x y ->",
+    "  let cx = x + u 406",
+    "  let cy = y + u 125",
+    "  let s = peek door_clock + peek door_zone * 60",
+    "  let hand part long width colour =",
+    "    let a = part - 16384",
+    "    stroke cx cy (cx + mulq (cosine a) (u long)) (cy + mulq (sine a) (u long)) (u width) colour 256",
+    "  hoop cx cy (u 110) (u 4) faint 256",
+    "  hand (s % 43200 * 1024 / 675) 60 9 bone",
+    "  hand (s % 3600 * 4096 / 225) 88 5 bone",
+    "  hand (s % 60 * 16384 / 15) 98 2 gold"]),
+  ("stones to strike", [
+    "-- click them",
+    "let struck_at = array 10 0",
+    "\\x y -> for k = 0 to 9 do",
+    "    let left = x + u (62 + k * 70)",
+    "    let top = y + u (30 + k * 12)",
+    "    if press_in left top (left + u 58) (y + u 230) then",
+    "      ring_note (k + 3)",
+    "      struck_at.[k] <- now ()",
+    "    let still_warm = clamp 0 256 (600 - now () + struck_at.[k] >> 1)",
+    "    rounded left top (left + u 58) (y + u 230) (u 10) (mix_colours stone_grey gold still_warm) 256"]),
+  ("catch it", [
+    "-- click it, if you can",
+    "let caught = ref 0",
+    "\\x y ->",
+    "  let k = now () / 800",
+    "  let bx = x + u (56 + k * 7919 % 700)",
+    "  let by = y + u (50 + k * 104729 % 150)",
+    "  let hit = press_in (bx - u 26) (by - u 26) (bx + u 26) (by + u 26)",
+    "  if hit then caught := !caught + 1",
+    "  spot bx by (u 26) (if hit then bone else gold) 256",
+    "  write (str_int !caught ^ \" caught\") (x + u 16) (y + u 30) (u 18) 100 faint"])]
+
+-- Where definitions are written that were not there before: one, or several together.
+workbench : String -> Widget
+workbench first =
+  let e = new_editor first False
+  let width = u 800
+  let words = ref ""
+  let good = ref True
+  let self = ref None
+  let add () =
+    (try
+      let names = add_definitions e.body_text
+      good := True
+      words := str_concat [join ", " names, if length names == 1 then " is in place, and can be used everywhere." else " are in place, and can be used everywhere."]
+    with
+      | Fail m ->
+        good := False
+        e.wrong_at <- where_it_is_wrong e.body_text
+        words := (if length (whole_definitions e.body_text) > 1 then str_concat ["In ", (!current_def).gname, ": ", m] else m))
+  let live x y =
+    let tall = editor_height e
+    (match !self with
+      | Some (w : Widget) -> w.high <- tall + u 40
+      | None -> ())
+    rounded x y (x + width) (y + tall + u 36) (u 6) (if focused e then rgb 30 36 46 else rgb 18 22 28) 256
+    if run_editor e (x + u 16) (y + u 3) (width - u 100) || button "add it" (x + width - u 62) (y + u 6) then add ()
+    write !words (x + u 16) (y + tall + u 22) (u 14) 100 (if !good then moss else rust)
+  let w = { wide = width, high = editor_height e + u 40, live = live }
+  self := Some w
+  w
+
+stones_added = ref 0
+
+-- Where in a text the last error was found, if it was in one of its definitions; or -1.
+where_it_is_wrong : String -> Int
+where_it_is_wrong text =
+  let g = !current_def
+  let at = if g.source == "" then 0 - 1 else str_search text (str_sub g.source g.skip (str_len g.source - g.skip)) 0
+  if at < 0 then at else at + span_start !error_span
+
+-- Add a definition to the world, or replace the one of this name if it was added here too.
+-- Returns its name. Several are possible as well, and then their names are returned in a row.
+add_definition : String -> String
+add_definition text = join ", " (add_definitions text)
+
+-- The same for several, which may need each other: all of them are put in place, or none. What is
+-- new gets a stone below the pages.
+add_definitions : String -> List String
+add_definitions text =
+  let (replaced, _) = put_together scratch_chapter (\(g : Global) -> str_eq g.home scratch_chapter) text
+  show_on_stones replaced text
+
+-- What these definitions say now stands on their stones; what was not there before gets one.
+-- Returns all their names.
+show_on_stones : List String -> String -> List String
+show_on_stones replaced text = map (\t ->
+  let (name, is_type) = what_is_defined t
+  (match tbl_get stones name with
+    | Some s when mem_str name replaced -> inscribe s t
+    | _ -> if not (mem_str name replaced) then raise_new_stone name is_type t)
+  name) (match whole_definitions text with
+    | [] -> [text]
+    | ts -> ts)
+
+-- a stone for something that was not there before
+raise_new_stone : String -> Bool -> String -> Unit
+raise_new_stone name is_type text =
+  let s = new_stone name is_type text
+  let k = !stones_added
+  stones_added := k + 1
+  s.bx <- u (0 - 5000 + (k % 8) * 1250)
+  s.by <- u (6300 + (k / 8) * 400)
+  tbl_set stones name s
+  place { label = "stone of " ^ name, tx = s.bx - u 40, ty = s.by - u 20, tw = max s.bw (u 600) + u 200, th = max s.bh (u 200) + u 80, paint = \t -> paint_stone s }

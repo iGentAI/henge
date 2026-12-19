@@ -1,0 +1,605 @@
+-- Circuits: how to tell stones what to do.
+--
+-- A balanced stone has four sides where light can enter and four where it can
+-- leave: sides 0 W, 1 N, 2 E, 3 S. By which it leaves is said by the law (see
+-- `the_law`); then the stone has changed its mind. A circuit is stones and
+-- wires, each wire from a way out to a way in. One photon walks through it.
+--
+-- The photon's place is the control; the stones are the data. So a circuit is a
+-- program, and we write it as one: flip a bit, ask a bit, do something n times,
+-- call a shared part. This chapter turns such programs into stones.
+
+-- Ways in and out are numbered 4 * stone + side. Other codes:
+--   -1 - k                 the outside world, number k
+--   shared_base - k        a place to be joined to a shared part later
+nowhere = 0 - 1
+
+shared_base = 0 - 100000
+
+unset = 0x7fffffff
+
+-- The elements that circuits are laid from, as texts (see below). Which network is the smallest
+-- that does something depends on the law: so each world has a kit of its own.
+type Kit = { turn_text : String, ask_text : String, meet_text : String, cell_text : String, pair_text : String, gate_text : String }
+
+type Net = {
+  kit : Kit,
+  mut size_of_net : Int,
+  wires : Vec Int,
+  owners : Vec Int,
+  owner_names : Vec String,
+  mut owner : Int,
+  joints_out : Vec Int,
+  joints_in : Vec Int,
+  joints_to : Vec Int,
+  rays : Vec Int,
+  ray_names : Vec String,
+  exits : Vec String,
+  mut all_bits : List Bit,
+  mut all_shared : List Shared,
+  mut all_circles : List Circle,
+  copiers : Tbl Shared,
+  -- rows of cells that will stand in circles: name, stones to a cell, first stones
+  mut rows : List (String, Int, List Int),
+  -- the first stone of every element laid
+  elements : Vec Int
+}
+
+-- A part used from several places: where it is entered and left, and its callers.
+type Shared = { shared_name : String, mut way_in : Int, mut way_out : Int, mut callers : List Int }
+
+-- A bit is kept in as many copies as there are places that ask it, each with its
+-- way in and out for flipping and its number of stones. `turn_all` is the shared
+-- path that flips every copy.
+type Bit = { bit_name : String, mut copies : List (Int, Int, Int), turn_all : Shared, mut first_stone : Int }
+
+-- A register: a chain of cells closed through a hand. `pq` are the two ways in
+-- (carrying 0 and 1), `ab` the two ways out.
+type Circle = { circle_name : String, hand : Bit, cells : Array Int, faces : Int, taps : Array Bit, turn : Shared }
+
+type Act =
+    Flip Bit
+  -- ask a bit, do one thing or the other, and meet again by asking it once more:
+  -- so neither may leave the bit changed
+  | If Bit (List Act) (List Act)
+  -- ask a bit and part for good: at most one of the ways comes back
+  | Fork Bit (List Act) (List Act)
+  -- if the first is 1 flip the second; laid once for each pair and then shared
+  | Copy Bit Bit
+  | Times Int (List Act)
+  | Call Shared
+  | Out Int Int
+  | Leave Int
+
+-- Number 0 of the rays and exits is never used, so that its code can mean nowhere.
+new_net : Kit -> Net
+new_net kit =
+  let n = empty_net kit
+  push n.rays nowhere
+  push n.ray_names "nowhere"
+  push n.exits "nowhere"
+  n
+
+empty_net kit = { kit = kit, size_of_net = 0, wires = vec 0, owners = vec 0, owner_names = vec "", owner = 0, joints_out = vec 0, joints_in = vec 0, joints_to = vec 0, rays = vec 0, ray_names = vec "", exits = vec "", all_bits = [], all_shared = [], all_circles = [], copiers = tbl (), rows = [], elements = vec 0 }
+
+-- everything laid from now on belongs to this named group
+own (n : Net) name =
+  push n.owner_names name
+  n.owner <- n.owner_names.count - 1
+
+new_stone_in (n : Net) =
+  let s = n.size_of_net
+  n.size_of_net <- s + 1
+  for i = 0 to 3 do push n.wires nowhere
+  push n.owners n.owner
+  s
+
+-- ---------------------------------------------------------------- joining ends
+
+-- A source is a way out of a stone, a joint waiting to be resolved, or a ray from
+-- outside (coded -1 - number).
+join_ends : Net -> Int -> Int -> Unit
+join_ends (n : Net) from to_ =
+  if from >= 0 then vec_set n.wires from to_
+  else if from <= shared_base then vec_set n.joints_to (shared_base - from) to_
+  else vec_set n.rays (0 - 1 - from) to_
+
+-- A fresh joint: a point on a path. Light arriving at it is joined to it as an
+-- end; light going on from it starts from it as a source.
+new_joint (n : Net) =
+  push n.joints_in unset
+  push n.joints_out unset
+  push n.joints_to nowhere
+  shared_base - (n.joints_to.count - 1)
+
+new_ray (n : Net) name =
+  push n.rays nowhere
+  push n.ray_names name
+  0 - n.rays.count
+
+new_exit (n : Net) name =
+  push n.exits name
+  0 - n.exits.count
+
+new_shared (n : Net) name =
+  let s = { shared_name = name, way_in = nowhere, way_out = nowhere, callers = [] }
+  n.all_shared <- s :: n.all_shared
+  s
+
+new_bit (n : Net) name =
+  let b = { bit_name = name, copies = [], turn_all = new_shared n name, first_stone = 0 - 1 }
+  n.all_bits <- b :: n.all_bits
+  b
+
+-- ---------------------------------------------------------------- elements from the quarry
+
+-- Each element is the smallest network that does its work, as found by search:
+-- ways in by name, then wires between ways out and ways in (or names).
+element_turn = "u=0W 0N>v 0E>0E 0S>0N"
+element_ask = "i=0W u=0E 0W>0S 0N>1W 0E>1N 0S>1E 1W>a 1N>0N 1E>b 1S>v"
+element_meet = "a=0W b=0E u=0S 0W>1N 0N>1W 0E>1S 1W>o 1N>0N 1E>v 1S>1E"
+element_cell = "p=0W q=0S 0W>a 0N>0N 0E>0E 0S>b"
+element_two_faced = "p=0W q=1N r=1S s=0E 0W>a 0N>0N 0E>d 0S>1W 1W>1E 1N>c 1E>0S 1S>b"
+element_gate = "a=0W r=1W c=0S 0W>1N 0N>q 1W>b 1N>0N 1E>0E 1S>d"
+
+-- the kit of this world
+the_kit : Kit
+the_kit = { turn_text = element_turn, ask_text = element_ask, meet_text = element_meet, cell_text = element_cell, pair_text = element_two_faced, gate_text = element_gate }
+
+-- lay an element; returns a function from names to codes
+lay : Net -> String -> Int -> Int
+lay (n : Net) element =
+  let parts = split_at_spaces element
+  let last = fold (\m p -> fold (\m c -> if is_digit c then max m (c - '0') else m) m (map (str_at p) (range 0 (str_len p - 1)))) 0 parts
+  let base = n.size_of_net
+  push n.elements base
+  for i = 0 to last do ignore (new_stone_in n)
+  let side c = str_index "WNES" c 0
+  let port p i = 4 * (base + str_at p i - '0') + side (str_at p (i + 1))
+  let names = words 128
+  iter (\p ->
+    if str_at p 1 == '=' then names.[str_at p 0] <- port p 2
+    else if str_len p == 4 then names.[str_at p 3] <- port p 0
+    else vec_set n.wires (port p 0) (port p 3)) parts
+  \c -> names.[c]
+
+-- ---------------------------------------------------------------- laying programs
+
+-- Lay one act on the path that now ends at `from`; returns the new end.
+lay_act : Net -> Int -> Act -> Int
+lay_act (n : Net) from act = match act with
+  | Flip b -> call_shared n b.turn_all from
+  | Call s -> call_shared n s from
+  | If b yes no ->
+    let ask = lay n n.kit.ask_text
+    let meet = lay n n.kit.meet_text
+    if b.first_stone < 0 then b.first_stone <- ask 'i' >> 2
+    b.copies <- (meet 'u', meet 'v', 2) :: (ask 'u', ask 'v', 2) :: b.copies
+    join_ends n from (ask 'i')
+    let end0 = lay_acts n (ask 'a') no
+    let end1 = lay_acts n (ask 'b') yes
+    if end0 != nowhere then join_ends n end0 (meet 'a')
+    if end1 != nowhere then join_ends n end1 (meet 'b')
+    meet 'o'
+  | Copy a b ->
+    let key = str_concat [a.bit_name, " to ", b.bit_name]
+    let part = match tbl_get n.copiers key with
+      | Some p -> p
+      | None ->
+        let save = n.owner
+        let p = new_part n key [If a [Flip b] []]
+        n.owner <- save
+        tbl_set n.copiers key p
+        p
+    call_shared n part from
+  | Fork b yes no ->
+    let ask = lay n n.kit.ask_text
+    if b.first_stone < 0 then b.first_stone <- ask 'i' >> 2
+    b.copies <- (ask 'u', ask 'v', 2) :: b.copies
+    join_ends n from (ask 'i')
+    let end0 = lay_acts n (ask 'a') no
+    let end1 = lay_acts n (ask 'b') yes
+    if end0 == nowhere then end1
+    else if end1 == nowhere then end0
+    else fail ("both ways of a fork come back: " ^ b.bit_name)
+  | Times 1 body -> lay_acts n from body
+  | Times k body ->
+    -- a necklace: its 1 travels one stone further each time round
+    let save = n.owner
+    own n ("necklace of " ^ str_int k)
+    let cs = map (\i -> lay n n.kit.cell_text) (range 1 k)
+    n.owner <- save
+    n.rows <- ("necklace", 1, map (\c -> c 'p' >> 2) cs) :: n.rows
+    chain_up n cs
+    let first = head cs
+    let final = last cs
+    join_ends n from (first 'q')
+    let e = lay_acts n (final 'a') body
+    join_ends n e (first 'p')
+    final 'b'
+  | Out way back ->
+    join_ends n from way
+    back
+  | Leave x ->
+    join_ends n from x
+    nowhere
+
+-- connect cells in a row: what leaves one enters the next
+chain_up n cs = match cs with
+  | x :: (y :: _ as r) ->
+    join_ends n (x 'a') (y 'p')
+    join_ends n (x 'b') (y 'q')
+    chain_up n r
+  | _ -> ()
+
+lay_acts n from acts = match acts with
+  | [] -> from
+  | a :: r -> if from == nowhere then nowhere else lay_acts n (lay_act n from a) r
+
+-- use a shared part here: the way in and the way out are joints for now
+call_shared (n : Net) (s : Shared) from =
+  let j = new_joint n
+  s.callers <- j :: s.callers
+  join_ends n from j
+  j
+
+-- a shared part made of acts
+new_part : Net -> String -> List Act -> Shared
+new_part n name acts =
+  let s = new_shared n name
+  own n name
+  let start = new_joint n
+  s.way_out <- lay_acts n start acts
+  s.way_in <- start
+  s
+
+-- ---------------------------------------------------------------- circles
+
+-- A register of k + 1 bits: k cells and a hand. With two faces, light from the sky
+-- can empty the cells without meeting the worker; while `spare` is 1 it is turned
+-- away instead. Bits asked directly in their cells get a tap: a copy kept beside
+-- the cell, flipped when the cell changes.
+new_circle : Net -> String -> Int -> Int -> List Int -> Maybe Bit -> Circle
+new_circle (n : Net) name k faces tapped spare =
+  own n name
+  let h = new_bit n name
+  let taps = array (k + 1) h
+  let cells = array k 0
+  let turn = new_shared n ("turn " ^ name)
+  let ask = lay n n.kit.ask_text
+  let meet = lay n n.kit.meet_text
+  h.copies <- [(meet 'u', meet 'v', 2), (ask 'u', ask 'v', 2)]
+  h.first_stone <- ask 'i' >> 2
+  turn.way_in <- ask 'i'
+  turn.way_out <- meet 'o'
+  -- out of the hand
+  let e0 = ask 'a'
+  let e1 = lay_act n (ask 'b') (Flip h)
+  -- through the cells, top (bit k) first
+  let ray = if faces == 2 then unless_spared n (new_ray n name) spare else nowhere
+  let go i e0 e1 s0 s1 = if i == k then (e0, e1, s0, s1)
+    else
+      let bit = k - i
+      let c = lay n (if faces == 2 then n.kit.pair_text else n.kit.cell_text)
+      cells.[i] <- c 'p' >> 2
+      let tapped_here = mem_int bit tapped
+      if tapped_here then taps.[bit] <- new_bit n (str_concat [name, "·", str_int bit])
+      join_ends n e0 (c 'p')
+      join_ends n (if tapped_here then lay_act n e1 (Flip taps.[bit]) else e1) (c 'q')
+      let o1 = if tapped_here then lay_act n (c 'b') (Flip taps.[bit]) else c 'b'
+      if faces == 2 then
+        -- the sky's way past the cell keeps the tap true as well
+        let follow e = if tapped_here then lay_act n e (Flip taps.[bit]) else e
+        join_ends n s0 (c 'r')
+        if s1 != nowhere then join_ends n (follow s1) (c 's')
+        go (i + 1) (c 'a') o1 (c 'c') (follow (c 'd'))
+      else go (i + 1) (c 'a') o1 nowhere nowhere
+  let (o0, o1, s0, s1) = go 0 e0 e1 ray nowhere
+  -- back into the hand
+  join_ends n o0 (meet 'a')
+  join_ends n (lay_act n o1 (Flip h)) (meet 'b')
+  if faces == 2 then
+    join_ends n s0 (new_exit n (name ^ " 0"))
+    join_ends n s1 (new_exit n (name ^ " 1"))
+  let c = { circle_name = name, hand = h, cells = cells, faces = faces, taps = taps, turn = turn }
+  n.all_circles <- c :: n.all_circles
+  n.rows <- (name, faces, array_list cells) :: n.rows
+  c
+
+turn (c : Circle) = Call c.turn
+
+tap (c : Circle) i = if i == 0 then c.hand else c.taps.[i]
+
+-- a register whose cells are elsewhere: a word of some memory, reached by lanes
+new_remote : Net -> String -> (Int, Int, Int, Int) -> Circle
+new_remote (n : Net) name (p, q, a, b) =
+  own n name
+  let h = new_bit n name
+  let turn = new_shared n ("turn " ^ name)
+  let ask = lay n n.kit.ask_text
+  let meet = lay n n.kit.meet_text
+  h.copies <- [(meet 'u', meet 'v', 2), (ask 'u', ask 'v', 2)]
+  h.first_stone <- ask 'i' >> 2
+  turn.way_in <- ask 'i'
+  turn.way_out <- meet 'o'
+  join_ends n (ask 'a') p
+  join_ends n (lay_act n (ask 'b') (Flip h)) q
+  join_ends n a (meet 'a')
+  join_ends n (lay_act n b (Flip h)) (meet 'b')
+  let c = { circle_name = name, hand = h, cells = words 0, faces = 1, taps = array 0 h, turn = turn }
+  n.all_circles <- c :: n.all_circles
+  c
+
+-- Let a ray go on only if a bit is 0; otherwise back to the sky with it.
+unless_spared : Net -> Int -> Maybe Bit -> Int
+unless_spared n ray spare = match spare with
+  | None -> ray
+  | Some b ->
+    let ask = lay n n.kit.ask_text
+    b.copies <- (ask 'u', ask 'v', 2) :: b.copies
+    if b.first_stone < 0 then b.first_stone <- ask 'i' >> 2
+    join_ends n ray (ask 'i')
+    join_ends n (ask 'b') (new_exit n "spared")
+    ask 'a'
+
+-- let a ray from the sky clear one bit and carry its value away
+forget : Net -> Maybe Bit -> Bit -> Unit
+forget (n : Net) spare (b : Bit) =
+  own n ("forget " ^ b.bit_name)
+  let ask = lay n n.kit.ask_text
+  b.copies <- (ask 'u', ask 'v', 2) :: b.copies
+  if b.first_stone < 0 then b.first_stone <- ask 'i' >> 2
+  join_ends n (unless_spared n (new_ray n ("~" ^ b.bit_name)) spare) (ask 'i')
+  join_ends n (ask 'a') (new_exit n (b.bit_name ^ " 0"))
+  join_ends n (lay_act n (ask 'b') (Flip b)) (new_exit n (b.bit_name ^ " 1"))
+
+-- ---------------------------------------------------------------- memory
+
+-- A tree of words. Lane j flips the steering bit at depth j on the present path;
+-- the data lanes lead to the word the path ends at. Returns the ways into and out
+-- of each flipping lane, and the data lanes (p, q, a, b).
+new_tree : Net -> String -> Int -> Int -> (Array (Int, Int), (Int, Int, Int, Int))
+new_tree (n : Net) name depth width =
+  let leaves = ref []
+  let grow d path =
+    if d == depth then
+      own n (str_concat [name, " ", str_int path])
+      let cs = map (\i -> lay n n.kit.cell_text) (range 1 width)
+      chain_up n cs
+      n.rows <- (str_concat [name, " ", str_int path], 1, map (\c -> c 'p' >> 2) cs) :: n.rows
+      leaves := (head cs 'p' >> 2) :: !leaves
+      ([], (head cs 'p', head cs 'q', last cs 'a', last cs 'b'))
+    else
+      own n (str_concat [name, " fork ", str_int d, ".", str_int path])
+      let s = new_bit n (str_concat [name, " fork ", str_int d, ".", str_int path])
+      let own_in = new_joint n
+      let own_out = lay_act n own_in (Flip s)
+      let here = n.owner
+      let (lanes0, (p0, q0, a0, b0)) = grow (d + 1) (2 * path)
+      let (lanes1, (p1, q1, a1, b1)) = grow (d + 1) (2 * path + 1)
+      n.owner <- here
+      let fork i0 i1 =
+        let ask = lay n n.kit.ask_text
+        s.copies <- (ask 'u', ask 'v', 2) :: s.copies
+        if s.first_stone < 0 then s.first_stone <- ask 'i' >> 2
+        join_ends n (ask 'a') i0
+        join_ends n (ask 'b') i1
+        ask 'i'
+      let meet o0 o1 =
+        let m = lay n n.kit.meet_text
+        s.copies <- (m 'u', m 'v', 2) :: s.copies
+        join_ends n o0 (m 'a')
+        join_ends n o1 (m 'b')
+        m 'o'
+      let both ((i0, o0), (i1, o1)) =
+        let i = fork i0 i1
+        (i, meet o0 o1)
+      let lanes = map both (zip lanes0 lanes1)
+      let p = fork p0 p1
+      let q = fork q0 q1
+      let a = meet a0 a1
+      let b = meet b0 b1
+      ((own_in, own_out) :: lanes, (p, q, a, b))
+  let (lanes, data) = grow 0 0
+  (array_of (0, 0) lanes, data)
+
+-- ---------------------------------------------------------------- finishing
+
+-- Give every caller of a shared part its own way through: a tree of gates.
+resolve_shared : Net -> Shared -> Unit
+resolve_shared (n : Net) (s : Shared) =
+  let settle j way_in way_out =
+    vec_set n.joints_in (shared_base - j) way_in
+    vec_set n.joints_out (shared_base - j) way_out
+  let go js way_in way_out = match js with
+    | [] -> ()
+    | [j] -> settle j way_in way_out
+    | _ ->
+      let g = lay n n.kit.gate_text
+      join_ends n (g 'q') way_in
+      join_ends n way_out (g 'r')
+      let h = length js / 2
+      go (take h js) (g 'a') (g 'b')
+      go (drop h js) (g 'c') (g 'd')
+  go s.callers s.way_in s.way_out
+
+-- connect the copies of a bit one after another
+resolve_bit : Net -> Bit -> Unit
+resolve_bit (n : Net) (b : Bit) =
+  if b.copies == [] then
+    let t = lay n n.kit.turn_text
+    b.copies <- [(t 'u', t 'v', 1)]
+    b.first_stone <- t 'u' >> 2
+  let go cs = match cs with
+    | (_, v, _) :: ((u, _, _) :: _ as r) ->
+      join_ends n v u
+      go r
+    | _ -> ()
+  go b.copies
+  let (u, _, _) = head b.copies
+  let (_, v, _) = last b.copies
+  b.turn_all.way_in <- u
+  b.turn_all.way_out <- v
+
+-- A finished circuit: for each way out the way in it leads to. `lean` holds the
+-- states of the stones.
+type Works = { net : Net, leads : Array Int, lean : Array Int, ray_to : Array Int }
+
+-- Where light that arrives at code c really goes. A joint that became a call goes
+-- to the shared part; any other joint is only a point on a wire.
+target : Net -> Int -> Int
+target (n : Net) c =
+  if c > shared_base then c
+  else
+    let k = shared_base - c
+    let i = vec_get n.joints_in k
+    target n (if i == unset then vec_get n.joints_to k else i)
+
+-- the real way out from which light leaves joint c
+source : Net -> Int -> Int
+source (n : Net) c = if c > shared_base then c else source n (vec_get n.joints_out (shared_base - c))
+
+-- The law is a bijection, so no way in and no exit may be led to from two places.
+check_one_way : Array Int -> Array Int -> Int -> Unit
+check_one_way leads ray_to exits =
+  let led = words (len leads + exits)
+  let lead_to c = if c != nowhere then
+      let i = if c >= 0 then c else len leads - 1 - c
+      if led.[i] != 0 then fail ("two ways lead to one place: " ^ str_int c)
+      led.[i] <- 1
+  for i = 0 to len leads - 1 do lead_to leads.[i]
+  for i = 0 to len ray_to - 1 do lead_to ray_to.[i]
+
+finish : Net -> Works
+finish (n : Net) =
+  own n "gates"
+  iter (resolve_bit n) n.all_bits
+  iter (resolve_shared n) n.all_shared
+  -- what follows a call starts where the shared part is left
+  for k = 0 to n.joints_to.count - 1 do
+    let o = vec_get n.joints_out k
+    let t = vec_get n.joints_to k
+    if o != unset && t != nowhere then join_ends n (source n o) t
+  let leads = words n.wires.count
+  for i = 0 to n.wires.count - 1 do leads.[i] <- target n (vec_get n.wires i)
+  let ray_to = words n.rays.count
+  for i = 0 to n.rays.count - 1 do ray_to.[i] <- target n (vec_get n.rays i)
+  check_one_way leads ray_to n.exits.count
+  { net = n, leads = leads, lean = words n.size_of_net, ray_to = ray_to }
+
+-- Where light comes from: for each way in, and after those for each exit, the way out or the
+-- ray that leads there. These are the roads for light that is sent back.
+roads_back : Works -> Array Int
+roads_back (w : Works) =
+  let n = len w.leads
+  let back = words (n + w.net.exits.count)
+  for i = 0 to len back - 1 do back.[i] <- nowhere
+  let road from to_ = if to_ != nowhere then back.[if to_ >= 0 then to_ else n - 1 - to_] <- from
+  for i = 0 to n - 1 do road i w.leads.[i]
+  for k = 0 to len w.ray_to - 1 do road (0 - 1 - k) w.ray_to.[k]
+  back
+
+-- ---------------------------------------------------------------- light
+
+-- The law. A stone that leans one way or the other (s is 0 or 1) sends light that strikes it by
+-- side x out by this side: 0 west, 1 north, 2 east, 3 south. Then it leans the other way.
+-- All light here goes by this line, on the small grounds and in the great circle; and whatever is
+-- proved about light is proved of this line (see `turn_defs` in Certainty).
+the_law s x = (x + 1 + s + s) .&. 3
+
+-- the way out by which light leaves that came in at x, if the stone there leans so
+way_out x s = (x .&. (0 - 4)) + (the_law s (x .&. 3) .&. 3)
+
+-- What does it take to undo what light has done? Under the law this world was made with it is
+-- enough to send it back: a stone that was struck has changed its mind since, and so it turns the
+-- light to where it came from. Under others all stones have to be turned over as well, before and
+-- after. 0: it is enough to send light back; 1: the stones have to be turned over too; -1: there
+-- is no such way.
+way_home : Int
+way_home = way_home_under the_law
+
+way_home_under : (Int -> Int -> Int) -> Int
+way_home_under law =
+  let always f = every (\s -> every (f s) (range 0 3)) [0, 1]
+  if always (\s x -> law (1 - s) (law s x .&. 3) .&. 3 == x) then 0
+  else if always (\s x -> law s (law s x .&. 3) .&. 3 == x) then 1
+  else 0 - 1
+
+-- The way in by which light had come that left by way out y, if the stone there leans s since then:
+-- the same law, for a stone that was turned over if that has to be.
+way_back y s = way_out y (if way_home == 1 then 1 - s else s)
+
+-- where light goes that leaves a stone so many sides further on than it came
+ways_on = ["back where it came from", "to the left", "straight on", "to the right"]
+
+-- what a stone that leans so does with the next light that strikes it, in words
+sends_words : Int -> String
+sends_words s =
+  let further = map (\x -> (the_law s x - x) .&. 3) (range 0 3)
+  if every (\k -> k == head further) further then nth ways_on (head further) else "here or there, as it comes"
+
+-- how a stone stands that leans so, and what that means
+leaning_words : Int -> String
+leaning_words s = str_concat [if s == 1 then "leans sunwise: it holds 1" else "leans widdershins: it holds 0", ", and sends the next light ", sends_words s]
+
+-- so often light may strike a stone before it is taken to go round for ever
+most_strikes = 100000000
+
+-- Let a photon walk from way in x until it leaves the circuit; returns the code of
+-- where it left. `strikes` counts in the cell at `count`.
+walk : Int -> Int -> Int -> Int -> Int
+walk x leads lean count =
+  let go x n = if x < 0 then
+      poke count (peek count + n)
+      x
+    else
+      let cell = lean + (x >> 2)
+      let s = peek cell
+      poke cell (1 - s)
+      if n == most_strikes then fail "light goes round for ever"
+      go (peek (leads + way_out x s)) (n + 1)
+  go x 0
+
+-- the same, also counting the strikes on each stone in the block at `heat`
+walk_warm : Int -> Int -> Int -> Int -> Int -> Int
+walk_warm x leads lean count heat =
+  let go x n = if x < 0 then
+      poke count (peek count + n)
+      x
+    else
+      let cell = lean + (x >> 2)
+      let s = peek cell
+      poke cell (1 - s)
+      poke (heat + (x >> 2)) (peek (heat + (x >> 2)) + 1)
+      if n == most_strikes then fail "light goes round for ever"
+      go (peek (leads + way_out x s)) (n + 1)
+  go x 0
+
+-- the value of a bit, read from its first copy
+bit_value : Works -> Bit -> Int
+bit_value (w : Works) (b : Bit) = w.lean.[b.first_stone]
+
+-- the value of a register at rest: the hand is bit 0, the last cell bit 1
+circle_value : Works -> Circle -> Int
+circle_value (w : Works) (c : Circle) =
+  let k = len c.cells
+  let go i v = if i == k then v else go (i + 1) (v .|. (w.lean.[c.cells.[i]] << (k - i)))
+  go 0 (bit_value w c.hand)
+
+-- set a bit in all its copies
+set_bit : Works -> Bit -> Int -> Unit
+set_bit (w : Works) (b : Bit) v = iter (\(u, _, stones) -> for i = 0 to stones - 1 do w.lean.[(u >> 2) + i] <- v) b.copies
+
+-- let every stone lean the other way
+turn_over : Works -> Unit
+turn_over (w : Works) = for i = 0 to len w.lean - 1 do w.lean.[i] <- 1 - w.lean.[i]
+
+-- set a register: cells, hand and taps
+set_circle : Works -> Circle -> Int -> Unit
+set_circle (w : Works) (c : Circle) v =
+  let k = len c.cells
+  set_bit w c.hand (v .&. 1)
+  for i = 0 to k - 1 do
+    let bit = (v >>> (k - i)) .&. 1
+    for f = 0 to c.faces - 1 do w.lean.[c.cells.[i] + f] <- bit
+    if not (same c.taps.[k - i] c.hand) then set_bit w c.taps.[k - i] bit

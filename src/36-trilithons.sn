@@ -1,0 +1,307 @@
+-- Trilithons: the theorems, standing on the plain.
+--
+-- Why a point of the screen is gold has an answer that is a story: this happened because
+-- that had happened. Why reversing a list twice gives the list has another kind of
+-- answer, without any time in it: it follows, from something that follows from
+-- something else. Here such answers can be walked, down to the axioms. A theorem is
+-- proved again when one asks, this time with every step of the kernel written down.
+
+-- what each rule of the kernel comes to, in words
+rule_words : String -> String
+rule_words r = match assoc r [
+    ("truth", "This is an axiom: T is true."),
+    ("eta", "This is an axiom: a function is determined by its values."),
+    ("refl", "Everything is equal to itself."),
+    ("trans", "What equals the same thing is equal."),
+    ("combine", "Equal functions give equal results for equal things."),
+    ("abs", "If two results are always equal, the functions are."),
+    ("beta", "A function applied is its body, with the thing put in its place."),
+    ("assume", "What is assumed may be used."),
+    ("equal truth", "What equals a true statement is true."),
+    ("deduct", "Two statements that follow from each other are equal."),
+    ("inst", "What holds of any thing holds of this one."),
+    ("inst type", "What holds for any type holds for this one."),
+    ("induction", "What holds of all that the makers make, holds of everything.")] with
+  | Some w -> w
+  | None -> if starts_with "definition of " r then "This is how the word is meant: a definition." else r
+
+-- ---------------------------------------------------------------- looking into a proof
+
+type Proof = {
+  of_lintel : Lintel,
+  -- the theorem with all its reasons, and how many different steps it took
+  whole : Thm,
+  size_of_proof : Int,
+  -- for each tactic, the goal it was given
+  goals_met : List String,
+  -- where we are: the present step first, then those above it
+  mut path : List Thm,
+  -- for the box with its source (see `paint_code`)
+  code_scene : Scene
+}
+
+the_proof : Ref (Maybe Proof)
+the_proof = ref None
+
+-- prove with reasons
+with_reasons : (Unit -> Thm) -> Thm
+with_reasons f =
+  recording := True
+  let th = try f () with
+    | e ->
+      recording := False
+      raise e
+  recording := False
+  th
+
+-- the number of different steps below a theorem
+count_steps : Thm -> Int
+count_steps th =
+  let seen = itbl ()
+  let go th = if is_none (itbl_get seen (addr th)) then
+      itbl_set seen (addr th) ()
+      match reason th with
+        | Because _ from -> iter go from
+        | Unrecorded -> ()
+  go th
+  seen.iused
+
+-- the goal each tactic finds before it
+goals_along : List Tactic -> Goal -> List String
+goals_along tacs g =
+  let out = ref []
+  let walk tacs g = match tacs with
+    | [] -> []
+    | t :: r ->
+      out := show_goal_briefly g :: !out
+      let (gs, _) = t g
+      fold (\r g -> walk r g) r gs
+  (try ignore (walk tacs g) with
+    | Fail _ -> ())
+  rev !out
+
+show_goal_briefly (Goal given t) = str_concat [if given == [] then "" else str_concat ["given  ", join ",  " (map (\th -> show_term (said th)) given), "   "], "show  ", show_term t]
+
+-- Written down with all its steps, a long proof would not fit into this machine. Of such a one
+-- the kernel only counted the steps when it was made; what can be walked then is which theorems
+-- it stands on (see Avenue).
+most_steps_written = 40000
+
+is_long (l : Lintel) = l.lintel_steps > most_steps_written
+
+open_proof : Lintel -> Unit
+open_proof (l : Lintel) =
+  -- (What it rests on may have fallen since it was proved. Then it stands all the same, but the
+  -- proof as it is written now cannot be shown.)
+  let anew () = if is_long l || not (still_stands l) then None else try Some (with_reasons (\() -> prove l.lintel_says l.lintel_tactics)) with
+    | Fail _ -> None
+  let (th, size) = match anew () with
+    | Some th -> (th, count_steps th)
+    | None -> (l.lintel_thm, l.lintel_steps)
+  let goals = if is_long l || starts_with resting_words l.lintel_fell then [] else (try goals_along l.lintel_tactics (Goal [] (statement l.lintel_says)) with
+    | Fail _ -> [])
+  the_proof := Some { of_lintel = l, whole = th, size_of_proof = size, goals_met = goals, path = [th], code_scene = { no_scene with tint = 0 } }
+  curtain := Some paint_proof
+  keep_moving 100
+
+-- how the reason begins if a theorem has fallen because another has
+resting_words = "Its proof rests on "
+
+close_proof () =
+  the_proof := None
+  curtain := None
+
+-- A theorem used here without its reasons: one with a stone of its own, or a fact about
+-- truth that can be proved again on the spot.
+lintel_saying : Thm -> Maybe Lintel
+lintel_saying th = find (\(l : Lintel) -> same_term (said l.lintel_thm) (said th)) !lintels
+
+prove_again : Thm -> Thm
+prove_again th =
+  let only_truth = every (\v -> type_of v == bool_ty) (frees (said th) [])
+  if not only_truth then th
+  else try with_reasons (\() -> truth_table (said th)) with
+    | _ -> th
+
+visit_step : Proof -> Thm -> Unit
+visit_step (p : Proof) th = match reason th with
+  | Because _ _ -> p.path <- th :: p.path
+  | Unrecorded -> (match lintel_saying th with
+    | Some l -> open_proof l
+    | None -> p.path <- prove_again th :: p.path)
+
+-- ---------------------------------------------------------------- the panel
+
+paint_proof : Unit -> Unit
+paint_proof () = match !the_proof with
+  | None -> curtain := None
+  | Some p ->
+    rect 0 0 (screen_w ()) (screen_h ()) (rgb 17 20 26) 256
+    on_glass (\() -> paint_proof_panel p)
+    if struck k_escape || struck k_back then (match p.path with
+      | _ :: (_ :: _ as r) -> p.path <- r
+      | _ -> close_proof ())
+
+paint_proof_panel : Proof -> Unit
+paint_proof_panel (p : Proof) =
+  let l = p.of_lintel
+  let w = px (screen_w ())
+  let h = py (screen_h ())
+  let wide = w > u 1000
+  let left = u 28
+  let right = if wide then w * 46 / 100 else w - u 28
+  -- the theorem, and how it is proved in the source
+  write l.lintel_name left (u 44) (u 26) 110 (if still_stands l then gold else rust)
+  if button "leave" (w - u 80) (u 22) then close_proof ()
+  let (ps, last) = set_story (if still_stands l then [("⊢", 1), (show_term (said p.whole), 0)] else [("to show:", 4), (l.lintel_says, 0)]) left right (u 84)
+  ignore (paint_pieces (rev ps) 0 0)
+  let mut y = last + u 22
+  (match get_global l.lintel_name with
+    | Some (g : Global) -> y <- y + paint_code p.code_scene g left y (right - left)
+    | None -> ())
+  if p.goals_met != [] then write "what each tactic found to do" left (y + u 12) (u 12) 120 faint
+  y <- y + u 22
+  iteri (\i s ->
+    let (ps, last) = set_story [(str_int (i + 1) ^ ".", 1), (s, 0)] left right (y + u 12)
+    if last < h - u 30 || not wide then
+      ignore (paint_pieces (rev ps) 0 0)
+      y <- last + u 10) (take 9 p.goals_met)
+  -- what it stands on, and what stands on it
+  let k = menhir_of l.lintel_name
+  let others words ks top x edge most = if ks == [] then top
+    else
+      let shown = take most ks
+      let links = concat_map (\j -> [Word (!menhirs).[j].says_it.lintel_name 3 ("menhir:" ^ str_int j) True]) shown
+      let more = if length ks > most then [Word (str_concat ["and ", str_int (length ks - most), " more"]) 4 "" True] else []
+      write words x (top + u 12) (u 12) 120 faint
+      let (ps, last) = set_words (links ++ more) x edge (top + u 34) (u 14) (u 21) bone []
+      ignore (paint_pieces (rev ps) 0 0)
+      last + u 16
+  if k >= 0 && not (is_long l) && wide then
+    let m = (!menhirs).[k]
+    if y < h - u 120 then y <- others "it stands on" m.rests_on y left right 14
+    if y < h - u 80 then y <- others "and carries" m.carries y left right 14
+  -- the walk down to the axioms
+  let x = if wide then right + u 40 else left
+  let edge = w - u 28
+  let mut y = if wide then u 84 else y + u 30
+  if wide then box (right + u 20) (u 70) (right + u 21) (h - u 20) panel_edge 256
+  if still_stands l then write (str_concat ["down to the axioms: ", with_commas p.size_of_proof, " steps of the kernel", if is_long l then ", too many to be written down" else ""]) x (y - u 30) (u 13) 100 faint
+  match p.path with
+    | [] -> ()
+    | _ when not (still_stands l) -> paint_why_fallen l x edge y
+    | _ when is_long l ->
+      let m = (!menhirs).[max 0 k]
+      y <- others "it stands on these; click one to go on" m.rests_on (y + u 4) x edge 70
+      y <- others "and carries these" m.carries (y + u 12) x edge 40
+    | th :: above ->
+      if above != [] && button "back" x y then p.path <- above
+      if above != [] then write (str_concat [str_int (length above), if length above == 1 then " step down" else " steps down"]) (x + u 60) (y + u 16) (u 13) 100 faint
+      y <- y + u 50
+      let (ps, last) = set_story ((if assumed th == [] then [] else [("assuming", 0), (join " and " (map show_term (assumed th)) ^ ":", 2)]) ++ [("⊢", 1), (show_term (said th), 0)]) x edge y
+      ignore (paint_pieces (rev (take 400 ps)) 0 0)
+      y <- last + u 26
+      match reason th with
+        | Unrecorded when above == [] -> write "It was proved before what it rests on was changed, and still says the same. So it stands." x (y + u 8) (u 15) 100 sky
+        | Unrecorded -> write "This is a fact from the chapter on logic, proved there by cases." x (y + u 8) (u 15) 100 sky
+        | Because r from ->
+          write (rule_words r) x (y + u 8) (u 15) 100 sky
+          y <- y + u 34
+          if from != [] then write (if length from == 1 then "it follows from" else "it follows from these") x (y + u 4) (u 12) 120 faint
+          y <- y + u 16
+          iter (\(q : Thm) -> if y < h - u 40 then
+              let known = match reason q with
+                | Because _ _ -> False
+                | Unrecorded -> not (is_none (lintel_saying q))
+              let words = (if known then [("theorem", 1)] else []) ++ (if assumed q == [] then [] else [("assuming", 0), (one_line (join " and " (map show_term (assumed q))) 80 ^ ":", 2)]) ++ [("⊢", 1), (one_line (show_term (said q)) 300, 0)]
+              let (ps, last) = set_story words (x + u 12) edge (y + u 22)
+              let here = over x y edge (last + u 12)
+              rounded x y edge (last + u 12) (u 6) (if here then rgb 44 52 66 else rgb 26 31 40) 256
+              ignore (paint_pieces (rev ps) 0 0)
+              if click_in x y edge (last + u 12) then visit_step p q
+              y <- last + u 22) (take 8 from)
+
+-- what there is to say of a theorem that does not stand any more
+paint_why_fallen : Lintel -> Int -> Int -> Int -> Unit
+paint_why_fallen (l : Lintel) x edge y =
+  write "This stone has fallen." x (y + u 8) (u 22) 110 rust
+  let words = if starts_with resting_words l.lintel_fell then read_words l.lintel_fell else map (\w -> Word w 0 "" True) (filter (\w -> w != "") (split_at_spaces ("Something it speaks of was changed, and its proof does not go through any more:  " ^ one_line l.lintel_fell 900)))
+  let (ps, last) = set_words words x edge (y + u 46) (u 16) (u 24) bone []
+  ignore (paint_pieces (rev ps) 0 0)
+  let y = last + u 40
+  let (ps, last) = set_story [("What was proved before is as true as ever; but it speaks of what the words meant then:", 4), ("⊢", 1), (show_term (said l.lintel_thm), 2)] x edge y
+  ignore (paint_pieces (rev ps) 0 0)
+  let (ps, last) = set_story [("If what was changed is set right, this stone stands again. And if it is right as it is, perhaps it only needs another proof: go to its source and write one.", 4)] x edge (last + u 40)
+  ignore (paint_pieces (rev ps) 0 0)
+  if button "go to its source" x (last + u 18) then
+    close_proof ()
+    fly_to_stone l.lintel_name
+
+-- ---------------------------------------------------------------- the stones themselves
+
+stone_dark = rgb 40 45 52
+stone_light = rgb 58 64 73
+stone_fallen = rgb 74 52 46
+
+lintel_width = 1000
+
+-- one theorem: two uprights and what lies on them
+paint_trilithon : Lintel -> Int -> Int -> Unit
+paint_trilithon (l : Lintel) x y =
+  let w = u lintel_width
+  let stands = still_stands l
+  let s = lintel_words l
+  let room = w - u 60
+  let natural = text_width s (u 34)
+  let size = if natural > room then u 34 * (room >> 8) / (natural >> 8) else u 34
+  let here = over x y (x + w) (y + u 240)
+  box (x + u 70) (y + u 88) (x + u 190) (y + u 236) stone_dark 256
+  box (x + w - u 190) (y + u 88) (x + w - u 70) (y + u 236) stone_dark 256
+  -- what has fallen lies on the ground
+  let top = if stands then y else y + u 148
+  rounded x top (x + w) (top + u 92) (u 8) (if here then rgb 74 80 88 else if stands then stone_light else stone_fallen) 256
+  write s (x + (w - text_width s size) / 2) (top + u 46 + size / 3) size 100 bone
+  let name_y = if stands then y + u 140 else y + u 60
+  write_centred l.lintel_name (x + w / 2) name_y (u 24) 100 (if stands then gold else rust)
+  if here then write_centred (if stands then "why is it always so?" else "why has it fallen?") (x + w / 2) (name_y + u 40) (u 18) 100 faint
+  if click_in x y (x + w) (y + u 240) then open_proof l
+
+shelves : List (String, String, List String)
+shelves = [
+  ("Light and stones", "About the law, the elements the mechanism is laid from, and the adder.", ["law_runs_back", "nothing_is_lost", "turn_flips", "cell_exchanges", "ask_asks", "ask_flips", "meet_meets", "meet_flips", "gate_returns_one", "gate_returns_other", "column_leaves_trace", "column_adds", "stones_add"]),
+  ("Programs", "About functions of this world, as they stand in its source.", ["rev_rev", "append_nil", "append_assoc", "length_append", "rev_onto_is", "rev_nil", "rev_cons", "rev_append", "map_append", "map_map", "map_rev", "length_map", "every_not_exists", "filter_every", "fold_append"]),
+  ("Numbers", "A number is nothing, or the next after a number.", ["add_zero", "add_suc", "add_comm", "add_assoc", "add_left", "mul_zero", "mul_suc", "mul_comm", "mul_over_add", "add_over_mul", "mul_assoc"])]
+
+-- the theorems as a thing with its corner at x, y
+trilithons : Int -> Int -> Thing
+trilithons x y =
+  let column = lintel_width + 160
+  let row = 320
+  let placed = concat (mapi (\c (_, _, names) -> filter_map id (mapi (\r n -> match find (\(l : Lintel) -> str_eq l.lintel_name n) !lintels with
+    | Some l -> Some (l, u (c * column), u (r * row + 260))
+    | None -> None) names)) shelves)
+  let paint (t : Thing) =
+    iteri (\c (title, words, _) ->
+      write title (t.tx + u (c * column)) (t.ty + u 80) (u 90) 110 gold
+      write words (t.tx + u (c * column)) (t.ty + u 150) (u 30) 100 bone) shelves
+    let show (l, dx, dy) = if visible (t.tx + dx) (t.ty + dy) (t.tx + dx + u lintel_width) (t.ty + dy + u 240) then paint_trilithon l (t.tx + dx) (t.ty + dy)
+    iter show placed
+    -- those that were proved by hand since then
+    let yours = filter (\(l : Lintel) -> l.lintel_born == 0) !lintels
+    if yours != [] then
+      t.tw <- u (4 * column)
+      write "Yours" (t.tx + u (3 * column)) (t.ty + u 80) (u 90) 110 gold
+      write "What was proved by hand since this world began." (t.tx + u (3 * column)) (t.ty + u 150) (u 30) 100 bone
+      iteri (\i l -> show (l, u ((3 + i / 15) * column), u (i % 15 * row + 260))) yours
+  { label = "trilithons", tx = u x, ty = u y, tw = u (3 * column), th = u (15 * row + 260), paint = paint }
+
+set_up_trilithons : Int -> Int -> Unit
+set_up_trilithons x y =
+  let t = trilithons x y
+  place t
+  let fly n = match find (\(l : Lintel) -> str_eq l.lintel_name n) !lintels with
+    | Some l -> open_proof l
+    | None -> ()
+  link_kinds := { kind_name = "theorem", go_there = fly, about = \n -> (match find (\(l : Lintel) -> str_eq l.lintel_name n) !lintels with
+    | Some (l : Lintel) -> str_concat [n, if still_stands l then "\n" else ", which has fallen\n", in_lines ((if still_stands l then "⊢ " else "") ^ lintel_words l) 96 9]
+    | None -> "") } :: !link_kinds

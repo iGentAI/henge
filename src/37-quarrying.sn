@@ -1,0 +1,192 @@
+-- Quarrying: finding elements.
+--
+-- The great circle is made of six kinds of elements, each of one or two stones (see Circuits).
+-- Nobody thought them out. They were found by going through all networks there are, the smallest
+-- first. Here that can be done again, for the law of this world and for others.
+--
+-- A wish says what light should do.  i 0 > a 0  means: light that comes in by i when the stones
+-- hold 0 leaves by a, and then they hold 0. How the stones lean when they hold 0 or 1 is for the
+-- search to find; but it must not be the same. What is written with a capital only has to be
+-- the same wherever it is mentioned.
+
+type Wish = { wish_for : String, wish_words : String, wish_text : String, used_as : String }
+
+wishes : List Wish
+wishes = [
+  { wish_for = "flip", wish_words = "turn a bit round", wish_text = "u 0 > v 1, u 1 > v 0", used_as = "element_turn" },
+  { wish_for = "keep", wish_words = "give what is kept and keep what comes", wish_text = "p 0 > a 0, p 1 > b 0, q 0 > a 1, q 1 > b 1", used_as = "element_cell" },
+  { wish_for = "ask", wish_words = "ask a bit, or turn it round", wish_text = "i 0 > a 0, i 1 > b 1, u 0 > v 1, u 1 > v 0", used_as = "element_ask" },
+  { wish_for = "meet", wish_words = "let two ways meet that a bit has parted", wish_text = "a 0 > o 0, b 1 > o 1, u 0 > v 1, u 1 > v 0", used_as = "element_meet" },
+  { wish_for = "share", wish_words = "share a road, and find back", wish_text = "a I > q A, r A > b I, c I > q C, r C > d I", used_as = "element_gate" },
+  { wish_for = "keep for two", wish_words = "keep a bit for two trains of light", wish_text = "p 0 > a 0, p 1 > b 0, q 0 > a 1, q 1 > b 1, r 0 > c 0, r 1 > d 0, s 0 > c 1, s 1 > d 1", used_as = "element_two_faced" }]
+
+-- A search under way. A deed is one line of the wish: a way in, what the stones hold, a way out,
+-- and what they hold then, as four numbers. Roads are only laid when light comes to a way out
+-- that has none: so nothing is tried twice that light would not tell apart.
+type Hunt = {
+  deeds : Array Int,
+  in_letters : Array Int,
+  out_letters : Array Int,
+  -- of each state whether it is told from the others, and how the stones lean then, or -1
+  lasting : Array Bool,
+  leans : Array Int,
+  -- by which side light leaves: for each side when a stone holds 0, and then when it holds 1
+  turned_to : Array Int,
+  -- does the law treat all sides alike?
+  alike : Bool,
+  stones_allowed : Int,
+  -- for each way out of a stone the way in that it leads to; -1 if that is open; and -2 - k if
+  -- it is the way out number k of the whole
+  road_from : Array Int,
+  has_road : Array Bool,
+  comes_in_at : Array Int,
+  goes_out_at : Array Int,
+  mut stones_met : Int,
+  mut cases_seen : Int,
+  mut hit_it : Bool
+}
+
+-- what stands in a wish: its deeds as numbers, the letters of the ways in and out, and the states
+read_wish : String -> (List Int, List Int, List Int, List Int)
+read_wish text =
+  let ins = ref []
+  let outs = ref []
+  let states = ref []
+  let number c known =
+    if not (mem_int c !known) then known := !known ++ [c]
+    let go xs i = match xs with
+      | x :: r -> if x == c then i else go r (i + 1)
+      | [] -> 0 - 1
+    go !known 0
+  let letter w = str_at w 0
+  let deed line = match filter (\w -> w != "") (split_at_spaces line) with
+    | [p, s, _, q, t] ->
+      let a = number (letter p) ins
+      let b = number (letter s) states
+      let c = number (letter q) outs
+      [a, b, c, number (letter t) states]
+    | _ -> fail "a wish is something like  i 0 > a 0, i 1 > b 1"
+  let go i =
+    let e = str_index text ',' i
+    let d = deed (str_sub text i (e - i))
+    d :: (if e >= str_len text then [] else go (e + 1))
+  let all = concat (go 0)
+  (all, !ins, !outs, !states)
+
+-- would this state be like another that has to be told from it?
+clashes : Hunt -> Int -> Int -> Bool
+clashes (h : Hunt) state lean =
+  let like i = i != state && h.lasting.[i] && h.leans.[i] == lean
+  let go i = i < len h.leans && (like i || go (i + 1))
+  h.lasting.[state] && go 0
+
+-- With each way in to which no road leads yet. A stone that light has not met so far is as good
+-- as any other; and if the law treats all sides alike, its west is as good as any other side.
+each_free : Hunt -> (Int -> Unit) -> Unit
+each_free (h : Hunt) f =
+  let n = h.stones_met
+  let last = 4 * min (n + 1) h.stones_allowed - 1
+  let go x = if not h.hit_it && x <= last then
+      if not h.has_road.[x] && not (h.alike && x >> 2 == n && x .&. 3 != 0) then
+        h.has_road.[x] <- True
+        if x >> 2 == n then h.stones_met <- n + 1
+        f x
+        if not h.hit_it then
+          h.has_road.[x] <- False
+          h.stones_met <- n
+      go (x + 1)
+  go 0
+
+-- All deeds from number i on, with at most so many strikes.
+do_deeds : Hunt -> Int -> Int -> Unit
+do_deeds (h : Hunt) i strikes =
+  if 4 * i == len h.deeds then h.hit_it <- True
+  else
+    let from = h.deeds.[4 * i]
+    let state = h.deeds.[4 * i + 1]
+    if h.leans.[state] < 0 then
+      let go lean = if not h.hit_it && lean < 1 << h.stones_allowed then
+          if not (clashes h state lean) then
+            h.leans.[state] <- lean
+            do_deeds h i strikes
+          go (lean + 1)
+      go 0
+      if not h.hit_it then h.leans.[state] <- 0 - 1
+    else if h.comes_in_at.[from] >= 0 then light_strikes h i h.comes_in_at.[from] h.leans.[state] strikes
+    else each_free h (\x ->
+      h.comes_in_at.[from] <- x
+      light_strikes h i x h.leans.[state] strikes
+      if not h.hit_it then h.comes_in_at.[from] <- 0 - 1)
+
+-- Deed i: light is about to strike a stone at way in x; `lean`: how the stones lean, a bit each.
+light_strikes : Hunt -> Int -> Int -> Int -> Int -> Unit
+light_strikes (h : Hunt) i x lean strikes = if strikes > 0 && not h.hit_it then
+    h.cases_seen <- h.cases_seen + 1
+    -- (it can be done in the background: see `spend` in Plain)
+    if h.cases_seen .&. 63 == 0 then
+      cases_so_far := !cases_so_far + 64
+      spend 2000
+    let stone = x >> 2
+    let out = (x .&. (0 - 4)) + h.turned_to.[((lean >> stone) .&. 1) * 4 + (x .&. 3)]
+    let lean = lean .^. (1 << stone)
+    let way = h.deeds.[4 * i + 2]
+    let state = h.deeds.[4 * i + 3]
+    let held = h.leans.[state]
+    let may_hold = held == lean || (held < 0 && not (clashes h state lean))
+    let goal = h.road_from.[out]
+    -- the deed is done; go on with the next
+    let done () =
+      h.leans.[state] <- lean
+      do_deeds h (i + 1) (strikes - 1)
+      if not h.hit_it then h.leans.[state] <- held
+    if goal >= 0 then light_strikes h i goal lean (strikes - 1)
+    else if goal < 0 - 1 then (if goal == 0 - 2 - way && may_hold then done ())
+    else
+      if h.goes_out_at.[way] < 0 && may_hold then
+        h.goes_out_at.[way] <- out
+        h.road_from.[out] <- 0 - 2 - way
+        done ()
+        if not h.hit_it then
+          h.goes_out_at.[way] <- 0 - 1
+          h.road_from.[out] <- 0 - 1
+      each_free h (\next ->
+        h.road_from.[out] <- next
+        light_strikes h i next lean (strikes - 1)
+        if not h.hit_it then h.road_from.[out] <- 0 - 1)
+
+side_letters = "WNES"
+
+-- how many cases were gone through since this world began
+cases_so_far = ref 0
+
+-- what was found, as elements are written (see Circuits)
+as_element : Hunt -> String
+as_element (h : Hunt) =
+  let port x = chr ('0' + (x >> 2)) ^ chr (str_at side_letters (x .&. 3))
+  let ins = mapi (\i c -> str_concat [chr c, "=", port h.comes_in_at.[i]]) (array_list h.in_letters)
+  let road i =
+    let r = h.road_from.[i]
+    if r == 0 - 1 then None else Some (str_concat [port i, ">", if r >= 0 then port r else chr h.out_letters.[0 - 2 - r]])
+  join " " (ins ++ filter_map road (range 0 (len h.road_from - 1)))
+
+-- What came of a search: the element, how many stones it has (0: there is none), how many cases
+-- were gone through, and for each state (by its letter) how the stones lean then, a bit each.
+type Quarried = { stone_text : String, stone_count : Int, cases_gone : Int, held_as : List (Int, Int) }
+
+-- Find the smallest network that fulfils a wish under a law (which side light leaves by, given
+-- how the stone leans and where light comes in), and of the smallest the quickest.
+quarry : (Int -> Int -> Int) -> String -> Int -> Int -> Quarried
+quarry law text most_stones most_strikes =
+  let (deeds, ins, outs, states) = read_wish text
+  let table = array_of 0 (concat_map (\s -> map (\x -> law s x .&. 3) (range 0 3)) [0, 1])
+  let alike = every (\i -> table.[(i .&. 4) + ((i + 1) .&. 3)] == (table.[i] + 1) .&. 3) (range 0 7)
+  let count = length deeds / 4
+  let go stones strikes seen =
+    if stones > most_stones then { stone_text = "", stone_count = 0, cases_gone = seen, held_as = [] }
+    else if strikes > most_strikes || 4 * stones < max (length ins) (length outs) then go (stones + 1) count seen
+    else
+      let h = { deeds = array_of 0 deeds, in_letters = array_of 0 ins, out_letters = array_of 0 outs, lasting = array_of False (map is_digit states), leans = array (length states) (0 - 1), turned_to = table, alike = alike, stones_allowed = stones, road_from = array (4 * stones) (0 - 1), has_road = array (4 * stones) False, comes_in_at = array (length ins) (0 - 1), goes_out_at = array (length outs) (0 - 1), stones_met = 0, cases_seen = 0, hit_it = False }
+      do_deeds h 0 strikes
+      let seen = seen + h.cases_seen
+      if h.hit_it then { stone_text = as_element h, stone_count = stones, cases_gone = seen, held_as = zip states (array_list h.leans) } else go stones (strikes + 1) seen
+  go 1 count 0

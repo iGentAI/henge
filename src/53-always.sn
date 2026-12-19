@@ -1,0 +1,99 @@
+-- Always: the stones carry out every program.
+--
+-- Here the large proof comes to its end. Whatever stands in the memory, whatever the
+-- registers hold, whatever scraps lie about: the light that goes through the henge day by day
+-- does what the instruction set says, instruction after instruction, as long as none says to
+-- halt; and if one does, light leaves by a way of its own.
+
+-- ---------------------------------------------------------------- halting
+
+-- From 22 on every operation means to halt.
+halts_def =
+  and_defs
+  or_defs
+  first_defs
+  rest_defs
+  equation_of (name_for "halts" (term_of "λop. first op ∧ (first (rest op) ∨ first (rest (rest op)) ∧ first (rest (rest (rest op))))")) 1
+
+-- the ways out by which light says so
+halt_ways : List Int
+halt_ways = filter_map id (mapi (\i name -> if str_eq name "halt" then Some i else None) (vec_list the_plan.works.net.exits))
+
+halt_way_def =
+  or_defs
+  num_shape
+  equation_of (name_for "halt_way" (term_of (str_concat ["λe. ", join " ∨ " (map (\i -> str_concat ["e = ", str_int i]) halt_ways)]))) 1
+
+-- A day on which the highest bits of the instruction are these: two ways lead to a halt.
+halt_day : List Bool -> (Int, Term, Thm)
+halt_day op =
+  let bit k b = str_concat [if b then "" else "¬", "place ", str_int (31 - k), " i"]
+  let facts = map (\s -> assume (read_statement day_names s)) (morning ++ mapi bit op)
+  to_the_end (reading ()) (simplify (laws (facts ++ day_laws))) the_plan.works.ray_to.[0 - 1 - the_plan.heel] the_state
+
+its_halt : Tactic
+its_halt (Goal given t as g) =
+  let holds k = exists (\th -> same_term (said th) (read_statement day_names (str_concat ["place ", str_int k, " i"]))) given
+  if not (holds 31 && (holds 30 || holds 29 && holds 28)) then impossible (halts_def :: bit_laws_of_set) g
+  else
+    let (e, v, th) = halt_day (if holds 30 then [True, True] else [True, False, True, True])
+    match spread v with
+      | (_, [c, f, _, _]) -> and_then (known th) (and_then (witness_term (num (0 - 1 - e))) (and_then (witness_term c) (and_then (witness_term f) (using (halt_way_def :: evening_laws))))) g
+      | _ -> fail "its_halt"
+
+-- If the instruction says so, light leaves by such a way. P has gone on, and nothing else has
+-- changed.
+it_halts = theorem "it_halts" "henge w z o ⇒ beyond w z o ⇒ night c f s m p g u ⇒ clean c f ⇒ u (cut 24 0 p) = i ⇒ halts (op_of i) ⇒ (∃e c' f'. halt_way e ∧ turns w z heel (state (stands c f s m) hush) (o e) (state (stands c' f' s m) hush) ∧ night c' f' s m (bumped p T) g u)" [
+  rewrite [heel_def], unpack, given_by [night_def, clean_def], opened,
+  have "length i = 32" [spec_that "∀q. length (u q) = 32" ["cut 24 0 p"], given_each [], using []],
+  for_all_of five_bits its_halt]
+
+-- ---------------------------------------------------------------- every instruction
+
+-- how many days an instruction takes
+days_for_def =
+  if_defs
+  takes_long_def
+  equation_of (name_for "days_for" (term_of "λop. if takes_long op then 33 else 1")) 1
+
+one_or_long =
+  length_defs
+  theorem "one_or_long" "length i = 32 ⇒ ¬halts (op_of i) ⇒ ¬takes_long (op_of i) ⇒ one_day (op_of i)" [
+    unpack, for_all_of five_bits (or_else (closing (using (halts_def :: bit_laws_of_set))) (impossible (halts_def :: bit_laws_of_set)))]
+
+repeated_once = theorem "repeated_once" "repeated 1 d = d" [rewrite (append_nil :: repeated_defs)]
+
+instruction_works = theorem "instruction_works" "henge w z o ⇒ beyond w z o ⇒ night c f s m p g u ⇒ u (cut 24 0 p) = i ⇒ ¬halts (op_of i) ⇒ (∃c' f' m'. shines (repeated (days_for (op_of i)) a_day) w z o (stands c f s m) (stands c' f' s m') ∧ night c' f' s m' (next_p i p g) (next_g i p g u) (next_u i g u))" [
+  unpack, split_on "takes_long (op_of i)",
+  forward [] month_works, opened, witness "c'", witness "f'", witness "m'", using [days_for_def],
+  have "length i = 32" [given_by [night_def], opened, spec_that "∀q. length (u q) = 32" ["cut 24 0 p"], given_each [], using []],
+  forward [] one_or_long, forward [] day_works, opened, witness "c'", witness "f'", witness "m'", using [days_for_def, repeated_once]]
+
+-- ---------------------------------------------------------------- every program
+--
+-- `runs n p g u p' g' u'`: n instructions, one after another, as the instruction set says, lead
+-- from p, g and u to p', g' and u', and none of them says to halt.
+
+runs_defs =
+  and_defs
+  op_of_def
+  cut_defs
+  next_p_def
+  next_g_def
+  next_u_def
+  halts_def
+  num_shape
+  recursive "runs" "Num → (List Bool → ((List Bool → List Bool) → ((List Bool → List Bool) → (List Bool → ((List Bool → List Bool) → ((List Bool → List Bool) → Bool))))))" [
+    "runs 0 p g u p' g' u' = (p = p' ∧ g = g' ∧ u = u')",
+    "runs (Suc n) p g u p' g' u' = (¬halts (op_of (u (cut 24 0 p))) ∧ runs n (next_p (u (cut 24 0 p)) p g) (next_g (u (cut 24 0 p)) p g u) (next_u (u (cut 24 0 p)) g u) p' g' u')"]
+
+repeated_sum = theorem "repeated_sum" "repeated m d ++ repeated n d = repeated (m + n) d" [
+  induction "m", rewrite (concat [repeated_defs, append_defs, add_defs]), using (concat [[append_assoc], repeated_defs, add_defs])]
+
+-- What is always so of this henge: whatever program stands in the memory outside, the light
+-- that goes through it day by day does what the instruction set says.
+henge_runs = theorem "henge_runs" "henge w z o ⇒ beyond w z o ⇒ (∀c f m p g u. night c f s m p g u ⇒ runs n p g u p' g' u' ⇒ (∃k c' f' m'. shines (repeated k a_day) w z o (stands c f s m) (stands c' f' s m') ∧ night c' f' s m' p' g' u'))" [
+  intro, intro, induction "n",
+  rewrite runs_defs, unpack, witness "0", witness "c", witness "f", witness "m", given_each [], using (repeated_defs ++ shine_defs),
+  rewrite runs_defs, unpack, by_law [("i", "u (cut 24 0 p)")] [] instruction_works, opened,
+  further [], opened, forward [] shines_then, given_by [repeated_sum], witness "days_for (op_of (u (cut 24 0 p))) + k", witness "c''", witness "f''", witness "m''", using []]

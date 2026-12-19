@@ -1,0 +1,944 @@
+-- Working: each part of the henge does what its name says.
+--
+-- The reader found what light does in a part, as a chain of small things done to bits. From
+-- that it is shown here what becomes of whole words. So in the end it is the stones, as they
+-- stand on this plain, of which it is proved that they add.
+
+-- ---------------------------------------------------------------- tools
+
+upd_idle = theorem "upd_idle" "f a = x ⇒ upd a x f = f" [unpack, pointwise, crunch [upd_def]]
+
+place_first = theorem "place_first" "place 0 l ⇔ first l" [rewrite place_defs]
+
+place_next = theorem "place_next" "place (Suc i) (x :: l) ⇔ place i l" [rewrite word_laws]
+
+-- what each action does, and what is needed to see it: parts are worked out with these
+-- (places of words of which nothing is known stay what they are)
+action_laws : List Thm
+action_laws = concat [[hand_flips, lone_flips, hand_copied, lone_copied, wheel_turns, compose_def, still_def, upd_idle, stands_def, place_first, place_next, sum_back, sum_back_first], upd_laws, seen_defs, first_defs, rest_defs, append_defs, list_free, length_defs, order_laws, circle_free, flag_free]
+
+zeros_defs =
+  list_shape
+  num_shape
+  recursive "zeros" "Num → List Bool" ["zeros 0 = []", "zeros (Suc n) = F :: zeros n"]
+
+zeros_length = theorem "zeros_length" "length (zeros n) = n" [induction "n", rewrite (zeros_defs ++ length_defs), using (zeros_defs ++ length_defs)]
+
+sum_back_first = tautology "(p ⊕ q) ⊕ p ⇔ q"
+
+-- sizes of lists put together
+size_laws : List Thm
+size_laws = concat [[length_append, length_map, length_rev, zeros_length], length_defs, add_defs, [add_zero, add_suc], num_free]
+
+-- try all values of these before going on
+for_all_of : List String -> Tactic -> Tactic
+for_all_of names tac = foldr (\x t -> and_then (split_on x) t) names tac
+
+-- Most parts do the same at each of 32 places, and then turn the circles on. What becomes of
+-- the words is shown by induction on the list of columns `ps`: `one` are the laws of a single
+-- place, `words` say how what comes out is made.
+rounds : List Thm -> List (List Thm) -> List Tactic
+rounds one words = [
+  induction "ps",
+  rewrite (concat ([iter_defs, map_defs, zeros_defs, length_defs, append_defs, [append_nil]] ++ words)), unpack, using [upd_idle],
+  rewrite (concat ([iter_defs, map_defs, zeros_defs, append_defs, size_laws] ++ words)), unpack,
+  using (concat ([one, [append_assoc], action_laws, size_laws, append_defs]))]
+
+-- From columns to words: `law` at the columns of these two words, which end with the round.
+whole_words : Thm -> String -> String -> List (String, String) -> List String -> List Tactic
+whole_words law a b others rest_of = [
+  unpack,
+  have (str_concat ["map snd (pairs (", a, ") (", b, ")) = ", b]) [using [pairs_right]],
+  recall (("ps", str_concat ["pairs (", a, ") (", b, ")"]) :: others) law,
+  spec_given (0 - 1) rest_of,
+  given_by (concat [[pairs_left, pairs_length, append_nil, upd_def, upd_again], append_defs, size_laws]), given_each size_laws, further size_laws, given_each [],
+  using (concat [[upd_idle], upd_laws, circle_free, flag_free])]
+
+-- ---------------------------------------------------------------- adding
+
+-- one column: the sum stays in A, the carry goes on, and in G2 is left what it was before
+column_works =
+  sum_def
+  carry_def
+  theorem "column_works" "c rA = a :: as ⇒ c rB = b :: bs ⇒ c rG2 = F :: gs ⇒ f fC2 = k ⇒ “add A and B” (stands c f s m) = stands (upd rA (sum a b k :: as) (upd rG2 (k :: gs) c)) (upd fC2 (carry a b k) f) s m" [
+    rewrite [means "add A and B"], unpack, for_all_of ["a", "b", "k"] (using ([either_def, sum_def, carry_def] ++ action_laws))]
+
+-- and on to the next column
+next_works = theorem "next_works" "length (c rA) = 32 ⇒ length (c rB) = 32 ⇒ length (c rG2) = 32 ⇒ “next of A and B” (stands c f s m) = stands (upd rA (rest (c rA) ++ [first (c rA)]) (upd rB (rest (c rB) ++ [first (c rB)]) (upd rG2 (rest (c rG2) ++ [first (c rG2)]) c))) f s m" [
+  rewrite [means "next of A and B"], unpack, using action_laws]
+
+-- two words side by side, as a list of columns
+pairs_defs =
+  pair_shape
+  first_defs
+  rest_defs
+  recursive "pairs" "List Bool → List Bool → List (Bool × Bool)" ["pairs [] b = []", "pairs (x :: xs) b = (x, first b) :: pairs xs (rest b)"]
+
+pairs_left = theorem "pairs_left" "∀b. map fst (pairs a b) = a" [induction "a", rewrite (pairs_defs ++ map_defs), using (concat [pairs_defs, map_defs, fst_defs])]
+
+pairs_right = theorem "pairs_right" "∀b. length b = length a ⇒ map snd (pairs a b) = b" [
+  induction "a",
+  rewrite (concat [pairs_defs, map_defs, length_defs, [length_none]]), unpack, using [],
+  intro, induction "b'", rewrite (pairs_defs ++ size_laws), using (concat [pairs_defs, map_defs, snd_defs, word_laws, size_laws])]
+
+pairs_length = theorem "pairs_length" "∀b. length (pairs a b) = length a" [induction "a", rewrite (pairs_defs ++ length_defs), using (pairs_defs ++ length_defs)]
+
+-- the sums of all columns when k is carried into the first; all the carries; and the last
+sums_defs =
+  list_shape
+  sum_def
+  carry_def
+  fst_defs
+  snd_defs
+  recursive "sums" "List (Bool × Bool) → Bool → List Bool" ["sums [] k = []", "sums (p :: ps) k = sum (fst p) (snd p) k :: sums ps (carry (fst p) (snd p) k)"]
+
+carries_defs =
+  list_shape
+  carry_def
+  fst_defs
+  snd_defs
+  recursive "carries" "List (Bool × Bool) → Bool → List Bool" ["carries [] k = []", "carries (p :: ps) k = k :: carries ps (carry (fst p) (snd p) k)"]
+
+carried_defs =
+  list_shape
+  carry_def
+  fst_defs
+  snd_defs
+  recursive "carried" "List (Bool × Bool) → Bool → Bool" ["carried [] k = k", "carried (p :: ps) k = carried ps (carry (fst p) (snd p) k)"]
+
+sums_length = theorem "sums_length" "∀k. length (sums ps k) = length ps" [induction "ps", rewrite (sums_defs ++ length_defs), using (sums_defs ++ length_defs)]
+
+carries_length = theorem "carries_length" "∀k. length (carries ps k) = length ps" [induction "ps", rewrite (carries_defs ++ length_defs), using (carries_defs ++ length_defs)]
+
+-- so many columns, one after another
+columns_work = theorem "columns_work" "∀c f k ya yb yg. c rA = map fst ps ++ ya ⇒ c rB = map snd ps ++ yb ⇒ c rG2 = zeros (length ps) ++ yg ⇒ f fC2 = k ⇒ length ps + length ya = 32 ⇒ length ps + length yb = 32 ⇒ length ps + length yg = 32 ⇒ iter (length ps) (“next of A and B” ∘ “add A and B”) (stands c f s m) = stands (upd rA (ya ++ sums ps k) (upd rB (yb ++ map snd ps) (upd rG2 (yg ++ carries ps k) c))) (upd fC2 (carried ps k) f) s m" (rounds [column_works, next_works] [sums_defs, carries_defs, carried_defs])
+
+-- The sum of two words and a carry, as a word: what does not fit is lost.
+plus_def =
+  sums_defs
+  pairs_defs
+  equation_of (name_for "plus" (term_of "λa b k. sums (pairs a b) k")) 3
+
+adder_works = theorem "adder_works" "length (c rA) = 32 ⇒ length (c rB) = 32 ⇒ c rG2 = zeros 32 ⇒ “A := A + B” (stands c f s m) = stands (upd rA (plus (c rA) (c rB) (f fC2)) (upd rG2 (carries (pairs (c rA) (c rB)) (f fC2)) c)) (upd fC2 (carried (pairs (c rA) (c rB)) (f fC2)) f) s m"
+  (rewrite [means "A := A + B", plus_def] :: whole_words columns_work "c rA" "c rB" [("s", "s"), ("m", "m")] ["c", "f", "f fC2", "[]", "[]", "[]"])
+
+-- What that is in numbers: with the last carry as one more bit, the sum is the sum.
+sums_count = theorem "sums_count" "∀k. value (sums ps k ++ [carried ps k]) = value (added ps k)" [
+  induction "ps", rewrite (concat [sums_defs, carried_defs, added_defs, append_defs]), using (concat [sums_defs, carried_defs, added_defs, append_defs, value_defs])]
+
+plus_adds = theorem "plus_adds" "length b = length a ⇒ value (plus a b k ++ [carried (pairs a b) k]) = value a + value b + bit k" [
+  unpack, rewrite [plus_def, sums_count, stones_add, pairs_left], using [pairs_right]]
+
+-- ---------------------------------------------------------------- and, or, exclusive or
+
+-- what is done to each place of two words
+by_place_def =
+  map_defs
+  fst_defs
+  snd_defs
+  pairs_defs
+  equation_of (name_for "by_place" (term_of "λg a b. map (λp. g (fst p) (snd p)) (pairs a b)")) 3
+
+-- rounds that leave `new` in A and `trace` in G2
+bitwise_law : String -> String -> String -> Thm -> Thm
+bitwise_law name new trace part =
+  let step = match in_words (right_of part) with
+    | ("iter", [_, f]) -> show_term f
+    | _ -> fail name
+  theorem name (str_concat ["∀c ya yb yg. c rA = map fst ps ++ ya ⇒ c rB = map snd ps ++ yb ⇒ c rG2 = zeros (length ps) ++ yg ⇒ length ps + length ya = 32 ⇒ length ps + length yb = 32 ⇒ length ps + length yg = 32 ⇒ iter (length ps) (", step, ") (stands c f s m) = stands (upd rA (ya ++ map (λp. ", new, ") ps) (upd rB (yb ++ map snd ps) (upd rG2 (yg ++ map (λp. ", trace, ") ps) c))) f s m"]) [
+    induction "ps",
+    rewrite (concat [iter_defs, map_defs, zeros_defs, length_defs, append_defs, [append_nil]]), unpack, using [upd_idle],
+    rewrite (concat [iter_defs, map_defs, zeros_defs, append_defs, size_laws]), unpack,
+    for_all_of ["fst p", "snd p"] (using (concat [[next_works, append_assoc, either_def], action_laws, size_laws, append_defs]))]
+
+and_rounds = bitwise_law "and_rounds" "fst p ∧ snd p" "fst p ∧ ¬snd p" (means "A := A and B")
+
+or_rounds = bitwise_law "or_rounds" "fst p ∨ snd p" "¬fst p ∧ snd p" (means "A := A or B")
+
+xor_rounds = bitwise_law "xor_rounds" "fst p ⊕ snd p" "F" (means "A := A xor B")
+
+-- ---------------------------------------------------------------- P goes on by one
+
+-- a word with k added to it
+bumped_defs =
+  xor_defs
+  and_defs
+  list_shape
+  recursive "bumped" "List Bool → Bool → List Bool" ["bumped [] k = []", "bumped (x :: xs) k = (x ⊕ k) :: bumped xs (x ∧ k)"]
+
+-- what is carried into each place of it, and what is carried out
+bumps_defs =
+  and_defs
+  list_shape
+  recursive "bumps" "List Bool → Bool → List Bool" ["bumps [] k = []", "bumps (x :: xs) k = k :: bumps xs (x ∧ k)"]
+
+bumped_out_defs =
+  and_defs
+  list_shape
+  recursive "bumped_out" "List Bool → Bool → Bool" ["bumped_out [] k = k", "bumped_out (x :: xs) k = bumped_out xs (x ∧ k)"]
+
+bumped_length = theorem "bumped_length" "∀k. length (bumped p k) = length p" [induction "p", rewrite (bumped_defs ++ length_defs), using (bumped_defs ++ length_defs)]
+
+bumps_length = theorem "bumps_length" "∀k. length (bumps p k) = length p" [induction "p", rewrite (bumps_defs ++ length_defs), using (bumps_defs ++ length_defs)]
+
+-- in numbers
+bumped_counts = theorem "bumped_counts" "∀k. value (bumped p k ++ [bumped_out p k]) = value p + bit k" [
+  induction "p", rewrite (concat [bumped_defs, bumped_out_defs, value_defs, append_defs, sum_laws]),
+  intro, using (concat [bumped_defs, bumped_out_defs, value_defs, append_defs]), for_all_of ["b", "k"] (using (bit_defs ++ sum_laws))]
+
+-- the body of a loop, as text, to speak of it
+body_of : Thm -> String
+body_of part =
+  let go t = match in_words t with
+    | ("iter", [_, f]) -> Some (show_term f)
+    | (_, args) -> find_map go args
+  match go (right_of part) with
+    | Some s -> s
+    | None -> fail "a part without a loop"
+
+bump_rounds = theorem "bump_rounds" (str_concat ["∀c f k ya yg. c rP = ps ++ ya ⇒ c rG3 = zeros (length ps) ++ yg ⇒ f fC3 = k ⇒ length ps + length ya = 32 ⇒ length ps + length yg = 32 ⇒ iter (length ps) (", body_of (means "P + 1"), ") (stands c f s m) = stands (upd rP (ya ++ bumped ps k) (upd rG3 (yg ++ bumps ps k) c)) (upd fC3 (bumped_out ps k) f) s m"]) [
+  induction "ps",
+  rewrite (concat [iter_defs, zeros_defs, length_defs, append_defs, [append_nil], bumped_defs, bumps_defs, bumped_out_defs]), unpack, using [upd_idle],
+  rewrite (concat [iter_defs, zeros_defs, append_defs, size_laws, bumped_defs, bumps_defs, bumped_out_defs]), unpack,
+  for_all_of ["b", "k"] (using (concat [[append_assoc, either_def], action_laws, size_laws, append_defs]))]
+
+next_P_works = theorem "next_P_works" "length (c rP) = 32 ⇒ c rG3 = zeros 32 ⇒ ¬f fC3 ⇒ “P + 1” (stands c f s m) = stands (upd rP (bumped (c rP) T) (upd rG3 (bumps (c rP) T) c)) (upd fC3 (bumped_out (c rP) T) f) s m" [
+  rewrite [means "P + 1", compose_def, lone_flips], unpack,
+  recall [("ps", "c rP"), ("s", "s"), ("m", "m")] bump_rounds,
+  spec_given (0 - 1) ["c", "upd fC3 T f", "T", "[]", "[]"],
+  given_by (concat [[append_nil, upd_again, upd_def], append_defs, size_laws]), given_each size_laws, further size_laws, given_each [], using (concat [[upd_idle], upd_laws, circle_free])]
+
+-- ---------------------------------------------------------------- taking away, and comparing
+
+-- the columns with every place of the second word turned over
+turned_over_defs =
+  list_shape
+  not_defs
+  pair_shape
+  fst_defs
+  snd_defs
+  recursive "turned_over" "List (Bool × Bool) → List (Bool × Bool)" ["turned_over [] = []", "turned_over (p :: ps) = (fst p, ¬snd p) :: turned_over ps"]
+
+subtract_works = theorem "subtract_works" "c rA = a :: as ⇒ c rB = b :: bs ⇒ c rG2 = F :: gs ⇒ f fC2 = k ⇒ “subtract column” (stands c f s m) = stands (upd rA (sum a (¬b) k :: as) (upd rG2 (k :: gs) c)) (upd fC2 (carry a (¬b) k) f) s m" [
+  rewrite [means "subtract column"], unpack, using (column_works :: action_laws)]
+
+minus_rounds = theorem "minus_rounds" "∀c f k ya yb yg. c rA = map fst ps ++ ya ⇒ c rB = map snd ps ++ yb ⇒ c rG2 = zeros (length ps) ++ yg ⇒ f fC2 = k ⇒ length ps + length ya = 32 ⇒ length ps + length yb = 32 ⇒ length ps + length yg = 32 ⇒ iter (length ps) (“next of A and B” ∘ “subtract column”) (stands c f s m) = stands (upd rA (ya ++ sums (turned_over ps) k) (upd rB (yb ++ map snd ps) (upd rG2 (yg ++ carries (turned_over ps) k) c))) (upd fC2 (carried (turned_over ps) k) f) s m"
+  (rounds [subtract_works, next_works] [turned_over_defs, sums_defs, carries_defs, carried_defs, fst_defs, snd_defs])
+
+-- The difference of two words, and whether the first is at least the second: then the last
+-- carry is 1.
+minus_def =
+  sums_defs
+  pairs_defs
+  turned_over_defs
+  equation_of (name_for "minus" (term_of "λa b. sums (turned_over (pairs a b)) T")) 2
+
+at_least_def =
+  carried_defs
+  pairs_defs
+  turned_over_defs
+  equation_of (name_for "at_least" (term_of "λa b. carried (turned_over (pairs a b)) T")) 2
+
+minus_works = theorem "minus_works" "length (c rA) = 32 ⇒ length (c rB) = 32 ⇒ c rG2 = zeros 32 ⇒ ¬f fC2 ⇒ “A := A - B” (stands c f s m) = stands (upd rA (minus (c rA) (c rB)) (upd rG2 (carries (turned_over (pairs (c rA) (c rB))) T) c)) (upd fC2 (at_least (c rA) (c rB)) f) s m"
+  (rewrite [means "A := A - B", minus_def, at_least_def, compose_def, lone_flips] :: whole_words minus_rounds "c rA" "c rB" [("s", "s"), ("m", "m")] ["c", "upd fC2 T f", "T", "[]", "[]", "[]"])
+
+-- Compared as numbers with a sign: the same with the highest bits of both turned over.
+top_turned_defs =
+  first_defs
+  rest_defs
+  list_shape
+  num_shape
+  not_defs
+  recursive "top_turned" "Num → List Bool → List Bool" ["top_turned 0 l = (¬first l) :: rest l", "top_turned (Suc n) l = first l :: top_turned n (rest l)"]
+
+-- ---------------------------------------------------------------- a word of a memory
+--
+-- A word and its hand are a ring of 33 places. Thirty-two times the next bit is drawn into
+-- the hand and something is done with it and with the hand of a circle x, which then turns
+-- on; one more turn brings the word home. The bits that are left in the hand go back in.
+
+-- what has gone in at the end of the word, if h was in hand first; and what is in hand last
+passed_defs =
+  list_shape
+  recursive "passed" "List Bool → Bool → List Bool" ["passed [] h = []", "passed (x :: xs) h = h :: passed xs x"]
+
+in_hand_defs =
+  list_shape
+  recursive "in_hand" "List Bool → Bool → Bool" ["in_hand [] h = h", "in_hand (x :: xs) h = in_hand xs x"]
+
+passed_length = theorem "passed_length" "∀h. length (passed l h) = length l" [induction "l", rewrite (passed_defs ++ length_defs), using (passed_defs ++ length_defs)]
+
+passed_whole = theorem "passed_whole" "∀h. passed l h ++ [in_hand l h] = h :: l" [induction "l", rewrite (concat [passed_defs, in_hand_defs, append_defs]), using (concat [passed_defs, in_hand_defs, append_defs])]
+
+-- The rounds, if `left` is left in the hand and `taken` in the circle, of the bits of the
+-- word (fst p) and of the circle (snd p).
+word_law : String -> String -> String -> String -> Thm
+word_law name step left taken = theorem name (str_concat ["∀c m h ys ya. r ≠ x ⇒ length (s r) = d ⇒ c r = [h] ⇒ m r (s r) = map fst ps ++ ys ⇒ c x = map snd ps ++ ya ⇒ length ps + length ys = 32 ⇒ length ps + length ya = 32 ⇒ iter (length ps) (", step, ") (stands c f s m) = stands (upd r [in_hand (map (λp. ", left, ") ps) h] (upd x (ya ++ map (λp. ", taken, ") ps) c)) f s (upd r (upd (s r) (ys ++ passed (map (λp. ", left, ") ps) h) (m r)) m)"]) [
+  induction "ps",
+  rewrite (concat [iter_defs, map_defs, passed_defs, in_hand_defs, length_defs, append_defs, [append_nil]]), unpack, using [upd_idle],
+  rewrite (concat [iter_defs, map_defs, passed_defs, in_hand_defs, append_defs, size_laws]), unpack,
+  using (concat [[draw_turns, append_assoc], action_laws, size_laws])]
+
+read_step = "(wheel x ∘ copy (Ring r 0) (Ring x 0)) ∘ draw d r"
+
+swap_step = "(((wheel x ∘ copy (Ring r 0) (Ring x 0)) ∘ copy (Ring x 0) (Ring r 0)) ∘ copy (Ring r 0) (Ring x 0)) ∘ draw d r"
+
+read_rounds = word_law "read_rounds" read_step "fst p" "snd p ⊕ fst p"
+
+swap_rounds = word_law "swap_rounds" swap_step "snd p" "fst p"
+
+all_left =
+  fst_defs
+  theorem "all_left" "map (λp. fst p) ps = map fst ps" [induction "ps", rewrite map_defs, using map_defs]
+
+all_right =
+  snd_defs
+  theorem "all_right" "map (λp. snd p) ps = map snd ps" [induction "ps", rewrite map_defs, using map_defs]
+
+passed_first = theorem "passed_first" "¬first (passed l F)" [induction "l", rewrite (passed_defs ++ first_defs), rewrite (passed_defs ++ first_defs)]
+
+passed_home = theorem "passed_home" "length l = Suc n ⇒ rest (passed l h) ++ [in_hand l h] = l" [
+  induction "l", rewrite (length_defs ++ num_free), rewrite (concat [passed_defs, in_hand_defs, rest_defs, [passed_whole]])]
+
+added_to_nothing = theorem "added_to_nothing" "∀n. length w = n ⇒ map (λp. snd p ⊕ fst p) (pairs w (zeros n)) = w" [
+  induction "w", rewrite (concat [pairs_defs, map_defs, length_defs]),
+  intro, induction "n", rewrite size_laws, using (concat [pairs_defs, map_defs, zeros_defs, fst_defs, snd_defs, word_laws, size_laws])]
+
+-- what is needed to bring a word home after its rounds
+home_laws : List Thm
+home_laws = [all_left, all_right, pairs_left, pairs_length, passed_first, passed_home, passed_length, added_to_nothing, append_nil, draw_turns]
+
+-- An empty circle x gets the word to which the forks of memory r point; nothing else changes.
+word_loads = theorem "word_loads" (str_concat ["r ≠ x ⇒ c r = [F] ⇒ length (s r) = d ⇒ length (m r (s r)) = 32 ⇒ c x = zeros 32 ⇒ draw d r (iter 32 (", read_step, ") (stands c f s m)) = stands (upd x (m r (s r)) c) f s m"]) [
+  unpack,
+  have "map snd (pairs (m r (s r)) (zeros 32)) = zeros 32" [using [pairs_right, zeros_length]],
+  recall [("ps", "pairs (m r (s r)) (zeros 32)"), ("r", "r"), ("x", "x"), ("d", "d"), ("f", "f"), ("s", "s")] read_rounds,
+  spec_given (0 - 1) ["c", "m", "F", "[]", "[]"],
+  given_by (concat [home_laws, append_defs, size_laws]), given_each size_laws, further size_laws, given_each [],
+  using (concat [home_laws, action_laws, size_laws])]
+
+-- A circle and the word to which the forks point change places.
+word_swaps = theorem "word_swaps" (str_concat ["r ≠ x ⇒ c r = [F] ⇒ length (s r) = d ⇒ length (m r (s r)) = 32 ⇒ length (c x) = 32 ⇒ draw d r (iter 32 (", swap_step, ") (stands c f s m)) = stands (upd x (m r (s r)) c) f s (upd r (upd (s r) (c x) (m r)) m)"]) [
+  unpack,
+  have "map snd (pairs (m r (s r)) (c x)) = c x" [using [pairs_right]],
+  recall [("ps", "pairs (m r (s r)) (c x)"), ("r", "r"), ("x", "x"), ("d", "d"), ("f", "f"), ("s", "s")] swap_rounds,
+  spec_given (0 - 1) ["c", "m", "F", "[]", "[]"],
+  given_by (concat [home_laws, append_defs, size_laws]), given_each size_laws, further size_laws, given_each [],
+  using (concat [home_laws, action_laws, size_laws])]
+
+-- ---------------------------------------------------------------- loads and stores
+
+-- n bits of a word from place b on, the highest first: the way to a register or to a word
+cut_defs =
+  place_defs
+  add_defs
+  recursive "cut" "Num → Num → List Bool → List Bool" ["cut 0 b l = []", "cut (Suc n) b l = place (n + b) l :: cut n b l"]
+
+-- to steer a memory, to have something done there, and to steer back
+steer_laws : List Thm
+steer_laws = concat [[steers, word_loads, word_swaps, upd_idle, compose_def, still_def, stands_def], upd_laws, seen_defs, tapped_defs, steered_defs, beyond_defs, dark_defs, zeros_defs, cut_defs, add_defs, first_defs, rest_defs, length_defs, order_laws, list_free, circle_free]
+
+at_home = "c rR = [F] ⇒ s rR = zeros 4 ⇒ (∀p. length (m rR p) = 32)"
+
+at_home_outside = "c rM = [F] ⇒ s rM = zeros 24 ⇒ (∀p. length (m rM p) = 32)"
+
+-- a circle that is empty gets a word
+load_law : String -> String -> String -> String -> String -> Thm
+load_law name part home circle word = theorem name (str_concat [home, " ⇒ c ", circle, " = zeros 32 ⇒ “", part, "” (stands c f s m) = stands (upd ", circle, " (", word, ") c) f s m"]) [
+  rewrite (means part :: cut_defs ++ add_defs), unpack, using steer_laws]
+
+load_A_works = load_law "load_A_works" "A := R[a]" at_home "rA" "m rR (cut 4 19 (c rI))"
+
+load_B_works = load_law "load_B_works" "B := R[b]" at_home "rB" "m rR (cut 4 15 (c rI))"
+
+load_X_works = load_law "load_X_works" "X := R[d]" at_home "rX" "m rR (cut 4 23 (c rI))"
+
+fetch_works = load_law "fetch_works" "fetch" at_home_outside "rI" "m rM (cut 24 0 (c rP))"
+
+load_mem_works = load_law "load_mem_works" "X := M[A]" at_home_outside "rX" "m rM (cut 24 0 (c rA))"
+
+-- a circle and a word change places
+store_law : String -> String -> String -> String -> String -> String -> Thm
+store_law name part home circle memory way = theorem name (str_concat [home, " ⇒ length (c ", circle, ") = 32 ⇒ “", part, "” (stands c f s m) = stands (upd ", circle, " (m ", memory, " (", way, ")) c) f s (upd ", memory, " (upd (", way, ") (c ", circle, ") (m ", memory, ")) m)"]) [
+  rewrite (means part :: cut_defs ++ add_defs), unpack, using steer_laws]
+
+swap_A_works = store_law "swap_A_works" "R[d] := A" at_home "rA" "rR" "cut 4 23 (c rI)"
+
+swap_X_works = store_law "swap_X_works" "R[d] := X" at_home "rX" "rR" "cut 4 23 (c rI)"
+
+store_mem_works = store_law "store_mem_works" "M[A] := X" at_home_outside "rX" "rM" "cut 24 0 (c rA)"
+
+-- ---------------------------------------------------------------- parts of words
+
+-- the first n bits, the others, and n times the same bit
+taken_defs =
+  first_defs
+  rest_defs
+  num_shape
+  recursive "taken" "Num → List Bool → List Bool" ["taken 0 l = []", "taken (Suc n) l = first l :: taken n (rest l)"]
+
+dropped_defs =
+  rest_defs
+  num_shape
+  recursive "dropped" "Num → List Bool → List Bool" ["dropped 0 l = l", "dropped (Suc n) l = dropped n (rest l)"]
+
+same_defs =
+  list_shape
+  num_shape
+  recursive "same" "Num → Bool → List Bool" ["same 0 x = []", "same (Suc n) x = x :: same n x"]
+
+taken_length = theorem "taken_length" "∀l. length (taken n l) = n" [induction "n", rewrite (taken_defs ++ length_defs), using (taken_defs ++ length_defs)]
+
+dropped_length = theorem "dropped_length" "∀l. length l = n + k ⇒ length (dropped n l) = k" [
+  induction "n", rewrite (dropped_defs ++ size_laws),
+  intro, induction "l", rewrite size_laws, rewrite (concat [dropped_defs, size_laws, rest_defs]), using []]
+
+same_length = theorem "same_length" "length (same n x) = n" [induction "n", rewrite (same_defs ++ length_defs), using (same_defs ++ length_defs)]
+
+taken_apart = theorem "taken_apart" "∀l. length l = n + k ⇒ taken n l ++ dropped n l = l" [
+  induction "n", rewrite (concat [taken_defs, dropped_defs, append_defs]),
+  intro, induction "l", rewrite size_laws, rewrite (concat [taken_defs, dropped_defs, size_laws, word_laws]), unpack, further [], using []]
+
+first_dropped = theorem "first_dropped" "∀l. first (dropped n l) ⇔ place n l" [induction "n", rewrite (dropped_defs ++ place_defs), using (dropped_defs ++ place_defs)]
+
+part_laws : List Thm
+part_laws = [taken_length, dropped_length, same_length]
+
+pairs_append = theorem "pairs_append" "∀u. length u = length x ⇒ pairs (x ++ y) (u ++ v) = pairs x u ++ pairs y v" [
+  induction "x", rewrite (concat [pairs_defs, append_defs, length_defs, [length_none]]), unpack, using append_defs,
+  intro, induction "u", rewrite size_laws, rewrite (concat [pairs_defs, word_laws, size_laws]), unpack, using []]
+
+pairs_same = theorem "pairs_same" "∀z. map (λp. (fst p, b)) (pairs y z) = pairs y (same (length y) b)" [
+  induction "y", rewrite (concat [pairs_defs, map_defs]), using (concat [pairs_defs, map_defs, same_defs, length_defs, fst_defs, word_laws])]
+
+sums_append = theorem "sums_append" "∀k. sums (xs ++ ys) k = sums xs k ++ sums ys (carried xs k)" [
+  induction "xs", rewrite (concat [sums_defs, carried_defs, append_defs]), using (concat [sums_defs, carried_defs, append_defs])]
+
+carries_append = theorem "carries_append" "∀k. carries (xs ++ ys) k = carries xs k ++ carries ys (carried xs k)" [
+  induction "xs", rewrite (concat [carries_defs, carried_defs, append_defs]), using (concat [carries_defs, carried_defs, append_defs])]
+
+carried_append = theorem "carried_append" "∀k. carried (xs ++ ys) k ⇔ carried ys (carried xs k)" [
+  induction "xs", rewrite (concat [carried_defs, append_defs]), using (concat [carried_defs, append_defs])]
+
+zeros_append = theorem "zeros_append" "zeros (m + n) = zeros m ++ zeros n" [induction "m", rewrite (concat [zeros_defs, add_defs, append_defs]), using (concat [zeros_defs, add_defs, append_defs])]
+
+-- ---------------------------------------------------------------- fields of an instruction as numbers
+
+-- all loops in a part, the last first
+bodies_of : Thm -> List String
+bodies_of part =
+  let go t = match in_words t with
+    | ("iter", [_, f]) -> show_term f :: go f
+    | (_, args) -> concat_map go args
+  go (right_of part)
+
+imm_column_works =
+  bit_defs
+  sum_def
+  carry_def
+  theorem "imm_column_works" "c rB = b :: bs ⇒ c rG1 = F :: gs ⇒ f fY = y ⇒ f fC1 = k ⇒ “add immediate bit” (stands c f s m) = stands (upd rB (sum b y k :: bs) (upd rG1 (k :: gs) c)) (upd fC1 (carry b y k) f) s m" [
+    rewrite [means "add immediate bit"], unpack, for_all_of ["b", "y", "k"] (using ([either_def, sum_def, carry_def] ++ action_laws))]
+
+next_imm_works = theorem "next_imm_works" "length (c rI) = 32 ⇒ length (c rB) = 32 ⇒ length (c rG1) = 32 ⇒ “next immediate” (stands c f s m) = stands (upd rI (rest (c rI) ++ [first (c rI)]) (upd rB (rest (c rB) ++ [first (c rB)]) (upd rG1 (rest (c rG1) ++ [first (c rG1)]) c))) f s m" [
+  rewrite [means "next immediate"], unpack, using action_laws]
+
+ask_imm_works = theorem "ask_imm_works" "“ask immediate” (stands c f s m) = stands c (upd fY (f fY ⊕ first (c rI)) f) s m" [
+  rewrite [means "ask immediate"], using action_laws]
+
+imm_premises = "c rB = map fst ps ++ yb ⇒ c rI = map snd ps ++ yi ⇒ c rG1 = zeros (length ps) ++ yg ⇒ f fC1 = k ⇒ length ps + length yb = 32 ⇒ length ps + length yi = 32 ⇒ length ps + length yg = 32"
+
+-- bits of the instruction are added to B, each in its place
+imm_rounds = theorem "imm_rounds" (str_concat ["∀c f k yb yi yg. ", imm_premises, " ⇒ ¬f fY ⇒ iter (length ps) (", nth (bodies_of (means "B := B + imm")) 1, ") (stands c f s m) = stands (upd rB (yb ++ sums ps k) (upd rI (yi ++ map snd ps) (upd rG1 (yg ++ carries ps k) c))) (upd fC1 (carried ps k) f) s m"])
+  (rounds [imm_column_works, next_imm_works, ask_imm_works] [sums_defs, carries_defs, carried_defs])
+
+-- the sign is added in all places that are left
+sign_rounds = theorem "sign_rounds" (str_concat ["∀c f k yb yi yg. ", imm_premises, " ⇒ f fY = y ⇒ iter (length ps) (", head (bodies_of (means "B := B + imm")), ") (stands c f s m) = stands (upd rB (yb ++ sums (map (λp. (fst p, y)) ps) k) (upd rI (yi ++ map snd ps) (upd rG1 (yg ++ carries (map (λp. (fst p, y)) ps) k) c))) (upd fC1 (carried (map (λp. (fst p, y)) ps) k) f) s m"])
+  (rounds [imm_column_works, next_imm_works] [sums_defs, carries_defs, carried_defs, fst_defs, snd_defs])
+
+-- ---------------------------------------------------------------- so many steps from here
+--
+-- The laws of rounds speak of columns. Here they are told again of so many steps in any
+-- state, with conditions that can be worked out: then rounds of 14, 18 or 27 steps can follow
+-- each other like single actions.
+
+pred_defs =
+  num_shape
+  recursive "pred" "Num → Num" ["pred 0 = 0", "pred (Suc n) = n"]
+
+-- m without n
+less_by_defs =
+  pred_defs
+  recursive "less_by" "Num → Num → Num" ["less_by 0 m = m", "less_by (Suc n) m = less_by n (pred m)"]
+
+length_rest = theorem "length_rest" "length (rest l) = pred (length l)" [induction "l", rewrite (concat [rest_defs, length_defs, pred_defs]), rewrite (concat [rest_defs, length_defs, pred_defs])]
+
+length_dropped = theorem "length_dropped" "∀l. length (dropped n l) = less_by n (length l)" [
+  induction "n", rewrite (dropped_defs ++ less_by_defs), using (length_rest :: dropped_defs ++ less_by_defs)]
+
+less_by_back = theorem "less_by_back" "∀m. ¬m < n ⇒ n + less_by n m = m" [
+  induction "n", rewrite (less_by_defs ++ add_defs), intro, induction "m",
+  rewrite order_laws, rewrite (concat [less_by_defs, pred_defs, add_defs, order_laws]), unpack, further [], using []]
+
+taken_exact = theorem "taken_exact" "∀xs. length xs = n ⇒ taken n (xs ++ ys) = xs" [
+  induction "n", rewrite (concat [taken_defs, [length_none]]), unpack, using [],
+  intro, induction "xs", rewrite size_laws, rewrite (concat [taken_defs, size_laws, word_laws]), using []]
+
+dropped_exact = theorem "dropped_exact" "∀xs. length xs = n ⇒ dropped n (xs ++ ys) = ys" [
+  induction "n", rewrite (concat [dropped_defs, [length_none]]), unpack, using append_defs,
+  intro, induction "xs", rewrite size_laws, rewrite (concat [dropped_defs, size_laws, word_laws]), using []]
+
+taken_all = theorem "taken_all" "∀xs. length xs = n ⇒ taken n xs = xs" [
+  induction "n", rewrite (concat [taken_defs, [length_none]]), unpack, using [],
+  intro, induction "xs", rewrite size_laws, rewrite (concat [taken_defs, size_laws, word_laws]), using []]
+
+dropped_all = theorem "dropped_all" "∀xs. length xs = n ⇒ dropped n xs = []" [
+  induction "n", rewrite (concat [dropped_defs, [length_none]]),
+  intro, induction "xs", rewrite size_laws, rewrite (concat [dropped_defs, size_laws, word_laws]), using []]
+
+first_append = theorem "first_append" "length xs = Suc n ⇒ first (xs ++ ys) = first xs" [induction "xs", rewrite size_laws, rewrite word_laws]
+
+-- a word in two parts
+taken_dropped = theorem "taken_dropped" "¬length l < n ⇒ taken n l ++ dropped n l = l" [
+  unpack, recall [("n", "n"), ("k", "less_by n (length l)")] taken_apart, spec_given (0 - 1) ["l"], further [less_by_back], using []]
+
+-- to work out sizes and parts
+measure_laws : List Thm
+measure_laws = concat [[less_by_back, length_rest, length_dropped, taken_length, same_length, taken_exact, dropped_exact, taken_all, dropped_all, first_append, first_dropped, taken_dropped, sums_length, carries_length, pairs_length, pairs_left, append_nil], less_by_defs, pred_defs, size_laws, order_laws]
+
+-- `law` about rounds, told of n steps from any state; `empty` is a circle that holds nothing
+-- where the steps go
+steps_law : String -> String -> String -> Thm -> List (String, String) -> List String -> Thm
+steps_law name says empty law columns rest_of = theorem name says [
+  unpack,
+  have (str_concat ["zeros n ++ dropped n (c ", empty, ") = c ", empty]) [
+    recall [("n", "n"), ("l", "c " ^ empty)] taken_dropped, further [], given_each [], using []],
+  recall (columns ++ [("s", "s"), ("m", "m")]) law, spec_given (0 - 1) rest_of,
+  given_by (concat [measure_laws, append_defs, [all_left, all_right, pairs_right, pairs_same]]), given_each measure_laws, further (pairs_right :: measure_laws), given_each measure_laws, using measure_laws]
+
+imm_steps = steps_law "imm_steps"
+  (str_concat ["¬32 < n ⇒ length (c rB) = 32 ⇒ length (c rI) = 32 ⇒ length (c rG1) = 32 ⇒ taken n (c rG1) = zeros n ⇒ ¬f fY ⇒ iter n (", nth (bodies_of (means "B := B + imm")) 1, ") (stands c f s m) = stands (upd rB (dropped n (c rB) ++ sums (pairs (taken n (c rB)) (taken n (c rI))) (f fC1)) (upd rI (dropped n (c rI) ++ taken n (c rI)) (upd rG1 (dropped n (c rG1) ++ carries (pairs (taken n (c rB)) (taken n (c rI))) (f fC1)) c))) (upd fC1 (carried (pairs (taken n (c rB)) (taken n (c rI))) (f fC1)) f) s m"])
+  "rG1" imm_rounds [("ps", "pairs (taken n (c rB)) (taken n (c rI))")] ["c", "f", "f fC1", "dropped n (c rB)", "dropped n (c rI)", "dropped n (c rG1)"]
+
+sign_steps = steps_law "sign_steps"
+  (str_concat ["¬32 < n ⇒ length (c rB) = 32 ⇒ length (c rI) = 32 ⇒ length (c rG1) = 32 ⇒ taken n (c rG1) = zeros n ⇒ iter n (", head (bodies_of (means "B := B + imm")), ") (stands c f s m) = stands (upd rB (dropped n (c rB) ++ sums (pairs (taken n (c rB)) (same n (f fY))) (f fC1)) (upd rI (dropped n (c rI) ++ taken n (c rI)) (upd rG1 (dropped n (c rG1) ++ carries (pairs (taken n (c rB)) (same n (f fY))) (f fC1)) c))) (upd fC1 (carried (pairs (taken n (c rB)) (same n (f fY))) (f fC1)) f) s m"])
+  "rG1" sign_rounds [("ps", "pairs (taken n (c rB)) (taken n (c rI))"), ("y", "f fY")] ["c", "f", "f fC1", "dropped n (c rB)", "dropped n (c rI)", "dropped n (c rG1)"]
+
+-- The first n bits of a word as a number with a sign: bit n is repeated to the end.
+stretched_def =
+  append_defs
+  taken_defs
+  same_defs
+  place_defs
+  equation_of (name_for "stretched" (term_of "λn k l. taken n l ++ same k (place n l)")) 3
+
+taken_nothing = theorem "taken_nothing" "taken n [] = zeros n" [induction "n", rewrite (taken_defs ++ zeros_defs), using (concat [taken_defs, zeros_defs, word_laws])]
+
+taken_zeros = theorem "taken_zeros" "∀m. taken n (zeros m) = zeros n" [
+  induction "n", rewrite (taken_defs ++ zeros_defs), intro, induction "m", using (concat [[taken_nothing], taken_defs, zeros_defs, word_laws]),
+  using (concat [taken_defs, zeros_defs, word_laws])]
+
+dropped_nothing = theorem "dropped_nothing" "dropped n ([] : List Bool) = []" [induction "n", rewrite dropped_defs, using (dropped_defs ++ rest_defs)]
+
+less_by_nothing = theorem "less_by_nothing" "less_by n 0 = 0" [induction "n", rewrite less_by_defs, using (less_by_defs ++ pred_defs)]
+
+dropped_zeros = theorem "dropped_zeros" "∀m. dropped n (zeros m) = zeros (less_by n m)" [
+  induction "n", rewrite (dropped_defs ++ less_by_defs), intro, induction "m",
+  using (concat [[dropped_nothing, less_by_nothing], dropped_defs, less_by_defs, pred_defs, zeros_defs, rest_defs]),
+  using (concat [dropped_defs, less_by_defs, pred_defs, zeros_defs, rest_defs])]
+
+-- what is needed to work out the immediates
+imm_laws : List Thm
+imm_laws = concat [[imm_steps, sign_steps, ask_imm_works, compose_def, upd_idle, taken_zeros, dropped_zeros], upd_laws, measure_laws, circle_free, flag_free]
+
+-- a number of so many bits, with its sign, is added to B
+imm_law : String -> String -> String -> String -> Thm
+imm_law name part n k =
+  let imm = str_concat ["(stretched ", n, " ", k, " (c rI))"]
+  theorem name (str_concat ["length (c rB) = 32 ⇒ length (c rI) = 32 ⇒ c rG1 = zeros 32 ⇒ ¬f fC1 ⇒ ¬f fY ⇒ “", part, "” (stands c f s m) = stands (upd rB (plus (c rB) ", imm, " F) (upd rG1 (carries (pairs (c rB) ", imm, ") F) c)) (upd fC1 (carried (pairs (c rB) ", imm, ") F) (upd fY (place ", n, " (c rI)) f)) s m"]) [
+    unpack,
+    have (str_concat ["pairs (c rB) ", imm, " = pairs (taken ", n, " (c rB)) (taken ", n, " (c rI)) ++ pairs (dropped ", n, " (c rB)) (same ", k, " (place ", n, " (c rI)))"]) [
+      recall [("x", str_concat ["taken ", n, " (c rB)"]), ("y", str_concat ["dropped ", n, " (c rB)"]), ("v", str_concat ["same ", k, " (place ", n, " (c rI))"])] pairs_append,
+      spec_given (0 - 1) [str_concat ["taken ", n, " (c rI)"]], further measure_laws, given_each measure_laws, rewrite [stretched_def], using []],
+    rewrite [means part, plus_def], using (concat [[sums_append, carries_append, carried_append], imm_laws])]
+
+imm_15_works = imm_law "imm_15_works" "B := B + imm" "14" "18"
+
+imm_23_works = imm_law "imm_23_works" "B := off" "22" "10"
+
+-- ---------------------------------------------------------------- two circles side by side
+
+-- any two circles x and y, so many places: what is done to the bits of y
+two_law : String -> String -> String -> String -> String -> Thm
+two_law name step need to_x to_y = theorem name (str_concat ["∀c u v. x ≠ y ⇒ c x = map fst ps ++ u ⇒ c y = ", need, " ++ v ⇒ length ps + length u = 32 ⇒ length ps + length v = 32 ⇒ iter (length ps) (", step, ") (stands c f s m) = stands (upd x (u ++ ", to_x, ") (upd y (v ++ ", to_y, ") c)) f s m"])
+  (rounds [] [])
+
+copy_rounds = two_law "copy_rounds" "(wheel y ∘ wheel x) ∘ copy (Ring x 0) (Ring y 0)" "zeros (length ps)" "map fst ps" "map fst ps"
+
+change_rounds = two_law "change_rounds" "(((wheel y ∘ wheel x) ∘ copy (Ring x 0) (Ring y 0)) ∘ copy (Ring y 0) (Ring x 0)) ∘ copy (Ring x 0) (Ring y 0)" "map snd ps" "map snd ps" "map fst ps"
+
+turn_rounds = two_law "turn_rounds" "wheel y ∘ wheel x" "map snd ps" "map fst ps" "map snd ps"
+
+wheel_rounds = theorem "wheel_rounds" "∀c u. c x = ps ++ u ⇒ length ps + length u = 32 ⇒ iter (length ps) (wheel x) (stands c f s m) = stands (upd x (u ++ ps) c) f s m" (rounds [] [])
+
+-- The same told of n steps from any state. (y must be empty where bits are copied to.)
+two_steps : String -> String -> String -> Thm -> String -> String -> Thm
+two_steps name step need law to_x to_y = theorem name (str_concat ["x ≠ y ⇒ ¬32 < n ⇒ length (c x) = 32 ⇒ length (c y) = 32 ⇒ taken n (c y) = ", need, " ⇒ iter n (", step, ") (stands c f s m) = stands (upd x (dropped n (c x) ++ ", to_x, ") (upd y (dropped n (c y) ++ ", to_y, ") c)) f s m"]) [
+  unpack,
+  have (str_concat [need, " ++ dropped n (c y) = c y"]) [recall [("n", "n"), ("l", "c y")] taken_dropped, further [], given_each [], using [taken_dropped]],
+  recall [("ps", "pairs (taken n (c x)) (taken n (c y))"), ("x", "x"), ("y", "y"), ("f", "f"), ("s", "s"), ("m", "m")] law,
+  spec_given (0 - 1) ["c", "dropped n (c x)", "dropped n (c y)"],
+  given_by (concat [measure_laws, append_defs, [all_left, all_right, pairs_right]]), further (pairs_right :: measure_laws), given_each measure_laws, using (pairs_right :: measure_laws)]
+
+copy_steps = two_steps "copy_steps" "(wheel y ∘ wheel x) ∘ copy (Ring x 0) (Ring y 0)" "zeros n" copy_rounds "taken n (c x)" "taken n (c x)"
+
+change_steps = two_steps "change_steps" "(((wheel y ∘ wheel x) ∘ copy (Ring x 0) (Ring y 0)) ∘ copy (Ring y 0) (Ring x 0)) ∘ copy (Ring x 0) (Ring y 0)" "taken n (c y)" change_rounds "taken n (c y)" "taken n (c x)"
+
+turn_steps = two_steps "turn_steps" "wheel y ∘ wheel x" "taken n (c y)" turn_rounds "taken n (c x)" "taken n (c y)"
+
+wheel_steps = theorem "wheel_steps" "¬32 < n ⇒ length (c x) = 32 ⇒ iter n (wheel x) (stands c f s m) = stands (upd x (dropped n (c x) ++ taken n (c x)) c) f s m" [
+  unpack, recall [("ps", "taken n (c x)"), ("x", "x"), ("f", "f"), ("s", "s"), ("m", "m")] wheel_rounds,
+  spec_given (0 - 1) ["c", "dropped n (c x)"], given_by measure_laws, further measure_laws, given_each measure_laws, using measure_laws]
+
+two_laws : List Thm
+two_laws = concat [[copy_steps, change_steps, turn_steps, wheel_steps, compose_def, upd_idle, taken_zeros, dropped_zeros, head zeros_defs], upd_laws, measure_laws, circle_free, flag_free, append_defs]
+
+-- an instruction's 23 bits as the upper part of a word
+upper_works = theorem "upper_works" "length (c rI) = 32 ⇒ c rB = zeros 32 ⇒ “B := off << 9” (stands c f s m) = stands (upd rB (zeros 9 ++ taken 23 (c rI)) c) f s m" [
+  rewrite [means "B := off << 9"], unpack, using two_laws]
+
+jump_works = theorem "jump_works" "length (c rP) = 32 ⇒ length (c rA) = 32 ⇒ “exchange P and A” (stands c f s m) = stands (upd rP (c rA) (upd rA (c rP) c)) f s m" [
+  rewrite [means "exchange P and A"], unpack, using two_laws]
+
+link_works = theorem "link_works" "length (c rP) = 32 ⇒ c rA = zeros 32 ⇒ “A := P” (stands c f s m) = stands (upd rA (c rP) c) f s m" [
+  rewrite [means "A := P"], unpack, using two_laws]
+
+-- ---------------------------------------------------------------- is there a 1?
+
+some_defs =
+  or_defs
+  list_shape
+  recursive "some" "List Bool → Bool" ["some [] = F", "some (x :: xs) = (x ∨ some xs)"]
+
+-- 1 at the first place where one is found, if none was found before
+finds_defs =
+  or_defs
+  and_defs
+  not_defs
+  list_shape
+  recursive "finds" "List Bool → Bool → List Bool" ["finds [] k = []", "finds (x :: xs) k = (x ∧ ¬k) :: finds xs (k ∨ x)"]
+
+finds_length = theorem "finds_length" "∀k. length (finds l k) = length l" [induction "l", rewrite (finds_defs ++ length_defs), using (finds_defs ++ length_defs)]
+
+or_assoc = tautology "(p ∨ q) ∨ r ⇔ p ∨ q ∨ r"
+
+-- it goes through all places of a circle, and turns lone bit T at the first 1
+find_step = "((wheel rK ∘ wheel x) ∘ copy (Ring rK 0) (Lone fT)) ∘ either (Ring x 0) (either (Lone fT) still (flip (Ring rK 0))) still"
+
+find_rounds = theorem "find_rounds" (str_concat ["∀c f k u v. x ≠ rK ⇒ c x = ps ++ u ⇒ c rK = zeros (length ps) ++ v ⇒ f fT = k ⇒ length ps + length u = 32 ⇒ length ps + length v = 32 ⇒ iter (length ps) (", find_step, ") (stands c f s m) = stands (upd x (u ++ ps) (upd rK (v ++ finds ps k) c)) (upd fT (k ∨ some ps) f) s m"]) [
+  induction "ps",
+  rewrite (concat [iter_defs, zeros_defs, length_defs, append_defs, [append_nil], some_defs, finds_defs]), unpack, using [upd_idle],
+  rewrite (concat [iter_defs, zeros_defs, append_defs, size_laws, some_defs, finds_defs]), unpack,
+  for_all_of ["b", "k"] (using (concat [[append_assoc, or_assoc, either_def], action_laws, size_laws, append_defs]))]
+
+find_works = theorem "find_works" (str_concat ["x ≠ rK ⇒ length (c x) = 32 ⇒ c rK = zeros 32 ⇒ ¬f fT ⇒ iter 32 (", find_step, ") (stands c f s m) = stands (upd rK (finds (c x) F) c) (upd fT (some (c x)) f) s m"]) [
+  unpack, recall [("ps", "c x"), ("x", "x"), ("s", "s"), ("m", "m")] find_rounds, spec_given (0 - 1) ["c", "f", "F", "[]", "[]"],
+  given_by (append_nil :: append_defs ++ size_laws), further size_laws, given_each size_laws, using (concat [[upd_idle], upd_laws])]
+
+-- ---------------------------------------------------------------- register 0 is left alone
+
+-- the registers when word w was stored in register d
+stored_def =
+  zeros_defs
+  upd_def
+  equation_of (name_for "stored" (term_of "λ(d : List Bool) (w : List Bool) g. if d = zeros 4 then g else upd d w g")) 3
+
+store_unless : String -> String -> String -> Thm -> Thm
+store_unless name part circle swap =
+  theorem name (str_concat [at_home, " ⇒ length (c ", circle, ") = 32 ⇒ “", part, " unless d = 0” (stands c f s m) = stands (upd ", circle, " (if cut 4 23 (c rI) = zeros 4 then c ", circle, " else m rR (cut 4 23 (c rI))) c) f s (upd rR (stored (cut 4 23 (c rI)) (c ", circle, ") (m rR)) m)"]) [
+    unpack, rewrite [means (part ^ " unless d = 0"), stored_def],
+    have "cut 4 23 (c rI) = zeros 4 ⇔ ¬place 26 (c rI) ∧ ¬place 25 (c rI) ∧ ¬place 24 (c rI) ∧ ¬place 23 (c rI)" [rewrite (concat [cut_defs, add_defs, zeros_defs, list_free])],
+    for_all_of ["place 26 (c rI)", "place 25 (c rI)", "place 24 (c rI)", "place 23 (c rI)"]
+      (using (concat [[swap, either_def, still_def, stands_def, upd_idle, upd_same], seen_defs, tapped_defs, order_laws]))]
+
+put_A_works = store_unless "put_A_works" "R[d] := A" "rA" swap_A_works
+
+put_X_works = store_unless "put_X_works" "R[d] := X" "rX" swap_X_works
+
+-- ---------------------------------------------------------------- comparing with a sign
+
+minus_steps = steps_law "minus_steps"
+  "¬32 < n ⇒ length (c rA) = 32 ⇒ length (c rB) = 32 ⇒ length (c rG2) = 32 ⇒ taken n (c rG2) = zeros n ⇒ iter n (“next of A and B” ∘ “subtract column”) (stands c f s m) = stands (upd rA (dropped n (c rA) ++ sums (turned_over (pairs (taken n (c rA)) (taken n (c rB)))) (f fC2)) (upd rB (dropped n (c rB) ++ taken n (c rB)) (upd rG2 (dropped n (c rG2) ++ carries (turned_over (pairs (taken n (c rA)) (taken n (c rB)))) (f fC2)) c))) (upd fC2 (carried (turned_over (pairs (taken n (c rA)) (taken n (c rB)))) (f fC2)) f) s m"
+  "rG2" minus_rounds [("ps", "pairs (taken n (c rA)) (taken n (c rB))")] ["c", "f", "f fC2", "dropped n (c rA)", "dropped n (c rB)", "dropped n (c rG2)"]
+
+turned_over_append = theorem "turned_over_append" "turned_over (xs ++ ys) = turned_over xs ++ turned_over ys" [
+  induction "xs", rewrite (turned_over_defs ++ append_defs), using (turned_over_defs ++ append_defs)]
+
+turned_over_length = theorem "turned_over_length" "length (turned_over ps) = length ps" [
+  induction "ps", rewrite (turned_over_defs ++ length_defs), using (turned_over_defs ++ length_defs)]
+
+top_turned_is = theorem "top_turned_is" "∀l. length l = Suc n ⇒ top_turned n l = taken n l ++ [¬place n l]" [
+  induction "n",
+  intro, induction "l", rewrite size_laws, rewrite (concat [size_laws, [length_none], top_turned_defs, taken_defs, word_laws]),
+  intro, induction "l", rewrite size_laws, rewrite (concat [size_laws, top_turned_defs, taken_defs, word_laws]), unpack, using [place_next]]
+
+rest_append = theorem "rest_append" "length xs = Suc n ⇒ rest (xs ++ ys) = rest xs ++ ys" [induction "xs", rewrite size_laws, rewrite word_laws]
+
+zeros_one = theorem "zeros_one" "zeros 1 = [F]" [rewrite zeros_defs]
+
+rest_one = theorem "rest_one" "length xs = 1 ⇒ rest xs = []" [induction "xs", rewrite size_laws, rewrite (concat [size_laws, [length_none], rest_defs])]
+
+-- As numbers with a sign: the order is that of the same words with their highest bits turned
+-- over, taken as numbers without one.
+signed_works = theorem "signed_works" "length (c rA) = 32 ⇒ length (c rB) = 32 ⇒ c rG2 = zeros 32 ⇒ ¬f fC2 ⇒ “signed A - B” (stands c f s m) = stands (upd rA (minus (top_turned 31 (c rA)) (top_turned 31 (c rB))) (upd rB (top_turned 31 (c rB)) (upd rG2 (carries (turned_over (pairs (top_turned 31 (c rA)) (top_turned 31 (c rB)))) T) c))) (upd fC2 (at_least (top_turned 31 (c rA)) (top_turned 31 (c rB))) f) s m" [
+  unpack,
+  have "pairs (taken 31 (c rA) ++ [¬place 31 (c rA)]) (taken 31 (c rB) ++ [¬place 31 (c rB)]) = pairs (taken 31 (c rA)) (taken 31 (c rB)) ++ [(¬place 31 (c rA), ¬place 31 (c rB))]" [
+    recall [("x", "taken 31 (c rA)"), ("y", "[¬place 31 (c rA)]"), ("v", "[¬place 31 (c rB)]")] pairs_append,
+    spec_given (0 - 1) ["taken 31 (c rB)"], further measure_laws, given_each [], using (concat [[top_turned_is], pairs_defs, first_defs, rest_defs])],
+  rewrite [means "signed A - B", minus_def, at_least_def],
+  using (concat [[minus_steps, subtract_works, next_works, compose_def, hand_flips, lone_flips, upd_idle, sums_append, carries_append, carried_append, turned_over_append, turned_over_length, dropped_zeros, taken_zeros, rest_append, rest_one, top_turned_is, append_assoc], upd_laws, measure_laws, sums_defs, carries_defs, carried_defs, turned_over_defs, fst_defs, snd_defs, [head zeros_defs, zeros_one], first_defs, rest_defs, append_defs, list_free, circle_free, flag_free])]
+
+-- ---------------------------------------------------------------- shifting
+--
+-- A is turned against the other registers by so many places as the five low bits of B say,
+-- and for each a mark goes into K from above. Then every marked place gets what lone bit S
+-- holds: nothing, or the sign.
+
+rolled_def =
+  taken_defs
+  dropped_defs
+  append_defs
+  equation_of (name_for "rolled" (term_of "λn l. dropped n l ++ taken n l")) 2
+
+marked_def =
+  zeros_defs
+  same_defs
+  less_by_defs
+  append_defs
+  equation_of (name_for "marked" (term_of "λn. zeros (less_by n 32) ++ same n T")) 1
+
+mark_works = theorem "mark_works" "length (c rA) = 32 ⇒ length (c rK) = 32 ⇒ “turn A, mark K” (stands c f s m) = stands (upd rA (rest (c rA) ++ [first (c rA)]) (upd rK (rest (c rK) ++ [¬first (c rK)]) c)) f s m" [
+  rewrite [means "turn A, mark K"], unpack, using (concat [action_laws, size_laws, [length_rest], pred_defs])]
+
+same_more = theorem "same_more" "same n x ++ [x] = x :: same n x" [induction "n", rewrite (same_defs ++ append_defs), using (same_defs ++ append_defs)]
+
+mark_rounds = theorem "mark_rounds" "∀c u v. c rA = ps ++ u ⇒ c rK = zeros (length ps) ++ v ⇒ length ps + length u = 32 ⇒ length ps + length v = 32 ⇒ iter (length ps) “turn A, mark K” (stands c f s m) = stands (upd rA (u ++ ps) (upd rK (v ++ same (length ps) T) c)) f s m"
+  (rounds [mark_works] [same_defs])
+
+mark_steps = theorem "mark_steps" "¬32 < n ⇒ length (c rA) = 32 ⇒ length (c rK) = 32 ⇒ taken n (c rK) = zeros n ⇒ iter n “turn A, mark K” (stands c f s m) = stands (upd rA (rolled n (c rA)) (upd rK (dropped n (c rK) ++ same n T) c)) f s m" [
+  unpack,
+  have "zeros n ++ dropped n (c rK) = c rK" [recall [("n", "n"), ("l", "c rK")] taken_dropped, further [], given_each [], using []],
+  recall [("ps", "taken n (c rA)"), ("f", "f"), ("s", "s"), ("m", "m")] mark_rounds,
+  spec_given (0 - 1) ["c", "dropped n (c rA)", "dropped n (c rK)"],
+  given_by measure_laws, further measure_laws, given_each measure_laws, using (rolled_def :: measure_laws)]
+
+-- every marked place of A gets what S holds
+drop_rounds = theorem "drop_rounds" "∀c u v w. c rA = map fst ps ++ u ⇒ c rK = map snd ps ++ v ⇒ c rG2 = zeros (length ps) ++ w ⇒ length ps + length u = 32 ⇒ length ps + length v = 32 ⇒ length ps + length w = 32 ⇒ iter (length ps) ((((wheel rG2 ∘ wheel rK) ∘ wheel rA) ∘ either (Ring rK 0) ((copy (Lone fS) (Ring rA 0) ∘ copy (Ring rG2 0) (Ring rA 0)) ∘ copy (Ring rA 0) (Ring rG2 0)) still)) (stands c f s m) = stands (upd rA (u ++ map (λp. if snd p then f fS else fst p) ps) (upd rK (v ++ map snd ps) (upd rG2 (w ++ map (λp. snd p ∧ fst p) ps) c))) f s m" [
+  induction "ps",
+  rewrite (concat [iter_defs, map_defs, zeros_defs, length_defs, append_defs, [append_nil]]), unpack, using [upd_idle],
+  rewrite (concat [iter_defs, map_defs, zeros_defs, append_defs, size_laws]), unpack,
+  for_all_of ["snd p", "fst p", "f fS"] (using (concat [[append_assoc, either_def], action_laws, size_laws, append_defs]))]
+
+drop_works =
+  marked_def
+  theorem "drop_works" "length (c rA) = 32 ⇒ length (c rK) = 32 ⇒ c rG2 = zeros 32 ⇒ “drop marked” (stands c f s m) = stands (upd rA (map (λp. if snd p then f fS else fst p) (pairs (c rA) (c rK))) (upd rG2 (map (λp. snd p ∧ fst p) (pairs (c rA) (c rK))) c)) f s m"
+    (rewrite [means "drop marked"] :: whole_words drop_rounds "c rA" "c rK" [("f", "f"), ("s", "s"), ("m", "m")] ["c", "[]", "[]", "[]"])
+
+-- the number in the five low bits of a word
+amount_def =
+  place_defs
+  add_defs
+  if_defs
+  equation_of (name_for "amount" (term_of "λl. ((((if place 0 l then 1 else 0) + (if place 1 l then 2 else 0)) + (if place 2 l then 4 else 0)) + (if place 3 l then 8 else 0)) + (if place 4 l then 16 else 0)")) 1
+
+five_places = ["place 4 l", "place 3 l", "place 2 l", "place 1 l", "place 0 l"]
+
+amount_fits = theorem "amount_fits" "amount l < 32" [rewrite [amount_def], for_all_of five_places (using (add_defs ++ order_laws))]
+
+amount_within = theorem "amount_within" "¬32 < amount l" [rewrite [amount_def], for_all_of five_places (using (add_defs ++ order_laws))]
+
+-- Turned by n places and then by m. (A list of which n are taken away: xs ++ ys, and then
+-- m more.)
+rolled_none = theorem "rolled_none" "rolled 0 l = l" [rewrite (concat [[rolled_def, append_nil], taken_defs, dropped_defs])]
+
+taken_more = theorem "taken_more" "∀l. taken (n + m) l = taken n l ++ taken m (dropped n l)" [
+  induction "n", rewrite (concat [taken_defs, dropped_defs, add_defs, append_defs]), using (concat [taken_defs, dropped_defs, add_defs, append_defs])]
+
+dropped_more = theorem "dropped_more" "∀l. dropped (n + m) l = dropped m (dropped n l)" [
+  induction "n", rewrite (dropped_defs ++ add_defs), using (dropped_defs ++ add_defs)]
+
+taken_within = theorem "taken_within" "∀xs. ¬length xs < n ⇒ taken n (xs ++ ys) = taken n xs" [
+  induction "n", rewrite taken_defs, intro, induction "xs", rewrite (size_laws ++ order_laws), rewrite (concat [taken_defs, word_laws, size_laws, order_laws]), using []]
+
+dropped_within = theorem "dropped_within" "∀xs. ¬length xs < n ⇒ dropped n (xs ++ ys) = dropped n xs ++ ys" [
+  induction "n", rewrite dropped_defs, intro, induction "xs", rewrite (size_laws ++ order_laws), rewrite (concat [dropped_defs, word_laws, size_laws, order_laws]), using []]
+
+rolled_more = theorem "rolled_more" "¬less_by n (length l) < m ⇒ rolled m (rolled n l) = rolled (n + m) l" [
+  rewrite [rolled_def], unpack, using [taken_more, dropped_more, taken_within, dropped_within, length_dropped, append_assoc]]
+
+rolled_length = theorem "rolled_length" "¬length l < n ⇒ length (rolled n l) = length l" [
+  rewrite [rolled_def, length_append, length_dropped, taken_length, add_comm], unpack, using [less_by_back, add_comm]]
+
+less_by_more = theorem "less_by_more" "∀k. less_by (n + m) k = less_by m (less_by n k)" [induction "n", rewrite (less_by_defs ++ add_defs), using (less_by_defs ++ add_defs)]
+
+same_sum = theorem "same_sum" "same (n + m) x = same n x ++ same m x" [induction "n", rewrite (concat [same_defs, add_defs, append_defs]), using (concat [same_defs, add_defs, append_defs])]
+
+-- the marks after n turns, and after m more
+marks_clear = theorem "marks_clear" "¬less_by n 32 < m ⇒ taken m (marked n) = zeros m" [rewrite [marked_def], unpack, using [taken_within, zeros_length, taken_zeros]]
+
+marks_more = theorem "marks_more" "¬less_by n 32 < m ⇒ dropped m (marked n) ++ same m T = marked (n + m)" [
+  rewrite [marked_def], unpack, using [dropped_within, zeros_length, dropped_zeros, less_by_more, same_sum, append_assoc]]
+
+marked_length = theorem "marked_length" "¬32 < n ⇒ length (marked n) = 32" [
+  rewrite [marked_def, length_append, zeros_length, same_length, add_comm], unpack, using [less_by_back, add_comm]]
+
+-- one turn with a mark, as a turn by 1
+mark_once = theorem "mark_once" "length (c rA) = 32 ⇒ length (c rK) = 32 ⇒ taken 1 (c rK) = zeros 1 ⇒ “turn A, mark K” (stands c f s m) = stands (upd rA (rolled 1 (c rA)) (upd rK (dropped 1 (c rK) ++ same 1 T) c)) f s m" [
+  unpack, rewrite (concat [taken_defs, dropped_defs, same_defs, zeros_defs, [rolled_def]]), given_each (concat [taken_defs, zeros_defs, list_free]), using [mark_works]]
+
+marked_none = theorem "marked_none" "marked 0 = zeros 32" [rewrite (concat [[marked_def, append_nil], same_defs, less_by_defs])]
+
+fits_back = theorem "fits_back" "∀k. ¬k < n + m ⇒ ¬less_by n k < m" [
+  induction "n", rewrite (less_by_defs ++ add_defs),
+  intro, induction "k", rewrite (add_defs ++ order_laws), rewrite (concat [less_by_defs, pred_defs, add_defs, order_laws]), using []]
+
+fits_less = theorem "fits_less" "∀k. ¬k < n + m ⇒ ¬k < n" [
+  induction "n", rewrite [not_less_zero], intro, induction "k", rewrite (add_defs ++ order_laws), rewrite (add_defs ++ order_laws), using []]
+
+fits_right = theorem "fits_right" "∀k. ¬k < n + m ⇒ ¬k < m" [
+  induction "n", rewrite add_defs, intro, induction "k", rewrite (add_defs ++ order_laws), rewrite (add_defs ++ order_laws), unpack,
+  further [], forward [] less_down, impossible []]
+
+-- what is needed when A was turned by t places and K has t marks
+turn_laws : List Thm
+turn_laws = concat [[mark_once, mark_steps, rolled_more, rolled_length, marks_clear, marks_more, marked_length, fits_back, fits_less, upd_idle, either_def, still_def, stands_def, place_first], upd_laws, seen_defs, circle_free, add_defs, [add_zero]]
+
+-- n more, if the bit in B's hand holds
+turn_if = theorem "turn_if" "c rA = rolled t a ⇒ c rK = marked t ⇒ length a = 32 ⇒ ¬32 < t + n ⇒ either (Ring rB 0) (iter n “turn A, mark K”) still (stands c f s m) = stands (upd rA (rolled (t + (if first (c rB) then n else 0)) a) (upd rK (marked (t + (if first (c rB) then n else 0))) c)) f s m" [
+  unpack, forward [] fits_less, forward [] fits_right, split_on "first (c rB)", using turn_laws, using turn_laws]
+
+turn_if_once = theorem "turn_if_once" "c rA = rolled t a ⇒ c rK = marked t ⇒ length a = 32 ⇒ ¬32 < t + 1 ⇒ either (Ring rB 0) “turn A, mark K” still (stands c f s m) = stands (upd rA (rolled (t + (if first (c rB) then 1 else 0)) a) (upd rK (marked (t + (if first (c rB) then 1 else 0))) c)) f s m" [
+  unpack, forward [] fits_less, split_on "first (c rB)", using turn_laws, using turn_laws]
+
+five_low = "c rB = b0 :: b1 :: b2 :: b3 :: b4 :: r ⇒ length r = 27"
+
+turn_by_five = theorem "turn_by_five" (five_low ^ " ⇒ length a = 32 ⇒ c rA = rolled 0 a ⇒ c rK = marked 0 ⇒ “turn A by B” (stands c f s m) = stands (upd rA (rolled (amount (c rB)) a) (upd rK (marked (amount (c rB))) c)) f s m") [
+  unpack,
+  have "¬32 < (if b0 then 1 else 0) + 2" [for_all_of ["b0"] (using (add_defs ++ order_laws))],
+  have "¬32 < ((if b0 then 1 else 0) + (if b1 then 2 else 0)) + 4" [for_all_of ["b0", "b1"] (using (add_defs ++ order_laws))],
+  have "¬32 < (((if b0 then 1 else 0) + (if b1 then 2 else 0)) + (if b2 then 4 else 0)) + 8" [for_all_of ["b0", "b1", "b2"] (using (add_defs ++ order_laws))],
+  have "¬32 < ((((if b0 then 1 else 0) + (if b1 then 2 else 0)) + (if b2 then 4 else 0)) + (if b3 then 8 else 0)) + 16" [for_all_of ["b0", "b1", "b2", "b3"] (using (add_defs ++ order_laws))],
+  rewrite [means "turn A by B", amount_def], given_each measure_laws,
+  using (concat [[turn_if, turn_if_once, wheel_turns, wheel_steps, compose_def, upd_idle, place_first, place_next, append_assoc], upd_laws, measure_laws, first_defs, rest_defs, append_defs, list_free, circle_free])]
+
+five_apart = theorem "five_apart" "length l = 32 ⇒ (∃b0 b1 b2 b3 b4 r. l = b0 :: b1 :: b2 :: b3 :: b4 :: r ∧ length r = 27)" [
+  unpack, by_law [("l", "l"), ("n", "31")] [] list_split, opened, by_law [("l", "r"), ("n", "30")] [] list_split, opened,
+  by_law [("l", "r'"), ("n", "29")] [] list_split, opened, by_law [("l", "r''"), ("n", "28")] [] list_split, opened, by_law [("l", "r'''"), ("n", "27")] [] list_split, opened,
+  witness "h", witness "h'", witness "h''", witness "h'''", witness "h''''", witness "r''''", using []]
+
+turn_by_works = theorem "turn_by_works" "length (c rA) = 32 ⇒ length (c rB) = 32 ⇒ c rK = zeros 32 ⇒ “turn A by B” (stands c f s m) = stands (upd rA (rolled (amount (c rB)) (c rA)) (upd rK (marked (amount (c rB))) c)) f s m" [
+  unpack, by_law [("l", "c rB")] [] five_apart, opened,
+  recall [("a", "c rA"), ("c", "c"), ("f", "f"), ("s", "s"), ("m", "m"), ("b0", "b0"), ("b1", "b1"), ("b2", "b2"), ("b3", "b3"), ("b4", "b4"), ("r", "r")] turn_by_five,
+  given_by [rolled_none, marked_none], further [], given_each [], using []]
+
+-- what becomes of marked places and of the others
+keep_unmarked = theorem "keep_unmarked" "∀k. length l = k ⇒ map (λp. if snd p then x else fst p) (pairs l (zeros k)) = l" [
+  induction "l", rewrite (pairs_defs ++ map_defs),
+  intro, induction "k", rewrite size_laws, rewrite (concat [pairs_defs, map_defs, zeros_defs, size_laws, word_laws, fst_defs, snd_defs]), using []]
+
+fill_marked = theorem "fill_marked" "∀k. length l = k ⇒ map (λp. if snd p then x else fst p) (pairs l (same k T)) = same k x" [
+  induction "l", rewrite (concat [pairs_defs, map_defs, length_defs]), intro, induction "k", rewrite same_defs, rewrite num_free,
+  intro, induction "k", rewrite size_laws, rewrite (concat [pairs_defs, map_defs, same_defs, size_laws, word_laws, fst_defs, snd_defs]), using []]
+
+split_marks : String -> String -> List Tactic
+split_marks u v = [
+  recall [("x", "dropped n a"), ("y", "taken n a"), ("v", v)] pairs_append, spec_given (0 - 1) [u],
+  further measure_laws, given_each [], using (concat [[map_append, keep_unmarked, fill_marked], measure_laws])]
+
+marks_drop = theorem "marks_drop" "¬32 < n ⇒ length a = 32 ⇒ map (λp. if snd p then x else fst p) (pairs (rolled n a) (marked n)) = dropped n a ++ same n x"
+  ([rewrite [rolled_def, marked_def], unpack] ++ split_marks "zeros (less_by n 32)" "same n T")
+
+-- a word moved down by n places, and filled from above with x; and one moved up
+down_def =
+  dropped_defs
+  same_defs
+  append_defs
+  equation_of (name_for "down" (term_of "λn x l. dropped n l ++ same n x")) 3
+
+up_def =
+  taken_defs
+  same_defs
+  less_by_defs
+  append_defs
+  equation_of (name_for "up" (term_of "λn x l. same n x ++ taken (less_by n 32) l")) 3
+
+shift_laws : List Thm
+shift_laws = concat [[turn_by_works, drop_works, marks_drop, mark_once, amount_within, rolled_length, marked_length, rolled_more, marks_clear, marks_more, fits_back, compose_def, upd_idle, down_def, up_def, zeros_length], upd_laws, circle_free, flag_free]
+
+right_works = theorem "right_works" "length (c rA) = 32 ⇒ length (c rB) = 32 ⇒ c rK = zeros 32 ⇒ c rG2 = zeros 32 ⇒ “A := A >>> B” (stands c f s m) = stands (upd rA (down (amount (c rB)) (f fS) (c rA)) (upd rG2 (map (λp. snd p ∧ fst p) (pairs (rolled (amount (c rB)) (c rA)) (marked (amount (c rB))))) (upd rK (marked (amount (c rB))) c))) f s m" [
+  rewrite [means "A := A >>> B"], unpack, using shift_laws]
+
+taken_last = theorem "taken_last" "∀l. length l = Suc n ⇒ taken n l ++ [place n l] = l" [
+  induction "n",
+  intro, induction "l", rewrite size_laws, rewrite (concat [size_laws, [length_none], taken_defs, place_defs, word_laws]), unpack, using [],
+  intro, induction "l", rewrite size_laws, rewrite (concat [size_laws, taken_defs, [place_next], word_laws]), using []]
+
+-- first the sign is copied: A is turned until its highest bit is at hand, and once more
+right_signed_works = theorem "right_signed_works" "length (c rA) = 32 ⇒ length (c rB) = 32 ⇒ c rK = zeros 32 ⇒ c rG2 = zeros 32 ⇒ ¬f fS ⇒ “A := A >> B” (stands c f s m) = stands (upd rA (down (amount (c rB)) (place 31 (c rA)) (c rA)) (upd rG2 (map (λp. snd p ∧ fst p) (pairs (rolled (amount (c rB)) (c rA)) (marked (amount (c rB))))) (upd rK (marked (amount (c rB))) c))) (upd fS (place 31 (c rA)) f) s m" [
+  unpack,
+  have "(wheel rA ∘ copy (Ring rA 0) (Lone fS)) (iter 31 (wheel rA) (stands c f s m)) = stands c (upd fS (place 31 (c rA)) f) s m" [
+    using (concat [[wheel_steps, wheel_turns, lone_copied, compose_def, stands_def, place_first, upd_idle, taken_last, rest_append, rest_one], seen_defs, upd_laws, measure_laws, append_defs, circle_free, flag_free])],
+  rewrite [means "A := A >> B"], given_by [compose_def], using shift_laws]
+
+-- To move up by n places, A is turned down by 31 - n and once more, so by 32 - n; then the
+-- marks are turned over, so that the n lowest places are marked.
+
+over_rounds = theorem "over_rounds" "∀c u. c x = ps ++ u ⇒ length ps + length u = 32 ⇒ iter (length ps) (wheel x ∘ flip (Ring x 0)) (stands c f s m) = stands (upd x (u ++ map (λb. ¬b) ps) c) f s m"
+  (rounds [] [])
+
+over_works = theorem "over_works" "length (c x) = 32 ⇒ iter 32 (wheel x ∘ flip (Ring x 0)) (stands c f s m) = stands (upd x (map (λb. ¬b) (c x)) c) f s m" [
+  unpack, recall [("ps", "c x"), ("x", "x"), ("f", "f"), ("s", "s"), ("m", "m")] over_rounds, spec_given (0 - 1) ["c", "[]"],
+  given_by (append_nil :: append_defs ++ size_laws), further size_laws, given_each [], using []]
+
+over_zeros = theorem "over_zeros" "map (λb. ¬b) (zeros n) = same n T" [induction "n", rewrite (concat [map_defs, zeros_defs, same_defs]), using (concat [map_defs, zeros_defs, same_defs])]
+
+over_marks = theorem "over_marks" "map (λb. ¬b) (same n T) = zeros n" [induction "n", rewrite (concat [map_defs, zeros_defs, same_defs]), using (concat [map_defs, zeros_defs, same_defs])]
+
+marks_drop_over = theorem "marks_drop_over" "¬32 < n ⇒ length a = 32 ⇒ map (λp. if snd p then x else fst p) (pairs (rolled n a) (map (λb. ¬b) (marked n))) = same (less_by n 32) x ++ taken n a"
+  ([rewrite [rolled_def, marked_def, map_append, over_zeros, over_marks], unpack] ++ split_marks "same (less_by n 32) T" "zeros n")
+
+-- a word with its five low bits turned over
+low_over_def =
+  not_defs
+  dropped_defs
+  place_defs
+  equation_of (name_for "low_over" (term_of "λl. (¬place 0 l) :: (¬place 1 l) :: (¬place 2 l) :: (¬place 3 l) :: (¬place 4 l) :: dropped 5 l")) 1
+
+low_over_five = theorem "low_over_five" "low_over (b0 :: b1 :: b2 :: b3 :: b4 :: r) = (¬b0) :: (¬b1) :: (¬b2) :: (¬b3) :: (¬b4) :: r" [
+  rewrite (concat [[low_over_def, place_first, place_next], dropped_defs, first_defs, rest_defs])]
+
+iter_five = theorem "iter_five" "iter 5 g x = g (g (g (g (g x))))" [rewrite iter_defs]
+
+low_turned_over = theorem "low_turned_over" "length (c rB) = 32 ⇒ iter 27 (wheel rB) (iter 5 (wheel rB ∘ flip (Ring rB 0)) (stands c f s m)) = stands (upd rB (low_over (c rB)) c) f s m" [
+  unpack, by_law [("l", "c rB")] [] five_apart, opened, rewrite [iter_five],
+  using (concat [[low_over_five, hand_flips, wheel_turns, wheel_steps, compose_def, upd_idle, append_assoc], upd_laws, measure_laws, first_defs, rest_defs, append_defs, list_free])]
+
+-- 31 - n and one more is 32 - n
+amount_over = theorem "amount_over" "length l = 32 ⇒ amount (low_over l) + 1 = less_by (amount l) 32" [
+  unpack, by_law [("l", "l")] [] five_apart, opened, given_each [], using [low_over_five], rewrite [amount_def],
+  for_all_of ["b0", "b1", "b2", "b3", "b4"] (using (concat [[place_first, place_next], first_defs, add_defs, less_by_defs, pred_defs]))]
+
+amount_back = theorem "amount_back" "length l = 32 ⇒ less_by (less_by (amount l) 32) 32 = amount l" [
+  unpack, by_law [("l", "l")] [] five_apart, opened, rewrite [amount_def], given_each [],
+  for_all_of ["b0", "b1", "b2", "b3", "b4"] (using (concat [[place_first, place_next], first_defs, add_defs, less_by_defs, pred_defs]))]
+
+amount_room = theorem "amount_room" "¬32 < less_by (amount l) 32" [rewrite [amount_def], for_all_of five_places (using (concat [add_defs, less_by_defs, pred_defs, order_laws]))]
+
+amount_next = theorem "amount_next" "¬32 < amount l + 1" [rewrite [amount_def], for_all_of five_places (using (add_defs ++ order_laws))]
+
+low_over_length = theorem "low_over_length" "length l = 32 ⇒ length (low_over l) = 32" [rewrite [low_over_def], unpack, using measure_laws]
+
+left_works = theorem "left_works" "length (c rA) = 32 ⇒ length (c rB) = 32 ⇒ c rK = zeros 32 ⇒ c rG2 = zeros 32 ⇒ “A := A << B” (stands c f s m) = stands (upd rA (up (amount (c rB)) (f fS) (c rA)) (upd rB (low_over (c rB)) (upd rG2 (map (λp. snd p ∧ fst p) (pairs (rolled (less_by (amount (c rB)) 32) (c rA)) (map (λb. ¬b) (marked (less_by (amount (c rB)) 32))))) (upd rK (map (λb. ¬b) (marked (less_by (amount (c rB)) 32))) c)))) f s m" [
+  unpack,
+  have "¬less_by (amount (low_over (c rB))) 32 < 1" [rewrite [fits_back, amount_next]],
+  rewrite [means "A := A << B"],
+  using (concat [[low_turned_over, low_over_length, over_works, marks_drop_over, amount_over, amount_back, amount_room, length_map], shift_laws])]

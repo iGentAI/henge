@@ -1,0 +1,709 @@
+-- Tactics: finding proofs from the end.
+--
+-- A goal is what is wanted, with what is given. A tactic reduces a goal to others and
+-- knows how to make a theorem for it once those for the others are there. Tactics may
+-- be as wrong as they like: in the end the kernel makes the theorem, or nobody does.
+
+type Goal = Goal (List Thm) Term
+
+alias Tactic = Goal -> (List Goal, List Thm -> Thm)
+
+show_goal : Goal -> String
+show_goal (Goal given t) = str_concat [join "; " (map (\th -> show_term (said th)) given), "  wanted: ", show_term t]
+
+-- the variables in use in a goal
+used_in : Goal -> List Term
+used_in (Goal given t) = fold (\s th -> fold (\s u -> frees u s) (frees (said th) s) (assumed th)) (frees t []) given
+
+-- ---------------------------------------------------------------- taking apart
+
+-- ∀x. p: take any x. p ⇒ q: take p as given. ¬p: take p as given and look for F.
+intro : Tactic
+intro (Goal given t as g) = match t with
+  | App (Const "∀" _) (Lam x ty b) ->
+    let v = Named (variant (used_in g) x) ty
+    ([Goal given (open_with v b)], \ths -> gen v (head ths))
+  | App (App (Const "⇒" _) p) q -> ([Goal (given ++ [assume p]) q], \ths -> disch p (head ths))
+  | App (Const "¬" _) p -> ([Goal (given ++ [assume p]) fls], \ths -> not_intro p (head ths))
+  | _ -> fail ("intro: nothing to take apart in " ^ show_term t)
+
+-- do a tactic as often as it can be done
+repeatedly : Tactic -> Tactic
+repeatedly tac g =
+  let once = try Some (tac g) with
+    | Fail _ -> None
+  match once with
+    | None -> ([g], head)
+    | Some r -> then_all r (repeatedly tac)
+
+-- after one tactic, another for every goal that is left
+then_all : (List Goal, List Thm -> Thm) -> Tactic -> (List Goal, List Thm -> Thm)
+then_all (gs, just) tac =
+  let parts = map tac gs
+  let build parts ths = match parts with
+    | [] -> []
+    | (g, j) :: r ->
+      let n = length g
+      j (take n ths) :: build r (drop n ths)
+  (concat_map fst parts, \ths -> just (build parts ths))
+
+and_then : Tactic -> Tactic -> Tactic
+and_then a b g = then_all (a g) b
+
+intros : Tactic
+intros g = repeatedly intro g
+
+-- p ∧ q: one after the other; p ⇔ q: both ways
+split_goal : Tactic
+split_goal (Goal given t) = match t with
+  | App (App (Const "∧" _) p) q -> ([Goal given p, Goal given q], \ths -> conj (head ths) (nth ths 1))
+  | App (App (Const "=" _) p) q when type_of p == bool_ty -> ([Goal (given ++ [assume p]) q, Goal (given ++ [assume q]) p], \ths -> sym (deduct (nth ths 0) (nth ths 1)))
+  | _ -> fail "split_goal: neither ∧ nor ⇔"
+
+-- ---------------------------------------------------------------- rewriting
+
+-- a list of tactics as one, each for the first goal that is open
+and_then_each : List Tactic -> Tactic
+and_then_each tacs g = ([], \ths -> carry_out tacs g)
+
+-- change the goal by a conversion; nothing is left of it if it becomes T
+by_conv : Conv -> Tactic
+by_conv c (Goal given t) = match c t with
+  | None -> ([Goal given t], head)
+  | Some th ->
+    let r = right_of th
+    if same_term r tru then ([], \ths -> from_true th) else ([Goal given r], \ths -> eq_mp (sym th) (head ths))
+
+-- rewrite with laws, and tidy; `using` also uses what is given
+rewrite : List Thm -> Tactic
+rewrite ths g = by_conv (simplify (laws ths)) g
+
+using : List Thm -> Tactic
+using ths (Goal given _ as g) = by_conv (simplify (laws (given ++ ths))) g
+
+-- a tactic with something that rewriting may try besides its rules
+with_help : Conv -> Tactic -> Tactic
+with_help c tac g =
+  let before = !helper
+  helper := c
+  let r = try tac g with
+    | e ->
+      helper := before
+      raise e
+  helper := before
+  r
+
+-- a tactic for which conditions may have conditions, and so on, up to this depth
+deeply : Int -> Tactic -> Tactic
+deeply k tac g =
+  let before = !deepest_condition
+  deepest_condition := k
+  let r = try tac g with
+    | e ->
+      deepest_condition := before
+      raise e
+  deepest_condition := before
+  r
+
+-- ---------------------------------------------------------------- cases
+
+replace_free : Term -> Term -> Term -> Term
+replace_free v u t = match v with
+  | Named x ty -> (match close_over x ty t with
+    | Lam _ _ b -> open_with u b
+    | _ -> t)
+  | _ -> t
+
+variable_named : String -> Goal -> Term
+variable_named x g = match find (\v -> match v with
+    | Named y _ -> str_eq x y
+    | _ -> False) (used_in g) with
+  | Some v -> v
+  | None -> fail (str_concat ["there is no ", x, " in ", show_goal g])
+
+last_of_type names ty i = match names with
+  | [] -> "x" ^ str_int i
+  | _ -> nth names (min i (length names - 1))
+
+-- Induction on a variable. If nothing is given about it, each case may use the goal
+-- itself for the parts.
+induction : String -> Tactic
+induction x (Goal given t as g) =
+  let v = variable_named x g
+  if exists (\th -> exists (occurs v) (said th :: assumed th)) given then fail ("induction: something is given about " ^ x)
+  let ty = type_of v
+  let p = close_over x ty t
+  let avoid = used_in g
+  let case_of (c, parts) =
+    let (vs, _) = fold (\(vs, used) part ->
+      let base = if part == ty then x else (match part with
+        | TyVar _ -> "x"
+        | TyOp n _ -> if is_upper (str_at n 0) then chr (str_at n 0 + 32) else "p")
+      let w = Named (variant (without v used) base) part
+      (w :: vs, w :: used)) ([], avoid) parts
+    let vs = rev vs
+    let hyps = map (\w -> assume (replace_free v w t)) (filter (\w -> type_of w == ty) vs)
+    (vs, Goal (given ++ hyps) (replace_free v (made_of c ty vs) t))
+  let cases = map case_of (makers_of ty)
+  (map snd cases, \ths -> induct p (zip (map fst cases) ths) v)
+
+-- A part of the goal becomes a variable: what is then shown holds of anything in its place.
+-- What is given about that part stays behind, except for what is said of it, as of the new
+-- variable.
+in_general : String -> String -> Tactic
+in_general s x (Goal given t as g) =
+  let whole = read_as [] (used_in g) s (part_type (used_in g) s)
+  let v = Named (variant (used_in g) x) (type_of whole)
+  let put_for t = if same_term t whole then v else (match t with
+    | App f a -> App (put_for f) (put_for a)
+    | Lam n ty b -> Lam n ty (put_for b)
+    | _ -> t)
+  let about = filter (\th -> occurs whole (said th)) given
+  let goal = foldr (\th q -> implies (said th) q) about t
+  -- (after the variable is gone again, the conditions are met by what is given)
+  ([Goal [] (put_for goal)], \ths -> fold mp (inst [(v, whole)] (head ths)) about)
+
+-- the type of a term given as text
+part_type : List Term -> String -> HTy
+part_type known s =
+  meta_count := !meta_count + 1
+  type_of (read_as [] known s (TyVar ("?" ^ str_int !meta_count)))
+
+-- the two values of a truth value, whether a variable or not; it becomes given
+split_on : String -> Tactic
+split_on s (Goal given t as g) =
+  let c = read_statement (used_in g) s
+  let yes = assume c
+  let no = assume (negation c)
+  let law = bool_inst [("p", c), ("q", t)] by_two_cases
+  ([Goal (given ++ [yes]) t, Goal (given ++ [no]) t], \ths -> mp (mp law (disch c (head ths))) (disch (negation c) (nth ths 1)))
+
+by_two_cases = tautology "(p ⇒ q) ⇒ (¬p ⇒ q) ⇒ q"
+
+-- look at all values of every variable that has only a few
+all_values : Tactic
+all_values (Goal given t as g) =
+  let small v = match type_of v with
+    | TyOp n [] -> (match tbl_get shapes n with
+      | Some (s : Shape) -> every (\(_, ps) -> ps == []) s.makers
+      | None -> False)
+    | _ -> False
+  let fixed v = exists (\th -> exists (occurs v) (said th :: assumed th)) given
+  match filter (\v -> small v && not (fixed v)) (rev (frees t [])) with
+    | Named x _ :: _ -> and_then (induction x) all_values g
+    | _ -> ([g], head)
+
+-- The parts of a statement that are statements themselves but not put together by the
+-- connectives: whatever they say, for logic each is only true or false.
+atoms_in : Term -> List Term -> List Term
+atoms_in t seen = match t with
+  | Const "T" _ -> seen
+  | Const "F" _ -> seen
+  | App (Const "¬" _) p -> atoms_in p seen
+  | App (App (Const "∧" _) p) q -> atoms_in q (atoms_in p seen)
+  | App (App (Const "∨" _) p) q -> atoms_in q (atoms_in p seen)
+  | App (App (Const "⇒" _) p) q -> atoms_in q (atoms_in p seen)
+  | App (App (Const "⊕" _) p) q -> atoms_in q (atoms_in p seen)
+  | App (App (Const "=" _) p) q when type_of p == bool_ty -> atoms_in q (atoms_in p seen)
+  | _ -> if has_term t seen then seen else t :: seen
+
+-- What is wanted follows from what is given by logic alone: with a new variable for each
+-- such part, all values are tried; then the parts are put back.
+by_logic : Tactic
+by_logic (Goal given t) =
+  let whole = foldr (\th q -> implies (said th) q) given t
+  let atoms = atoms_in whole []
+  if length atoms > 8 then fail "by_logic: too many different parts"
+  let vars = mapi (\i a -> (Named ("part " ^ str_int i) bool_ty, a)) atoms
+  let hide t = match find (\(_, a) -> same_term a t) vars with
+    | Some (v, _) -> v
+    | None -> (match t with
+      | App f x -> App (hide f) (hide x)
+      | _ -> t)
+  let law = inst vars (truth_table (hide whole))
+  ([], \ths -> fold mp law given)
+
+-- ---------------------------------------------------------------- using theorems
+
+exactly : Thm -> Tactic
+exactly th (Goal _ t) = ([], \ths -> match term_match [] (said th) t with
+  | Some s -> use_at s th
+  | None -> fail (str_concat ["this is not ", show_term t]))
+
+-- from a ⇒ b ⇒ c, to prove c, prove a and b
+apply_law : Thm -> Tactic
+apply_law th (Goal given t) =
+  let th = spec_all [] th
+  let try_at th premises = match term_match (fold (\s u -> frees u s) [] (assumed th)) (said th) t with
+    | Some s -> Some (s, premises)
+    | None -> (match said th with
+      | App (App (Const "⇒" _) p) _ -> try_at (undisch th) (premises ++ [p])
+      | _ -> None)
+  -- match the conclusion before anything is assumed
+  let conclusion u n = match u with
+    | App (App (Const "⇒" _) p) q -> (match term_match [] u t with
+      | Some s -> Some (s, n)
+      | None -> conclusion q (n + 1))
+    | _ -> (match term_match [] u t with
+      | Some s -> Some (s, n)
+      | None -> None)
+  match conclusion (said th) 0 with
+    | None -> fail (str_concat ["apply_law: ", show_term (said th), " does not lead to ", show_term t])
+    | Some (s, n) ->
+      let law = use_at s th
+      let goals u n = if n == 0 then []
+        else
+          let (p, q) = parts_of u
+          p :: goals q (n - 1)
+      (map (Goal given) (goals (said law) n), \ths -> fold mp law ths)
+
+witness : String -> Tactic
+witness s (Goal given t as g) = match t with
+  | App (Const "∃" _) (Lam _ ty _) -> witness_term (read_as [] (used_in g) s ty) g
+  | _ -> fail "witness: not a statement about some"
+
+witness_term : Term -> Tactic
+witness_term u (Goal given t) = match t with
+  | App (Const "∃" _) (Lam _ _ b as p) -> ([Goal given (open_with u b)], \ths -> exists_intro p u (eq_mp (sym (refl (open_with u b))) (head ths)))
+  | _ -> fail "witness: not a statement about some"
+
+-- prove something on the way; then it is given
+have : String -> List Tactic -> Tactic
+have s tacs (Goal given t as g) =
+  let p = read_statement (used_in g) s
+  let th = carry_out tacs (Goal given p)
+  ([Goal (given ++ [assume p]) t], \ths -> cut_hyp th (head ths))
+
+-- ---------------------------------------------------------------- what is given
+--
+-- The tactics so far take the goal apart. These reason from what is given.
+
+-- does a term contain no variable that is bound outside it?
+no_loose : Term -> Bool
+no_loose t =
+  let go k t = match t with
+    | Bound i -> i < k
+    | App f x -> go k f && go k x
+    | Lam _ _ b -> go (k + 1) b
+    | _ -> True
+  go 0 t
+
+-- One step of opening: p ∧ q given, then both are; ∃x. p given, then let x be such a one.
+open_given : Tactic
+open_given (Goal given t as g) =
+  let opens th = match said th with
+    | App (App (Const "∧" _) _) _ -> True
+    | App (Const "∃" _) (Lam _ _ _) -> True
+    | _ -> False
+  match find opens given with
+    | None -> fail "open_given: nothing to open"
+    | Some th ->
+      let rest = filter (\o -> not (same o th)) given
+      match said th with
+        | App (Const "∃" _) (Lam x ty b) ->
+          let v = Named (variant (used_in g) x) ty
+          ([Goal (rest ++ [assume (open_with v b)]) t], \ths -> choose v th (head ths))
+        | _ -> ([Goal (rest ++ [conj_left th, conj_right th]) t], head)
+
+opened : Tactic
+opened g = repeatedly open_given g
+
+-- take apart whatever can be, in the goal and in what is given
+unpack : Tactic
+unpack g = repeatedly (\g -> match try Some (intro g) with
+    | Fail _ -> None with
+  | Some r -> r
+  | None -> open_given g) g
+
+-- For each of these variables one with a name that occurs nowhere else: not among those to
+-- be avoided, and not twice among the new ones.
+renamed : List Term -> List Term -> List (Term, Term)
+renamed avoid vars = match vars with
+  | [] -> []
+  | (Named x ty as v) :: r ->
+    let w = Named (variant avoid (x ^ "'")) ty
+    (v, w) :: renamed (w :: avoid) r
+  | v :: r -> (v, v) :: renamed avoid r
+
+-- the free variables of a law under names that occur nowhere else
+apart_from : List Term -> Thm -> Thm
+apart_from avoid th =
+  let fixed = fold (\s t -> frees t s) [] (assumed th)
+  let mine = filter (\v -> not (has_term v fixed)) (frees (said th) [])
+  if mine == [] then th else inst (renamed (mine ++ avoid) mine) th
+
+-- What follows from a law if its premises are among what is given, or plain from that and
+-- other laws. `own` are the variables of the goal, which stand for themselves.
+conclusions : List Rule -> List Term -> List Thm -> Thm -> List Thm
+conclusions plain own given law =
+  let simple = simplify plain
+  let leads_on t = match t with
+    | App (Const "∀" _) (Lam _ _ b) -> leads_on b
+    | App (App (Const "⇒" _) _) _ -> True
+    | _ -> False
+  -- what no premise has told stays open: it holds of all
+  let close_up th fixed = fold (\th v -> if has_term v fixed then th else gen v th) th (frees (said th) [])
+  let go th fixed = if not (leads_on (said th)) then [close_up th fixed] else
+      match said th with
+        | App (Const "∀" _) (Lam x ty b) ->
+          let v = Named (variant (frees (said th) fixed) (x ^ "'")) ty
+          go (spec v th) fixed
+        | App (App (Const "⇒" _) p) q ->
+          let by g = match term_match fixed p (said g) with
+            | None -> []
+            | Some s ->
+              let th2 = mp (use_at s th) g
+              go th2 (fold (\s (_, u) -> frees u s) fixed (snd s))
+          let found = concat_map by given
+          if found != [] || exists (\v -> not (has_term v fixed)) (frees p []) then found
+          else (match (try simple p with
+            | Fail _ -> None) with
+            | Some e when same_term (right_of e) tru -> go (mp th (from_true e)) fixed
+            | _ -> [])
+        | _ -> [th]
+  go law (fold (\s t -> frees t s) own (assumed law))
+
+-- reason forward with a law: its conclusion is given from now on
+forward : List Thm -> Thm -> Tactic
+forward ls law (Goal given t as g) =
+  let news = filter (\th -> not (exists (\o -> same_term (said o) (said th)) given)) (conclusions (laws (given ++ ls)) (used_in g) given (apart_from (used_in g) law))
+  if news == [] then fail (str_concat ["forward: nothing new follows by ", show_term (said law), "   in   ", show_goal g])
+  ([Goal (given ++ news) t], head)
+
+-- a law with some of its variables put in, read where the goal's own names are known
+at_values : List (String, String) -> Thm -> Goal -> Thm
+at_values values law (Goal given t as g) =
+  let own = used_in g
+  let vars = frees (said law) []
+  let name v = match v with
+    | Named x _ -> x
+    | _ -> ""
+  if not (every (\(x, _) -> exists (\v -> str_eq (name v) x) vars) values) then fail ("at_values: no such variable in " ^ show_term (said law))
+  -- If the law speaks of things of any type, the values say of which.
+  let put_value v s =
+    let ty = type_of v
+    (v, if ty_vars ty [] == [] then read_as [] own s ty else read_as [] own s (part_type own s))
+  let told = filter_map (\v -> match assoc (name v) values with
+    | Some s -> Some (put_value v s)
+    | None -> None) vars
+  let tys = fold (\tys (v, t) -> match ty_match (type_of v) (type_of t) tys with
+    | Some s -> s
+    | None -> fail (str_concat ["at_values: ", name v, " cannot be ", show_term t])) [] told
+  let law = if tys == [] then law else inst_type tys law
+  let fit v = retype tys v
+  -- the others get names that nothing here has
+  let others = map fit (filter (\v -> not (exists (\(w, _) -> same_term v w) told)) vars)
+  inst (map (\(v, t) -> (fit v, t)) told ++ renamed (own ++ map fit vars) others) law
+
+-- reason forward with a law at some values
+by_law : List (String, String) -> List Thm -> Thm -> Tactic
+by_law values ls law (Goal given t as g) =
+  let news = filter (\th -> not (exists (\o -> same_term (said o) (said th)) given)) (conclusions (laws (given ++ ls)) (used_in g) given (at_values values law g))
+  if news == [] then fail (str_concat ["by_law: nothing new follows by ", show_term (said law), "   in   ", show_goal g])
+  ([Goal (given ++ news) t], head)
+
+-- A law at some values is given from now on, whether its premises are met or not.
+recall : List (String, String) -> Thm -> Tactic
+recall values law (Goal given t as g) =
+  let own = used_in g
+  let th = at_values values law g
+  let others = filter (\v -> not (has_term v own)) (frees (said th) [])
+  ([Goal (given ++ [fold (\th v -> gen v th) th others]) t], head)
+
+-- A theorem from elsewhere is given from now on, if all that it assumes is.
+known : Thm -> Tactic
+known th (Goal given t) =
+  let meet th h = match find (\g -> same_term (said g) h) given with
+    | Some g -> cut_hyp g th
+    | None -> fail ("known: this is not given:  " ^ show_term h)
+  ([Goal (given ++ [fold meet th (assumed th)]) t], head)
+
+-- rewrite everything that is given
+given_by : List Thm -> Tactic
+given_by ls (Goal given t) =
+  let c = simplify (laws ls)
+  let one th = match c (said th) with
+    | None -> th
+    | Some e -> eq_mp e th
+  ([Goal (map one given) t], head)
+
+-- Simplify each fact that is given by all the others. (What is said of all, or under
+-- conditions, is left as it is: those are the laws. A fact that follows from a law is kept,
+-- because somebody took the trouble to find it; one that follows from other facts is not.)
+given_each : List Thm -> Tactic
+given_each ls (Goal given t) =
+  let once given =
+    let go before rest changed = match rest with
+      | [] -> (rev before, changed)
+      | th :: more ->
+        if is_law th then go (th :: before) more changed
+        else match simplify (laws (before ++ more ++ ls)) (said th) with
+          | None -> go (th :: before) more changed
+          | Some e ->
+            if not (same_term (right_of e) tru) then go (eq_mp e th :: before) more True
+            else match simplify (laws (filter (\o -> not (is_law o)) (before ++ more))) (said th) with
+              | Some e when same_term (right_of e) tru -> go before more changed
+              | _ -> go (th :: before) more changed
+    go [] given False
+  -- what one fact has become may say more about those before it
+  let again given k =
+    let (new, changed) = once given
+    if changed && k > 1 then again new (k - 1) else new
+  ([Goal (again given 4) t], head)
+
+-- the same with everything given that says what follows from what, all at once
+further : List Thm -> Tactic
+further ls (Goal given t as g) =
+  let rules = laws (given ++ ls)
+  let own = used_in g
+  let all = concat_map (conclusions rules own given) (filter is_law given)
+  let news = fold (\acc th -> if exists (\o -> same_term (said o) (said th)) (given ++ acc) then acc else acc ++ [th]) [] all
+  if news == [] then fail ("further: nothing new follows in  " ^ show_goal g)
+  ([Goal (given ++ news) t], head)
+
+-- use the k-th of what is given, counted from 0, or from the last if negative
+given_at : Int -> (Thm -> Tactic) -> Tactic
+given_at k f (Goal given _ as g) = f (nth given (if k < 0 then length given + k else k)) g
+
+-- Something new is given. If it says what a variable is, that is put everywhere; and if what
+-- was given cannot be so any more, there is nothing left to show.
+settle : Thm -> Goal -> (List Goal, List Thm -> Thm)
+settle new (Goal given t) =
+  let names v u = match v with
+    | Named _ _ -> not (occurs v u)
+    | _ -> False
+  let rule = match said new with
+    | App (App (Const "=" _) a) b -> if names a b then Some new else if names b a then Some (sym new) else None
+    | _ -> None
+  match rule with
+    | None -> ([Goal (given ++ [new]) t], head)
+    | Some e ->
+      let conv = rules_conv [{ rule_of e with swaps = False }]
+      -- (what a λ or ∀ binds must not be taken for the variable we speak of)
+      let own = frees (said e) []
+      let put_into th = match deep own conv (said th) with
+        | None -> th
+        | Some r -> eq_mp r th
+      let given2 = map put_into given
+      by_conv (deep own conv) (Goal (given2 ++ [new]) t)
+
+-- is something given that cannot be so, by the laws at hand?
+impossible : List Thm -> Tactic
+impossible ls (Goal given t as g) =
+  let go before rest = match rest with
+    | [] -> fail ("impossible: all of this can be so:  " ^ show_goal g)
+    | th :: more -> if same_term (said th) fls then ([], \ths -> absurd t th) else
+      let c = simplify (laws (before ++ more ++ ls))
+      (match c (said th) with
+        | Some e when same_term (right_of e) fls -> ([], \ths -> absurd t (eq_mp e th))
+        | _ -> go (th :: before) more)
+  go [] given
+
+-- either way of a statement given as a term
+split_by : Term -> Tactic
+split_by c (Goal given t) =
+  let yes = assume c
+  let no = assume (negation c)
+  let law = bool_inst [("p", c), ("q", t)] by_two_cases
+  let (g1, j1) = settle yes (Goal given t)
+  let (g2, j2) = settle no (Goal given t)
+  let n = length g1
+  (g1 ++ g2, \ths -> mp (mp law (disch c (j1 (take n ths)))) (disch (negation c) (j2 (drop n ths))))
+
+-- the conditions in a term: what stands after an if
+conditions_of : Term -> List Term -> List Term
+conditions_of t seen = match t with
+  | App (App (App (Const "if" _) c) a) b ->
+    let more = conditions_of b (conditions_of a (conditions_of c seen))
+    if no_loose c && not (has_term c more) then c :: more else more
+  | App f x -> conditions_of x (conditions_of f seen)
+  | Lam _ _ b -> conditions_of b seen
+  | _ -> seen
+
+-- look at both sides of one of these conditions
+split_one_of : List Term -> Tactic
+split_one_of cs =
+  -- of a condition made of several parts, one part; best one that says what a variable is
+  let parts = rev (atoms_in (last cs) [])
+  let tells p = match p with
+    | App (App (Const "=" _) (Named _ _)) _ -> True
+    | App (App (Const "=" _) _) (Named _ _) -> True
+    | _ -> False
+  match find tells parts with
+    | Some p -> split_by p
+    | None -> split_by (if parts == [] then last cs else head parts)
+
+split_if : Tactic
+split_if (Goal given t as g) = match conditions_of t [] with
+  | [] -> fail ("split_if: no condition in  " ^ show_goal g)
+  | cs -> split_one_of cs g
+
+-- is it a law, said of all or under conditions, rather than a fact?
+is_law : Thm -> Bool
+is_law th = match said th with
+  | App (Const "∀" _) _ -> True
+  | App (App (Const "⇒" _) _) _ -> True
+  | _ -> False
+
+-- F is given: then there is nothing to show
+from_nothing : Tactic
+from_nothing (Goal given t) = match find (\th -> same_term (said th) fls) given with
+  | Some th -> ([], \ths -> absurd t th)
+  | None -> fail "from_nothing: F is not given"
+
+-- what is wanted is given
+as_given : Tactic
+as_given (Goal given t as g) = match find (\th -> same_term (said th) t) given with
+  | Some th -> ([], \ths -> th)
+  | None -> fail ("as_given: this is not given:  " ^ show_goal g)
+
+attempt : Tactic -> Goal -> Maybe (List Goal, List Thm -> Thm)
+attempt tac g = try Some (tac g) with
+  | Fail _ -> None
+
+-- do it if it can be done
+perhaps : Tactic -> Tactic
+perhaps tac g = match attempt tac g with
+  | Some r -> r
+  | None -> ([g], head)
+
+-- one tactic, or if it cannot be done, another
+or_else : Tactic -> Tactic -> Tactic
+or_else a b g = match attempt a g with
+  | Some r -> r
+  | None -> b g
+
+-- for a step that should leave nothing open
+closing : Tactic -> Tactic
+closing tac g = match tac g with
+  | ([], just) -> ([], just)
+  | (left :: _, _) -> fail ("this should have been the end, but there is still  " ^ show_goal left)
+
+-- Rewrite with what is given and some laws, and look at both sides of every condition that
+-- cannot be decided: first of those in the goal, then of those in what is given.
+crunch : List Thm -> Tactic
+crunch ls = crunch_within 12 ls
+
+-- If so many conditions on the way have not decided the matter, more will not either.
+crunch_within : Int -> List Thm -> Tactic
+crunch_within depth ls g = then_all (using ls g) (\g ->
+  if depth == 0 then fail ("crunch: too many cases; one is   " ^ show_goal g)
+  match attempt split_if g with
+  | Some r -> then_all r (crunch_within (depth - 1) ls)
+  | None -> then_all (given_each ls g) (\(Goal given _ as g) -> match attempt from_nothing g with
+    | Some r -> r
+    | None -> (match fold (\cs th -> if is_law th then cs else conditions_of (said th) cs) [] given with
+      | [] -> using ls g
+      | cs -> then_all (split_one_of cs g) (crunch_within (depth - 1) ls))))
+
+-- two functions are equal if their values always are
+pointwise : Tactic
+pointwise (Goal given t as g) = match t with
+  | App (App (Const "=" _) f) h -> (match type_of f with
+    | TyOp "→" [a, _] ->
+      let v = Named (variant (used_in g) "x") a
+      ([Goal given (eq_term (App f v) (App h v))], \ths -> extension v (head ths))
+    | _ -> fail "pointwise: these are not functions")
+  | _ -> fail "pointwise: not an equation"
+
+conjuncts_of : Term -> List Term
+conjuncts_of t = match t with
+  | App (App (Const "∧" _) a) b -> conjuncts_of a ++ conjuncts_of b
+  | _ -> [t]
+
+-- ∃x. p is wanted: find one for which a part of p is given
+find_one : Tactic
+find_one (Goal given t as g) = match t with
+  | App (Const "∃" _) (Lam x ty b as p) ->
+    let v = Named (variant (used_in g) (x ^ "?")) ty
+    let fixed = used_in g
+    let parts = filter (occurs v) (conjuncts_of (open_with v b))
+    let by part = find_map (\th -> match term_match fixed part (said th) with
+      | Some (_, s) -> (match find (\(w, _) -> same_term w v) s with
+        | Some (_, u) -> Some u
+        | None -> None)
+      | None -> None) (rev given)
+    (match find_map by parts with
+      | Some u -> ([Goal given (open_with u b)], \ths -> exists_intro p u (head ths))
+      | None -> fail ("find_one: none is given for  " ^ show_goal g))
+  | _ -> fail "find_one: not a statement about some"
+
+-- ∀x is given, and wanted only for this one: it takes the place of the other
+spec_only : Int -> List String -> Tactic
+spec_only k terms (Goal given t as g) =
+  let (gs, just) = spec_given k terms g
+  match gs with
+    | [Goal more t2] -> ([Goal (mapi (\i th -> if i == k then last more else th) given) t2], just)
+    | _ -> (gs, just)
+
+-- the same for what is given in these words
+spec_that : String -> List String -> Tactic
+spec_that s terms (Goal given t as g) =
+  let wanted = read_statement (used_in g) s
+  let index k ths = match ths with
+    | [] -> fail ("spec_that: this is not given:  " ^ s)
+    | th :: r -> if same_term (said th) wanted then k else index (k + 1) r
+  spec_given (index 0 given) terms g
+
+-- ∀x is given, and wanted for this one as well
+spec_given : Int -> List String -> Tactic
+spec_given k terms (Goal given t as g) =
+  let th = nth given (if k < 0 then length given + k else k)
+  let go th ts = match ts with
+    | [] -> th
+    | s :: r -> (match said th with
+      | App (Const "∀" _) (Lam _ ty _) -> go (spec (read_as [] (used_in g) s ty) th) r
+      | _ -> fail "spec_given: not about all")
+  ([Goal (given ++ [go th terms]) t], head)
+
+-- a law with all its premises among what is assumed, and then with theorems for them
+open_law : Thm -> Thm
+open_law th = match said th with
+  | App (App (Const "⇒" _) _) _ -> open_law (undisch th)
+  | _ -> th
+
+with_premises : Thm -> List Thm -> Thm
+with_premises th ps = fold (\th p -> cut_hyp p th) th ps
+
+-- what a term applies, and to what
+spread : Term -> (Term, List Term)
+spread t =
+  let go t args = match t with
+    | App f x -> go f (x :: args)
+    | _ -> (t, args)
+  go t []
+
+-- The same with the word that is applied, as it is written; empty if it is none.
+in_words : Term -> (String, List Term)
+in_words t = match spread t with
+  | (Const k _, args) -> (as_written k, args)
+  | (_, args) -> ("", args)
+
+-- ---------------------------------------------------------------- whole proofs
+
+-- Each tactic is for the first goal that is open.
+carry_out : List Tactic -> Goal -> Thm
+carry_out tacs g =
+  let solve tacs g = match tacs with
+    | [] -> fail ("still open: " ^ show_goal g)
+    | t :: r ->
+      let (gs, just) = t g
+      let all r gs = match gs with
+        | [] -> (r, [])
+        | g :: more ->
+          let (r2, th) = solve r g
+          let (r3, ths) = all r2 more
+          (r3, th :: ths)
+      let (r2, ths) = all r gs
+      (r2, just ths)
+  let (left, th) = solve tacs g
+  if left != [] then fail "more tactics than goals"
+  th
+
+prove : String -> List Tactic -> Thm
+prove s tacs =
+  let t = statement s
+  let th = carry_out tacs (Goal [] t)
+  givens_known := itbl ()
+  if not (same_term (said th) t) || assumed th != [] then fail ("something else was proved: " ^ show_thm th)
+  th

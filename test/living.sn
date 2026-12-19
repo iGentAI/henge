@@ -1,0 +1,60 @@
+-- Exercises evaluation and redefinition inside a running world.
+area_of w h = w * h
+
+describe n = str_concat ["area ", str_int (area_of n 3)]
+
+kind_of x = if x > 10 then "big" else "small"
+
+-- a diamond: top uses base directly and through middle
+diamond_base x = x + 1
+
+diamond_middle x = diamond_base x
+
+diamond_top x = str_concat [show_thing (diamond_middle x), "/", show_thing (diamond_base x)]
+
+show_thing x = show_value t_int (addr x)
+
+report_kind n = kind_of (n + 5)
+
+-- needs kind_of to return a String
+loud_kind n = kind_of n ^ "!"
+
+show_reply r = match r with
+  | Reply t v -> str_concat [show_value t v, " : ", show_ty t]
+  | Refused m -> "refused: " ^ m
+
+get_def n = match get_global n with
+  | Some g -> g
+  | None -> fail ("no " ^ n)
+
+change n text = try str_int (redefine (get_def n) text) with
+  | Fail m -> "kept: " ^ m
+
+living_said = ref ""
+
+living_test () =
+  let out = ref []
+  let say s = out := s :: !out
+  let q s = say (str_concat [s, " = ", show_reply (ask_for s)])
+  iter q ["1 + 2 * 3", "map (\\x -> x * x) (range 1 5)", "[Some \"a\\nb\", None]", "(1, True, \"x\")", "\\x -> x + 1", "str_len", "let a = 5\nlet b = a * a\na + b", "1 + \"a\"", "foo 3", "[1, 2", "{ px = 1 }", "array 3 7", "ref (Some (0 - 4))", "Fail \"x\"", "fail \"oops\"", "nth [1, 2] 9", "view.zoom", "describe 7", "fold"]
+  say (change "area_of" "area_of w h = w * h * 100")
+  q "describe 7"
+  -- a type error in a user of the definition must keep everything as it was
+  say (change "kind_of" "kind_of x = x * 2")
+  q "report_kind 9"
+  say (change "kind_of" "kind_of : Int -> String\nkind_of x = str_concat [\"exactly \", str_int x]")
+  q "report_kind 9"
+  say (change "kind_of" "kind_of x = oops x")
+  q "report_kind 9"
+  q "diamond_top 4"
+  say (change "diamond_base" "diamond_base x = [x]")
+  say (show_ty (get_def "diamond_middle").gty)
+  ignore (define_new "test" "it = 99")
+  q "it + 1"
+  q "1 + 1"
+  q "it + 2"
+  ignore (define_new "test" "triple x = x * 3")
+  q "triple (area_of 1 1)"
+  say (try (define_new "test" "triple x = 1").gname with
+    | Fail m -> explain m)
+  living_said := join "\n" (rev !out)

@@ -1,0 +1,470 @@
+-- Prelude: the everyday vocabulary. Everything here is ordinary Sarsen.
+
+type Maybe a = None | Some a
+
+type Exn = Fail String | Quit
+
+-- Stop with a message. Caught by the nearest enclosing `try`.
+fail : String -> a
+fail msg = raise (Fail msg)
+
+id x = x
+
+const x y = x
+
+fst (a, b) = a
+
+snd (a, b) = b
+
+min a b = if a < b then a else b
+
+max a b = if a > b then a else b
+
+abs a = if a < 0 then 0 - a else a
+
+sign a = if a < 0 then 0 - 1 else if a > 0 then 1 else 0
+
+clamp lo hi x = if x < lo then lo else if x > hi then hi else x
+
+ignore x = ()
+
+-- ---------------------------------------------------------------- lists
+
+length : List a -> Int
+length xs =
+  let go xs n = match xs with
+    | [] -> n
+    | _ :: r -> go r (n + 1)
+  go xs 0
+
+rev_onto : List a -> List a -> List a
+rev_onto xs acc = match xs with
+  | [] -> acc
+  | x :: r -> rev_onto r (x :: acc)
+
+rev : List a -> List a
+rev xs = rev_onto xs []
+
+map : (a -> b) -> List a -> List b
+map f xs = match xs with
+  | [] -> []
+  | x :: r ->
+    let y = f x
+    y :: map f r
+
+mapi : (Int -> a -> b) -> List a -> List b
+mapi f xs =
+  let go i xs = match xs with
+    | [] -> []
+    | x :: r ->
+      let y = f i x
+      y :: go (i + 1) r
+  go 0 xs
+
+iter : (a -> b) -> List a -> Unit
+iter f xs = match xs with
+  | [] -> ()
+  | x :: r ->
+    ignore (f x)
+    iter f r
+
+iteri : (Int -> a -> b) -> List a -> Unit
+iteri f xs =
+  let go i xs = match xs with
+    | [] -> ()
+    | x :: r ->
+      ignore (f i x)
+      go (i + 1) r
+  go 0 xs
+
+filter : (a -> Bool) -> List a -> List a
+filter p xs = match xs with
+  | [] -> []
+  | x :: r -> if p x then x :: filter p r else filter p r
+
+-- fold from the left: fold f z [a, b] = f (f z a) b
+fold : (b -> a -> b) -> b -> List a -> b
+fold f acc xs = match xs with
+  | [] -> acc
+  | x :: r -> fold f (f acc x) r
+
+-- fold from the right: foldr f [a, b] z = f a (f b z)
+foldr : (a -> b -> b) -> List a -> b -> b
+foldr f xs z = match xs with
+  | [] -> z
+  | x :: r -> f x (foldr f r z)
+
+exists : (a -> Bool) -> List a -> Bool
+exists p xs = match xs with
+  | [] -> False
+  | x :: r -> p x || exists p r
+
+every : (a -> Bool) -> List a -> Bool
+every p xs = match xs with
+  | [] -> True
+  | x :: r -> p x && every p r
+
+find : (a -> Bool) -> List a -> Maybe a
+find p xs = match xs with
+  | [] -> None
+  | x :: r -> if p x then Some x else find p r
+
+find_map : (a -> Maybe b) -> List a -> Maybe b
+find_map f xs = match xs with
+  | [] -> None
+  | x :: r -> match f x with
+    | None -> find_map f r
+    | y -> y
+
+concat : List (List a) -> List a
+concat xss = foldr append xss []
+
+concat_map : (a -> List b) -> List a -> List b
+concat_map f xs = match xs with
+  | [] -> []
+  | x :: r ->
+    let y = f x
+    append y (concat_map f r)
+
+nth : List a -> Int -> a
+nth xs n = match xs with
+  | [] -> fail "nth"
+  | x :: r -> if n == 0 then x else nth r (n - 1)
+
+take n xs = match xs with
+  | [] -> []
+  | x :: r -> if n <= 0 then [] else x :: take (n - 1) r
+
+drop n xs = if n <= 0 then xs else match xs with
+  | [] -> []
+  | _ :: r -> drop (n - 1) r
+
+last : List a -> a
+last xs = match xs with
+  | [] -> fail "last"
+  | [x] -> x
+  | _ :: r -> last r
+
+head : List a -> a
+head xs = match xs with
+  | x :: _ -> x
+  | [] -> fail "head"
+
+tail : List a -> List a
+tail xs = match xs with
+  | _ :: r -> r
+  | [] -> fail "tail"
+
+zip : List a -> List b -> List (a, b)
+zip xs ys = match (xs, ys) with
+  | (x :: r, y :: s) -> (x, y) :: zip r s
+  | _ -> []
+
+partition : (a -> Bool) -> List a -> (List a, List a)
+partition p xs = match xs with
+  | [] -> ([], [])
+  | x :: r ->
+    let (a, b) = partition p r
+    if p x then (x :: a, b) else (a, x :: b)
+
+-- range a b = [a, a+1, .. b]
+range : Int -> Int -> List Int
+range a b = if a > b then [] else a :: range (a + 1) b
+
+replicate : Int -> a -> List a
+replicate n x = if n <= 0 then [] else x :: replicate (n - 1) x
+
+-- merge sort; cmp a b < 0 means a comes first. Stable.
+sort : (a -> a -> Int) -> List a -> List a
+sort cmp xs =
+  let merge xs ys = match (xs, ys) with
+    | ([], _) -> ys
+    | (_, []) -> xs
+    | (x :: r, y :: s) -> if cmp y x < 0 then y :: merge xs s else x :: merge r ys
+  let split n xs =
+    if n == 1 then ([head xs], tail xs)
+    else
+      let h = n >> 1
+      let (a, r) = split h xs
+      let (b, r2) = split (n - h) r
+      (merge a b, r2)
+  match xs with
+    | [] -> []
+    | _ -> fst (split (length xs) xs)
+
+filter_map : (a -> Maybe b) -> List a -> List b
+filter_map f xs = match xs with
+  | [] -> []
+  | x :: r -> match f x with
+    | Some y -> y :: filter_map f r
+    | None -> filter_map f r
+
+assoc : String -> List (String, a) -> Maybe a
+assoc k xs = match xs with
+  | [] -> None
+  | (k2, v) :: r -> if str_eq k k2 then Some v else assoc k r
+
+mem_str : String -> List String -> Bool
+mem_str k xs = match xs with
+  | [] -> False
+  | x :: r -> str_eq k x || mem_str k r
+
+mem_int : Int -> List Int -> Bool
+mem_int k xs = match xs with
+  | [] -> False
+  | x :: r -> k == x || mem_int k r
+
+sum : List Int -> Int
+sum xs = fold (\a b -> a + b) 0 xs
+
+is_none m = match m with
+  | None -> True
+  | _ -> False
+
+-- ---------------------------------------------------------------- strings
+
+str_int : Int -> String
+str_int n =
+  let go n acc = if ult n 10 then chr ('0' + n) :: acc else go (udiv n 10) (chr ('0' + urem n 10) :: acc)
+  if n < 0 then str_concat ("-" :: go (0 - n) []) else str_concat (go n [])
+
+hex_digit d = if d < 10 then '0' + d else 'a' + d - 10
+
+str_hex : Int -> String
+str_hex n =
+  let go n acc =
+    let acc2 = chr (hex_digit (n .&. 15)) :: acc
+    if n >>> 4 == 0 then acc2 else go (n >>> 4) acc2
+  str_concat ("0x" :: go n [])
+
+join : String -> List String -> String
+join sep xs = match xs with
+  | [] -> ""
+  | x :: r -> str_concat (x :: concat_map (\y -> [sep, y]) r)
+
+is_digit c = c >= '0' && c <= '9'
+
+is_lower c = (c >= 'a' && c <= 'z') || c == '_'
+
+is_upper c = c >= 'A' && c <= 'Z'
+
+is_ident c = is_lower c || is_upper c || is_digit c || c == '\''
+
+parse_int : String -> Maybe Int
+parse_int s =
+  let n = str_len s
+  let neg = n > 0 && str_at s 0 == '-'
+  let go i acc = if i == n then Some (if neg then 0 - acc else acc) else if is_digit (str_at s i) then go (i + 1) (acc * 10 + str_at s i - '0') else None
+  let start = if neg then 1 else 0
+  if n == start then None else go start 0
+
+starts_with : String -> String -> Bool
+starts_with p s = str_len s >= str_len p && str_eq (str_sub s 0 (str_len p)) p
+
+ends_with : String -> String -> Bool
+ends_with p s =
+  let d = str_len s - str_len p
+  d >= 0 && str_eq (str_sub s d (str_len p)) p
+
+-- position of character c at or after i, or the length if absent
+str_index : String -> Int -> Int -> Int
+str_index s c i = if i >= str_len s then str_len s else if str_at s i == c then i else str_index s c (i + 1)
+
+-- position of pattern p in s at or after i, or -1
+str_search : String -> String -> Int -> Int
+str_search s p i =
+  let n = str_len s
+  let m = str_len p
+  let same_at i j = j == m || (str_at s (i + j) == str_at p j && same_at i (j + 1))
+  let go i = if i + m > n then 0 - 1 else if same_at i 0 then i else go (i + 1)
+  go i
+
+split_lines : String -> List String
+split_lines s =
+  let n = str_len s
+  let go i =
+    let j = str_index s '\n' i
+    let l = str_sub s i (j - i)
+    if j >= n then [l] else l :: go (j + 1)
+  go 0
+
+pad_left n s = if str_len s >= n then s else pad_left n (" " ^ s)
+
+pad_right n s = if str_len s >= n then s else pad_right n (s ^ " ")
+
+-- a non-negative number that depends on every character
+str_hash : String -> Int
+str_hash s =
+  let n = str_len s
+  let go i h = if i == n then h >>> 1 else go (i + 1) ((h .^. str_at s i) * 16777619)
+  go 0 (0 - 2128831035)
+
+-- ---------------------------------------------------------------- growable arrays
+
+type Vec a = { mut items : Array a, mut count : Int, filler : a }
+
+vec : a -> Vec a
+vec x = { items = array 8 x, count = 0, filler = x }
+
+push : Vec a -> a -> Unit
+push (v : Vec a) x =
+  if v.count == len v.items then
+    let bigger = array (2 * v.count) v.filler
+    blit v.items 0 bigger 0 v.count
+    v.items <- bigger
+  v.items.[v.count] <- x
+  v.count <- v.count + 1
+
+vec_get (v : Vec a) i = v.items.[i]
+
+vec_set (v : Vec a) i x = v.items.[i] <- x
+
+vec_list : Vec a -> List a
+vec_list (v : Vec a) =
+  let go i acc = if i < 0 then acc else go (i - 1) (v.items.[i] :: acc)
+  go (v.count - 1) []
+
+array_of : a -> List a -> Array a
+array_of x xs =
+  let a = array (length xs) x
+  iteri (\i y -> a.[i] <- y) xs
+  a
+
+array_list a =
+  let go i acc = if i < 0 then acc else go (i - 1) (a.[i] :: acc)
+  go (len a - 1) []
+
+-- text under construction: one character per word, packed at the end
+type Buf = { mut chars : Array Int, mut size : Int }
+
+buf : Unit -> Buf
+buf () = { chars = words 64, size = 0 }
+
+put_char : Buf -> Int -> Unit
+put_char (b : Buf) c =
+  if b.size == len b.chars then
+    let bigger = words (2 * b.size)
+    blit b.chars 0 bigger 0 b.size
+    b.chars <- bigger
+  b.chars.[b.size] <- c
+  b.size <- b.size + 1
+
+put : Buf -> String -> Unit
+put b s = for i = 0 to str_len s - 1 do put_char b (str_at s i)
+
+buf_str : Buf -> String
+buf_str (b : Buf) = str_pack b.chars 0 b.size
+
+-- ---------------------------------------------------------------- hash tables
+
+type Entry k v = Empty | Entry k Int v (Entry k v)
+
+-- tables with string keys
+type Tbl v = { mut slots : Array (Entry String v), mut used : Int }
+
+tbl : Unit -> Tbl v
+tbl () = { slots = array 16 Empty, used = 0 }
+
+tbl_get : Tbl v -> String -> Maybe v
+tbl_get (t : Tbl v) k =
+  let h = str_hash k
+  let go e = match e with
+    | Empty -> None
+    | Entry k2 h2 v r -> if h == h2 && str_eq k k2 then Some v else go r
+  go t.slots.[h .&. (len t.slots - 1)]
+
+tbl_has t k = match tbl_get t k with
+  | None -> False
+  | _ -> True
+
+tbl_del : Tbl v -> String -> Unit
+tbl_del (t : Tbl v) k =
+  let h = str_hash k
+  let i = h .&. (len t.slots - 1)
+  let go e = match e with
+    | Empty -> Empty
+    | Entry k2 h2 v r ->
+      if h == h2 && str_eq k k2 then
+        t.used <- t.used - 1
+        r
+      else Entry k2 h2 v (go r)
+  t.slots.[i] <- go t.slots.[i]
+
+tbl_grow (t : Tbl v) =
+  let old = t.slots
+  let n = 2 * len old
+  let new = array n Empty
+  let move e = match e with
+    | Empty -> ()
+    | Entry k h v r ->
+      move r
+      new.[h .&. (n - 1)] <- Entry k h v new.[h .&. (n - 1)]
+  for i = 0 to len old - 1 do move old.[i]
+  t.slots <- new
+
+tbl_set : Tbl v -> String -> v -> Unit
+tbl_set (t : Tbl v) k v =
+  tbl_del t k
+  if t.used >= len t.slots then tbl_grow t
+  let h = str_hash k
+  let i = h .&. (len t.slots - 1)
+  t.slots.[i] <- Entry k h v t.slots.[i]
+  t.used <- t.used + 1
+
+tbl_list : Tbl v -> List (String, v)
+tbl_list (t : Tbl v) =
+  let go e acc = match e with
+    | Empty -> acc
+    | Entry k _ v r -> go r ((k, v) :: acc)
+  let all i acc = if i < 0 then acc else all (i - 1) (go t.slots.[i] acc)
+  all (len t.slots - 1) []
+
+-- tables with integer keys
+type ITbl v = { mut islots : Array (Entry Int v), mut iused : Int }
+
+itbl : Unit -> ITbl v
+itbl () = { islots = array 16 Empty, iused = 0 }
+
+int_hash k = (k .^. (k >>> 15)) * 0x9E3779B1 >>> 7
+
+itbl_get : ITbl v -> Int -> Maybe v
+itbl_get (t : ITbl v) k =
+  let go e = match e with
+    | Empty -> None
+    | Entry k2 _ v r -> if k == k2 then Some v else go r
+  go t.islots.[int_hash k .&. (len t.islots - 1)]
+
+-- call f with every key and its value
+itbl_iter : (Int -> v -> a) -> ITbl v -> Unit
+itbl_iter f (t : ITbl v) =
+  let go e = match e with
+    | Empty -> ()
+    | Entry k _ v r ->
+      ignore (f k v)
+      go r
+  for i = 0 to len t.islots - 1 do go t.islots.[i]
+
+itbl_set : ITbl v -> Int -> v -> Unit
+itbl_set (t : ITbl v) k v =
+  let drop_key e = match e with
+    | Empty -> Empty
+    | Entry k2 h v2 r ->
+      if k == k2 then
+        t.iused <- t.iused - 1
+        r
+      else Entry k2 h v2 (drop_key r)
+  let i = int_hash k .&. (len t.islots - 1)
+  t.islots.[i] <- Entry k 0 v (drop_key t.islots.[i])
+  t.iused <- t.iused + 1
+  if t.iused > len t.islots then
+    let old = t.islots
+    let n = 2 * len old
+    let new = array n Empty
+    let move e = match e with
+      | Empty -> ()
+      | Entry k h v r ->
+        move r
+        let j = int_hash k .&. (n - 1)
+        new.[j] <- Entry k h v new.[j]
+    for j = 0 to len old - 1 do move old.[j]
+    t.islots <- new

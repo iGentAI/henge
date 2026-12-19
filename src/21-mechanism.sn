@@ -1,0 +1,255 @@
+-- Mechanism: the instruction set, carried out by light.
+--
+-- Every day one photon comes over the heel stone, does what the instruction at P
+-- says, and leaves for the sky. Before it, at dawn, light passes through the
+-- circles that hold yesterday's scraps and carries them away, one bit a photon.
+--
+-- The photon's place in this program is all the control there is: nothing is
+-- decoded into signals. The opcode is asked bit by bit, and the answer is where
+-- the light goes.
+
+type Henge = {
+  works : Works,
+  p_circle : Circle, i_circle : Circle, a_circle : Circle, b_circle : Circle, x_circle : Circle,
+  carry : Bit, busy : Bit,
+  heel : Int,
+  sky : Int,
+  -- ways to and from the two memories, as the outside sees them
+  lane_out : Array Int, lane_back : Array Int,
+  word_out0 : Int, word_out1 : Int, word_back0 : Int, word_back1 : Int,
+  reg_leaves : Array Int,
+  dawn : List (Int, Int)
+}
+
+memory_bits = 24
+
+-- exchange two bits
+exchange a b = [Copy a b, Copy b a, Copy a b]
+
+-- One column of an addition: a := a + b, carry in c, yesterday's carry left in g.
+add_column a b c g = [
+  Copy c g,
+  Copy b a,
+  If a [] [Copy b c, Copy g c],
+  Copy g a]
+
+-- the whole computer, of the elements in this kit
+build_henge : Kit -> Henge
+build_henge kit =
+  let n = new_net kit
+  -- Multiplying and dividing take a day for each bit; in between, this is 1.
+  let busy = new_bit n "busy"
+  -- the registers; those with two faces are forgotten every dawn, but the first
+  -- four only when no long work is under way
+  let p = new_circle n "P" 31 1 (range 1 (memory_bits - 1)) None
+  let i = new_circle n "I" 31 2 (range 15 31) (Some busy)
+  let a = new_circle n "A" 31 2 (31 :: range 1 (memory_bits - 1)) (Some busy)
+  let b = new_circle n "B" 31 2 [31] (Some busy)
+  let x = new_circle n "X" 31 2 [] (Some busy)
+  let k = new_circle n "K" 31 2 [] None
+  let g1 = new_circle n "G1" 31 2 [] None
+  let g2 = new_circle n "G2" 31 2 [] None
+  let g3 = new_circle n "G3" 31 2 [] None
+  let c1 = new_bit n "carry of immediates"
+  let c2 = new_bit n "carry"
+  let c3 = new_bit n "carry of P"
+  let y = new_bit n "immediate bit"
+  let t = new_bit n "not zero"
+  let s = new_bit n "sign"
+  -- the sixteen registers, and the outside memory
+  let (lanes, data) = new_tree n "R" 4 32
+  let r = new_remote n "R hand" data
+  let out_names = map (\j -> "memory lane " ^ str_int j) (range 0 (memory_bits - 1))
+  let lane_out = array_of 0 (map (new_exit n) out_names)
+  let lane_back = array_of 0 (map (new_ray n) out_names)
+  let word_out0 = new_exit n "memory 0"
+  let word_out1 = new_exit n "memory 1"
+  let word_back0 = new_ray n "memory 0"
+  let word_back1 = new_ray n "memory 1"
+  let m = new_remote n "M hand" (word_out0, word_out1, word_back0, word_back1)
+  let sky = new_exit n "sky"
+
+  -- go through all 32 places of some registers, doing something at each
+  let round acts cs = Times 32 (acts ++ map turn cs)
+  -- open the way to a word, do something, close it: the bits of an address steer
+  let steps name (bits : List Bit) (lane : Int -> Act) = mapi (\j bit -> Call (new_part n (str_concat [name, " ", str_int j]) [If bit [lane j] []])) bits
+  let reach steps acts = steps ++ acts ++ rev steps
+  let reg_lane j =
+    let (way, back) = lanes.[j]
+    Out way back
+  let reg_shared = array_of (new_shared n "") (map (\j -> new_part n ("lane " ^ str_int j) [reg_lane j]) (range 0 3))
+  let mem_shared = array_of (new_shared n "") (map (\j -> new_part n ("memory lane " ^ str_int j) [Out lane_out.[j] lane_back.[j]]) (range 0 (memory_bits - 1)))
+  -- registers are steered by the highest bit of their number first
+  let field_bits at = map (\j -> tap i (at + 3 - j)) (range 0 3)
+  let reg_steps name at = steps name (field_bits at) (\j -> Call reg_shared.[j])
+  let mem_steps name (c : Circle) = steps name (map (\j -> tap c (memory_bits - 1 - j)) (range 0 (memory_bits - 1))) (\j -> Call mem_shared.[j])
+  let at_a = reg_steps "a" 19
+  let at_b = reg_steps "b" 15
+  let at_d = reg_steps "d" 23
+  let at_pc = mem_steps "fetch address" p
+  let at_sum = mem_steps "data address" a
+  -- a word has one place more than a register, so one more turn brings it home
+  let with_word (hand : Circle) acts c = [round (turn hand :: acts) [c], turn hand]
+
+  let fetch = new_part n "fetch" (reach at_pc (with_word m [Copy m.hand i.hand] i))
+  let advance_p = new_part n "P + 1" [Flip c3, round [
+    Copy c3 g3.hand,
+    If p.hand [] [Copy g3.hand c3],
+    Copy g3.hand p.hand] [p, g3]]
+  let load_a = new_part n "A := R[a]" (reach at_a (with_word r [Copy r.hand a.hand] a))
+  let load_b = new_part n "B := R[b]" (reach at_b (with_word r [Copy r.hand b.hand] b))
+  let load_x = new_part n "X := R[d]" (reach at_d (with_word r [Copy r.hand x.hand] x))
+
+  -- adding a field of the instruction, lengthened by its sign
+  let add_imm = new_part n "add immediate bit" (add_column b.hand y c1 g1.hand)
+  let shift_imm = new_part n "next immediate" [turn i, turn b, turn g1]
+  let y_bit = new_part n "ask immediate" [Copy i.hand y]
+  let imm_15 = new_part n "B := B + imm" [
+    Times 14 [Call y_bit, Call add_imm, Call y_bit, Call shift_imm],
+    Call y_bit,
+    Times 18 [Call add_imm, Call shift_imm]]
+  let imm_23 = new_part n "B := off" [
+    Times 22 [Call y_bit, Call add_imm, Call y_bit, Call shift_imm],
+    Call y_bit,
+    Times 10 [Call add_imm, Call shift_imm]]
+  let upper = new_part n "B := off << 9" [
+    Times 23 [Copy i.hand b.hand, turn i, turn b],
+    Times 9 [turn i, turn b],
+    Times 23 [turn b]]
+
+  -- the sum and difference of A and B, left in A
+  let column = new_part n "add A and B" (add_column a.hand b.hand c2 g2.hand)
+  let next_ab = new_part n "next of A and B" [turn a, turn b, turn g2]
+  let add = new_part n "A := A + B" [Times 32 [Call column, Call next_ab]]
+  let less_column = new_part n "subtract column" [Flip b.hand, Call column, Flip b.hand]
+  let subtract = new_part n "A := A - B" [Flip c2, Times 32 [Call less_column, Call next_ab]]
+  let compare = new_part n "signed A - B" [
+    Flip c2, Times 31 [Call less_column, Call next_ab],
+    Flip a.hand, Flip b.hand, Call less_column, Call next_ab]
+  let bitwise name acts = new_part n name [Times 32 (acts ++ [Call next_ab])]
+  let op_and = bitwise "A := A and B" [If a.hand [If b.hand [] [Flip g2.hand]] [], Copy g2.hand a.hand]
+  let op_or = bitwise "A := A or B" [If a.hand [] [Copy b.hand g2.hand], Copy g2.hand a.hand]
+  let op_xor = bitwise "A := A xor B" [Copy b.hand a.hand]
+
+  -- is there a 1 anywhere in a register? the answer goes to t, the traces to K
+  let any_one (c : Circle) = [round [If c.hand [If t [] [Flip k.hand]] [], Copy k.hand t] [c, k]]
+
+  -- Shifting turns A against the other registers by the five low bits of B, and
+  -- pushes a 1 into K each time, marking the places to be dropped.
+  let nudge = new_part n "turn A, mark K" [Flip k.hand, turn k, turn a]
+  let nudge_by = new_part n "turn A by B" (concat_map (\j -> [If b.hand [Times (1 << j) [Call nudge]] [], turn b]) (range 0 4) ++ [Times 27 [turn b]])
+  let drop_marked = new_part n "drop marked" [round [If k.hand [Copy a.hand g2.hand, Copy g2.hand a.hand, Copy s a.hand] []] [a, k, g2]]
+  let shift_left = new_part n "A := A << B" [
+    Times 5 [Flip b.hand, turn b], Times 27 [turn b],
+    Call nudge_by, Call nudge,
+    Times 32 [Flip k.hand, turn k],
+    Call drop_marked]
+  let shift_right = new_part n "A := A >>> B" [Call nudge_by, Call drop_marked]
+  let shift_signed = new_part n "A := A >> B" [Times 31 [turn a], Copy a.hand s, turn a, Call nudge_by, Call drop_marked]
+
+  -- putting a result into R[d]; register 0 is left alone
+  let store_to (c : Circle) name =
+    let body = new_part n name (reach at_d (with_word r (exchange r.hand c.hand) c))
+    new_part n (name ^ " unless d = 0") [
+      If (tap i 23) [Call body] [If (tap i 24) [Call body] [If (tap i 25) [Call body] [If (tap i 26) [Call body] []]]]]
+  let put_a = store_to a "R[d] := A"
+  let put_x = store_to x "R[d] := X"
+
+  let load_mem = new_part n "X := M[A]" (reach at_sum (with_word m [Copy m.hand x.hand] x))
+  let store_mem = new_part n "M[A] := X" (reach at_sum (with_word m (exchange m.hand x.hand) x))
+  let jump = new_part n "exchange P and A" [round (exchange p.hand a.hand) [p, a]]
+  let link = new_part n "A := P" [round [Copy p.hand a.hand] [p, a]]
+
+  -- what each instruction is made of
+  let operands = new_part n "operands" [Call load_a, Call load_b, Call imm_15]
+  let there = new_part n "A := P, B := off, add" [Call link, Call imm_23, Call add]
+  let answer_if b yes = [If b (if yes then [Flip x.hand] else []) (if yes then [] else [Flip x.hand]), Call put_x]
+  let instruction op = match op with
+    | 0 -> [Call operands, Call add, Call put_a]
+    | 1 -> [Call operands, Call subtract, Call put_a]
+    | 6 -> [Call operands, Call op_and, Call put_a]
+    | 7 -> [Call operands, Call op_or, Call put_a]
+    | 8 -> [Call operands, Call op_xor, Call put_a]
+    | 9 -> [Call operands, Call shift_left, Call put_a]
+    | 10 -> [Call operands, Call shift_right, Call put_a]
+    | 11 -> [Call operands, Call shift_signed, Call put_a]
+    | 12 -> [Call operands, Call op_xor] ++ any_one a ++ answer_if t False
+    | 13 -> [Call operands, Call compare] ++ answer_if c2 False
+    | 14 -> [Call operands, Call subtract] ++ answer_if c2 False
+    | 15 -> [Call operands, Call add, Call load_mem, Call put_x]
+    | 16 -> [Call operands, Call add, Call load_x, Call store_mem]
+    | 17 -> [Call operands, Call add, Call jump, Call put_a]
+    | 18 -> [Call there, Call jump, Call put_a]
+    | 19 -> [Call there, Call load_x] ++ any_one x ++ [If t [] [Call jump]]
+    | 20 -> [Call there, Call load_x] ++ any_one x ++ [If t [Call jump] []]
+    | 21 -> [Call upper, Call add, Call put_a]
+    | _ -> [Leave (new_exit n "halt")]
+  -- Long work. B holds one operand, X the other, A begins empty. Each day X gives
+  -- up a bit at one end and takes one in at the other.
+  let a_top = tap a 31
+  let b_top = tap b 31
+  -- multiply: A and X together move one place down; what enters A above is the sign
+  -- of the sum, which needs one bit more than A has
+  let multiply_day final = [
+    Copy a_top s,
+    If x.hand ([Copy b_top s] ++ (if final then [Flip s, Call subtract] else [Call add])) [],
+    Copy c2 s] ++ exchange x.hand t ++ exchange x.hand a.hand ++ exchange a.hand s ++ [turn a, turn x]
+  -- divide: A and X move one place up; B is taken from A if it fits, else given back
+  let give_back = new_part n "A := A + B again" [Times 32 (add_column a.hand b.hand c1 g1.hand ++ [turn a, turn b, turn g1])]
+  let divide_day = new_part n "one day of division" (
+    [Times 31 [turn a, turn x]] ++ exchange a.hand x.hand ++ exchange x.hand t ++
+    [Call subtract, If t [Flip x.hand] [Copy c2 x.hand], If x.hand [] [Call give_back]])
+  let dividing = tap i 29
+  let one_day = new_part n "one day of long work" [If dividing [Call divide_day] (multiply_day False)]
+  let last_day = new_part n "last day of long work" ([If dividing [Call divide_day] (multiply_day True), If (tap i 27) [Call put_a] [Call put_x], Flip busy])
+
+  -- The month: a necklace whose marker moves one stone a day.
+  own n "month"
+  let days = map (\j -> lay n n.kit.cell_text) (range 1 32)
+  chain_up n days
+  n.rows <- ("month", 1, map (\c -> c 'p' >> 2) days) :: n.rows
+  let begin_month = new_shared n "begin long work"
+  begin_month.way_in <- (head days) 'q'
+  own n "month"
+  let ask = lay n n.kit.ask_text
+  busy.copies <- (ask 'u', ask 'v', 2) :: busy.copies
+  join_ends n ((last days) 'a') (ask 'i')
+  -- on the first day it was not busy yet: say so, and go home
+  begin_month.way_out <- lay_act n (ask 'a') (Flip busy)
+  join_ends n (lay_act n (ask 'b') (Call one_day)) (new_exit n "sky, in the month")
+  join_ends n (lay_act n ((last days) 'b') (Call last_day)) (new_exit n "sky, at the month's end")
+
+  let start_long = new_part n "start long work" [Call operands, round (exchange a.hand x.hand) [a, x], Call begin_month]
+  let carry_out op = if op >= 2 && op <= 5 then [Call start_long] else instruction op
+  -- ask the opcode, highest bit first; from 22 on there is only HALT
+  let decode bit op = if bit < 27 || op << (bit - 26) >= 22 then carry_out (op << (bit - 26)) else [If (tap i bit) (decode (bit - 1) (2 * op + 1)) (decode (bit - 1) (2 * op))]
+
+  own n "day"
+  let heel = new_ray n "heel stone"
+  let e = lay_acts n heel [Fork busy [Out ((head days) 'p') nowhere] ([Call fetch, Call advance_p] ++ decode 31 0)]
+  join_ends n e sky
+  iter (forget n (Some busy)) [i.hand, a.hand, b.hand, x.hand]
+  iter (forget n None) [k.hand, g1.hand, g2.hand, g3.hand, c1, c2, c3, y, t, s]
+
+  let w = finish n
+  -- at dawn each forgetful circle needs as many photons as it has cells, a bit one
+  let train k name =
+    if str_at name 0 == '~' then Some (k, 1)
+    else if exists (\(c : Circle) -> c.faces == 2 && str_eq c.circle_name name) n.all_circles then Some (k, 31)
+    else None
+  let dawn = filter_map id (mapi train (vec_list n.ray_names))
+  let leaf path = match find_first_stone n (str_concat ["R ", str_int path]) with
+    | Some s -> s
+    | None -> 0
+  { works = w, p_circle = p, i_circle = i, a_circle = a, b_circle = b, x_circle = x, carry = c2, busy = busy, heel = heel, sky = sky, lane_out = lane_out, lane_back = lane_back, word_out0 = word_out0, word_out1 = word_out1, word_back0 = word_back0, word_back1 = word_back1, reg_leaves = array_of 0 (map leaf (range 0 15)), dawn = dawn }
+
+-- the first stone laid for an owner of this name
+find_first_stone : Net -> String -> Maybe Int
+find_first_stone (n : Net) name =
+  let go s = if s >= n.size_of_net then None else if str_eq (vec_get n.owner_names (vec_get n.owners s)) name then Some s else go (s + 1)
+  go 0
+
+-- The plan of the henge on this plain. The ground was laid by it, light walks by it, and what
+-- is proved in Reading and the chapters after it is proved of it: one and the same thing.
+the_plan : Henge
+the_plan = build_henge the_kit

@@ -1,0 +1,203 @@
+-- Days: letting light work the mechanism.
+--
+-- The mechanism's outside memory is whatever answers for a word. Steering lanes
+-- change the path the data lanes lead to, exactly as the forks of a tree would (see
+-- new_tree): this is the tree, done without walking it.
+
+type Outside = { fetch_word : Int -> Int, store_word : Int -> Int -> Unit }
+
+-- `gone` tells by which exits the last photons left, as many as the sky remembers; `most_sent`
+-- is how many had left when most had.
+type Sky = { henge : Henge, mut outside : Outside, mut steer : Int, mut day : Int, mut halted_light : Bool, strikes_cell : Array Int, mut sent : Int, mut sent_ones : Int, heat : Array Int, mut warm : Bool, gone : Array Int, mut most_sent : Int, came_from : Array Int }
+
+-- how many photons the sky over the great circle remembers: those of some five hundred days
+sky_memory = 131072
+
+new_sky : Henge -> Outside -> Sky
+new_sky h outside = new_sky_with h outside sky_memory
+
+-- a sky that remembers so many photons (a power of two)
+new_sky_with : Henge -> Outside -> Int -> Sky
+new_sky_with h outside memory = { henge = h, outside = outside, steer = 0, day = 0, halted_light = False, strikes_cell = words 1, sent = 0, sent_ones = 0, heat = words h.works.net.size_of_net, warm = False, gone = words memory, most_sent = 0, came_from = roads_back h.works }
+
+-- an outside that is an array, whose size is a power of two
+words_outside : Array Int -> Outside
+words_outside a =
+  let mask = len a - 1
+  { fetch_word = \i -> a.[i .&. mask], store_word = \i v -> a.[i .&. mask] <- v }
+
+total_strikes (s : Sky) = s.strikes_cell.[0]
+
+ray_start (w : Works) code = w.ray_to.[0 - 1 - code]
+
+-- What the outside does with light that left by exit e: the ray it sends back, or
+-- nowhere if the light is gone for good.
+beyond : Sky -> Int -> Int
+beyond (s : Sky) e =
+  let h = s.henge
+  -- a bit goes into the word at one end, and another comes out at the other
+  let pass bit =
+    let v = s.outside.fetch_word s.steer
+    s.outside.store_word s.steer ((v >>> 1) .|. (bit << 31))
+    if v .&. 1 == 1 then h.word_back1 else h.word_back0
+  let first_lane = h.lane_out.[0]
+  if e == h.word_out0 then pass 0
+  else if e == h.word_out1 then pass 1
+  else if e <= first_lane && e > first_lane - memory_bits then
+    -- lanes were made one after another, so their codes are too
+    let j = first_lane - e
+    s.steer <- s.steer .^. (1 << (memory_bits - 1 - j))
+    h.lane_back.[j]
+  else nowhere
+
+-- follow one photon from way in x until it leaves for good; returns its exit
+follow_light : Sky -> Int -> Int
+follow_light (s : Sky) x =
+  let w = s.henge.works
+  let leads = addr w.leads + 1
+  let lean = addr w.lean + 1
+  let count = addr s.strikes_cell + 1
+  let heat = addr s.heat + 1
+  let go x =
+    let e = if s.warm then walk_warm x leads lean count heat else walk x leads lean count
+    let back = beyond s e
+    if back == nowhere then e else go (ray_start w back)
+  go x
+
+-- light has left for good by exit e: what it carries away
+see_off : Sky -> Int -> Unit
+see_off (s : Sky) e =
+  let way = vec_get s.henge.works.net.exits (0 - 1 - e)
+  s.gone.[s.sent .&. (len s.gone - 1)] <- e
+  s.sent <- s.sent + 1
+  s.most_sent <- max s.most_sent s.sent
+  if str_eq way "halt" then s.halted_light <- True
+  else if str_at way (str_len way - 1) == '1' then s.sent_ones <- s.sent_ones + 1
+
+-- dawn: light empties the forgetful circles and carries their bits away
+dawn_of : Sky -> Unit
+dawn_of (s : Sky) =
+  iter (\(ray, photons) -> for k = 1 to photons do see_off s (follow_light s s.henge.works.ray_to.[ray])) s.henge.dawn
+
+-- one day: dawn, then one photon does one instruction
+live_day : Sky -> Unit
+live_day (s : Sky) =
+  dawn_of s
+  let e = follow_light s (ray_start s.henge.works s.henge.heel)
+  s.day <- s.day + 1
+  see_off s e
+
+-- is a long instruction under way?
+in_month (s : Sky) = bit_value s.henge.works s.henge.busy == 1
+
+-- as many days as the next instruction takes
+live_instruction : Sky -> Unit
+live_instruction (s : Sky) =
+  live_day s
+  while in_month s do live_day s
+
+-- ---------------------------------------------------------------- light sent back
+--
+-- Nothing that happens here is lost. Light that is sent back goes by the way it came. The law
+-- leads it: a stone that was struck has changed its mind since, and so it turns the light to
+-- where it came from, and leans again as it did before. (Under another law it may be that all
+-- stones have to be turned over for that: see `way_home`.) `walk` is used for it as it is, on
+-- the roads run the other way. Only what left for the sky has to come down from there, photon
+-- by photon, each by the exit it took. So one can go back as far as the sky remembers.
+
+sky_remembers (s : Sky) = s.sent > max 0 (s.most_sent - len s.gone)
+
+-- the photon that left last comes back from the sky; returns the exit by which it had gone
+call_down : Sky -> Int
+call_down (s : Sky) =
+  let e = s.gone.[(s.sent - 1) .&. (len s.gone - 1)]
+  let way = vec_get s.henge.works.net.exits (0 - 1 - e)
+  s.sent <- s.sent - 1
+  if str_eq way "halt" then s.halted_light <- False
+  else if str_at way (str_len way - 1) == '1' then s.sent_ones <- s.sent_ones - 1
+  e
+
+-- The outside undone (see `beyond`): light stands again where it came in by ray r. Returns the
+-- exit by which it had left before that, or nowhere if it was then that it came into the world.
+before_beyond : Sky -> Int -> Int
+before_beyond (s : Sky) r =
+  let h = s.henge
+  -- the bit goes back into the word at the end where it came out, and the other comes out
+  let unpass bit =
+    let v = s.outside.fetch_word s.steer
+    s.outside.store_word s.steer ((v << 1) .|. bit)
+    if v < 0 then h.word_out1 else h.word_out0
+  let first_lane = h.lane_back.[0]
+  if r == h.word_back0 then unpass 0
+  else if r == h.word_back1 then unpass 1
+  else if r <= first_lane && r > first_lane - memory_bits then
+    let j = first_lane - r
+    s.steer <- s.steer .^. (1 << (memory_bits - 1 - j))
+    h.lane_out.[j]
+  else nowhere
+
+-- follow one photon back, from the exit by which it left to the ray by which it had come
+follow_back : Sky -> Int -> Int
+follow_back (s : Sky) e =
+  let w = s.henge.works
+  let roads = addr s.came_from + 1
+  let lean = addr w.lean + 1
+  let count = addr s.strikes_cell + 1
+  let n = len w.leads
+  let go e =
+    let before = peek count
+    let r = walk s.came_from.[n - 1 - e] roads lean count
+    -- (these strikes undo as many others)
+    poke count (before + before - peek count)
+    let out = before_beyond s r
+    if out == nowhere then r else go out
+  go e
+
+photons_in : List (Int, Int) -> Int
+photons_in rays = sum (map snd rays)
+
+-- a day undone: the photon that worked, and then the trains of its dawn, the last first
+live_day_back : Sky -> Unit
+live_day_back (s : Sky) =
+  if way_home < 0 then fail "Under this law light that is sent back does not find its way."
+  if way_home == 1 then turn_over s.henge.works
+  for k = 0 to photons_in s.henge.dawn do ignore (follow_back s (call_down s))
+  if way_home == 1 then turn_over s.henge.works
+  s.day <- s.day - 1
+
+-- ---------------------------------------------------------------- looking in
+
+light_pc (s : Sky) = circle_value s.henge.works s.henge.p_circle
+
+set_light_pc (s : Sky) v = set_circle s.henge.works s.henge.p_circle v
+
+-- a word in the tree of registers: its first cell holds bit 31, its last bit 0
+light_reg : Sky -> Int -> Int
+light_reg (s : Sky) r =
+  let lean = s.henge.works.lean
+  let first = s.henge.reg_leaves.[r]
+  let go i v = if i == 32 then v else go (i + 1) ((v << 1) .|. lean.[first + i])
+  go 0 0
+
+set_light_reg (s : Sky) r v =
+  let first = s.henge.reg_leaves.[r]
+  for i = 0 to 31 do s.henge.works.lean.[first + i] <- (v >>> (31 - i)) .&. 1
+
+-- make the stones hold what a mirror holds
+load_mirror : Sky -> Mirror -> Unit
+load_mirror (s : Sky) (m : Mirror) =
+  set_light_pc s m.pc
+  for r = 0 to 15 do set_light_reg s r m.regs.[r]
+  for i = 0 to len m.mem - 1 do s.outside.store_word i m.mem.[i]
+
+-- where stones and mirror differ, in words; empty if nowhere
+difference : Sky -> Mirror -> String
+difference (s : Sky) (m : Mirror) =
+  let out = ref []
+  let say what x y = if x != y then out := str_concat [what, ": light ", str_hex x, ", mirror ", str_hex y] :: !out
+  say "pc" (light_pc s) m.pc
+  for r = 0 to 15 do say ("r" ^ str_int r) (light_reg s r) m.regs.[r]
+  for i = 0 to len m.mem - 1 do
+    let v = s.outside.fetch_word i
+    if v != m.mem.[i] then say ("word " ^ str_int i) v m.mem.[i]
+  join "; " !out

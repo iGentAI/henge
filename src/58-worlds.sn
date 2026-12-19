@@ -1,0 +1,357 @@
+-- Worlds: other laws, and what can be built under them.
+--
+-- The law of this world was chosen. A stone might as well send light back to where it came from, or
+-- let it go straight on. What would be possible then? The quarry can tell, for it does not mind
+-- which law it is given. And where it finds all the elements, the same computer can be built by the
+-- same plan. To such a world one can go.
+
+-- A law that treats all sides of a stone alike: how many sides further on light leaves a stone that
+-- holds 0, and how many if it holds 1 (see `ways_on`).
+type Ruling = { if_zero : Int, if_one : Int }
+
+ruled : Ruling -> Int -> Int -> Int
+ruled (r : Ruling) s x = (x + (if s == 0 then r.if_zero else r.if_one)) .&. 3
+
+-- the line of the source that makes this the law
+law_text : Ruling -> String
+law_text (r : Ruling) =
+  if (r.if_one - r.if_zero) .&. 3 == 2 then str_concat ["the_law s x = (x + ", str_int r.if_zero, " + s + s) .&. 3"]
+  else str_concat ["the_law s x = (x + (if s == 0 then ", str_int r.if_zero, " else ", str_int r.if_one, ")) .&. 3"]
+
+-- what is the law just now? (Somebody may have written one that does not treat all sides alike.)
+present_ruling : Unit -> Maybe Ruling
+present_ruling () =
+  let r = { if_zero = the_law 0 0 .&. 3, if_one = the_law 1 0 .&. 3 }
+  if every (\s -> every (\x -> the_law s x .&. 3 == ruled r s x) (range 0 3)) [0, 1] then Some r else None
+
+-- the law this world was made with: light is turned to the left and to the right by turns
+ours : Ruling
+ours = { if_zero = 1, if_one = 3 }
+
+-- The only other one under which all the elements can be had with at most two stones: there a stone
+-- is by turns an open door and a closed one.
+doors : Ruling
+doors = { if_zero = 2, if_one = 0 }
+
+-- what the quarry finds for each wish under a law, with at most two stones
+quarried_under : Ruling -> List Quarried
+quarried_under r = map (\(w : Wish) -> quarry (ruled r) w.wish_text 2 24) wishes
+
+-- a kit of what was found, if nothing is missing (the order is that of the wishes)
+kit_of : List Quarried -> Maybe Kit
+kit_of found = match map (\(q : Quarried) -> q.stone_text) found with
+  | [t, c, a, m, g, p] when every (\(q : Quarried) -> q.stone_count > 0) found -> Some { turn_text = t, ask_text = a, meet_text = m, cell_text = c, pair_text = p, gate_text = g }
+  | _ -> None
+
+-- ---------------------------------------------------------------- going there
+
+-- Put another definition in the place of this one, below the same remarks, as if somebody had
+-- written it by hand.
+write_instead : String -> String -> Unit
+write_instead name text = match get_global name with
+  | None -> fail ("there is no " ^ name)
+  | Some (g : Global) ->
+    let bare = skip_remarks g.source
+    let whole = str_sub g.source 0 (str_len g.source - str_len bare) ^ text
+    if not (str_eq bare text) then
+      ignore (redefine g whole)
+      match tbl_get stones name with
+        | Some s -> inscribe s whole
+        | None -> ()
+
+-- Let this be the law from now on, and these the elements. Whatever was made with them follows: the
+-- plan, the great circle, the small ones, and all that was proved (see Standing).
+go_to_world : Ruling -> Kit -> Unit
+go_to_world r (k : Kit) =
+  write_instead "the_law" (law_text r)
+  iter (\(name, text) -> write_instead name (str_concat [name, " = ", quoted text])) [("element_turn", k.turn_text), ("element_ask", k.ask_text), ("element_meet", k.meet_text), ("element_cell", k.cell_text), ("element_two_faced", k.pair_text), ("element_gate", k.gate_text)]
+
+-- ---------------------------------------------------------------- the grounds
+
+-- The other world needs a ground of its own, for there the roads leave the stones by other sides.
+other_plan : Unit -> Maybe Henge
+other_plan () = match kit_of (quarried_under doors) with
+  | Some kit -> Some (build_henge kit)
+  | None -> None
+
+-- To survey a ground takes more room than a world full of proofs has left. So whoever builds the
+-- world has both made beforehand, by a machine that does nothing else.
+survey_main : Int -> Unit
+survey_main u =
+  begin_world ()
+  let both () =
+    ignore (ground_for the_plan.works note)
+    match other_plan () with
+      | Some (h : Henge) -> ignore (ground_for h.works note)
+      | None -> fail "the other world has no elements"
+  (try both () with
+    | Fail m -> ask ask_stopped (addr ("survey: " ^ m)) 0 0)
+  ask ask_wait 0 0 0
+
+bring_worlds : Unit -> Unit
+bring_worlds () = match other_plan () with
+  | Some (h : Henge) -> bring_ground h.works
+  | None -> ()
+
+-- ---------------------------------------------------------------- what was found, alive
+
+-- An element on a small ground of its own, going through what was wished for, line by line.
+type Specimen = {
+  wished : Wish,
+  found_so : Quarried,
+  -- what stands on the ground, and the part of it that is used; nothing if nothing was found
+  alive_as : Maybe (Show, (Int, Int, Int, Int)),
+  -- for each line of the wish the number of the ray by which light comes then, and how the stones
+  -- lean, a bit each
+  its_lines : Array (Int, Int),
+  mut at_line : Int,
+  mut rests_since : Int
+}
+
+-- An element with a ray for each way in and an exit for each way out. Returns the letters of the
+-- ways in as well, in the order of their rays, which count from 1.
+element_alone : String -> (Works, List Int)
+element_alone text =
+  let n = new_net the_kit
+  own n "element"
+  let way = lay n text
+  let parts = split_at_spaces text
+  let ins = filter_map (\p -> if str_at p 1 == '=' then Some (str_at p 0) else None) parts
+  let outs = filter_map (\p -> if str_at p 2 == '>' && str_len p == 4 then Some (str_at p 3) else None) parts
+  iter (\c -> join_ends n (new_ray n (chr c)) (way c)) ins
+  iter (\c -> join_ends n (way c) (new_exit n (chr c))) outs
+  (finish n, ins)
+
+specimen_of : Wish -> Quarried -> Specimen
+specimen_of (w : Wish) (q : Quarried) =
+  let no_lines = array_of (0, 0) []
+  if q.stone_count == 0 then { wished = w, found_so = q, alive_as = None, its_lines = no_lines, at_line = 0, rests_since = 0 }
+  else
+    let (works, ins) = element_alone q.stone_text
+    let (g, (x0, y0, x1, y1)) = lay_alone works
+    let s = new_show (new_sky_with (as_henge works (0 - 2) (new_bit works.net "")) (words_outside (words 1)) 64) g
+    close_ground ()
+    s.errand <- Some { finished = \() -> True, outcome = \() -> "" }
+    s.pace <- 5 << 16
+    s.link <- ""
+    let (deeds, letters, _, _) = read_wish w.wish_text
+    let ray_of c = fold (\(i, k) d -> (i + 1, if d == c then i else k)) (1, 0) ins |> snd
+    let line i =
+      let (_, lean) = nth q.held_as (nth deeds (4 * i + 1))
+      (ray_of (nth letters (nth deeds (4 * i))), lean)
+    -- (on both sides there has to be room for the letters)
+    { wished = w, found_so = q, alive_as = Some (s, (x0 - 4, y0, x1 + 4, y1)), its_lines = array_of (0, 0) (map line (range 0 (length deeds / 4 - 1))), at_line = 0, rests_since = 0 }
+
+-- Light goes on by so many cells under any law. (In this world it goes by its own: see `shine`.)
+shine_under : Ruling -> Show -> Int -> Unit
+shine_under r (s : Show) cells =
+  let g = s.plan
+  let lean = g.works_of.lean
+  let go cells =
+    let w = s.on_wire
+    if w >= 0 then
+      let left = s.span_of_wire.[w] - s.along
+      if cells < left then s.along <- s.along + cells
+      else
+        s.lit.[w] <- s.clock
+        s.along <- 0
+        let x = g.wire_to.[w]
+        if x >= 0 then
+          let state = lean.[x >> 2]
+          lean.[x >> 2] <- 1 - state
+          s.struck.[x >> 2] <- s.clock
+          s.came_by.[x >> 2] <- w
+          s.on_wire <- g.wire_at.[(x .&. (0 - 4)) + ruled r state (x .&. 3)]
+        else light_left s x
+        go (cells - left)
+  go cells
+
+-- light goes on for a frame; when it has left, it comes again for the next line of the wish
+play_specimen : Ruling -> Specimen -> Show -> Unit
+play_specimen r (p : Specimen) (s : Show) =
+  let ms = now ()
+  let passed = clamp 0 50 (ms - s.last_ms)
+  if not !stillness then
+    if s.on_wire < 0 && ms - p.rests_since > 600 then
+      let (ray, lean) = p.its_lines.[p.at_line]
+      for i = 0 to len s.struck - 1 do s.plan.works_of.lean.[i] <- (lean >>> i) .&. 1
+      s.rays_due <- [(ray, 1)]
+      next_photon s
+    s.clock <- s.clock + passed
+    if s.on_wire >= 0 then
+      shine_under r s (cells_due s passed)
+      if s.on_wire < 0 then
+        p.at_line <- (p.at_line + 1) % len p.its_lines
+        p.rests_since <- ms
+    keep_moving 100
+  s.last_ms <- ms
+
+-- the letters of the ways, where light comes in and where it leaves
+paint_letters : Show -> Unit
+paint_letters (s : Show) =
+  let g = s.plan
+  let n = g.works_of.net
+  let size = 5 * cell_size / 2
+  let each (names : Vec String) spots aside colour =
+    for k = 1 to names.count - 1 do
+      let c = spots.[k] >> 2
+      write_centred (vec_get names k) (on_plain (c % side_of_ground) + aside * cell_size) (on_plain (c / side_of_ground) + size / 3) size 110 colour
+  each n.ray_names g.ray_spot 2 gold
+  each n.exits g.exit_spot (0 - 2) bone
+
+-- the lines of a wish, as one reads them
+wish_lines : Wish -> List String
+wish_lines (w : Wish) =
+  let go i =
+    let e = str_index w.wish_text ',' i
+    let words = filter (\t -> t != "") (split_at_spaces (str_sub w.wish_text i (e - i)))
+    join " " (map (\t -> if t == ">" then "→" else t) words) :: (if e >= str_len w.wish_text then [] else go (e + 1))
+  go 0
+
+specimen_high = 250 * one
+
+-- what was wished for, what was found, and light going through it
+paint_specimen : Ruling -> Wish -> Maybe Specimen -> Int -> Int -> Int -> Unit
+paint_specimen r (w : Wish) found x y wide =
+  write w.wish_words x (y + u 14) (u 14) 100 bone
+  let top = y + u 22
+  let dark words =
+    rounded x top (x + wide) (top + u 170) (u 6) (rgb 18 22 28) 256
+    write_centred words (x + wide / 2) (top + u 88) (u 14) 100 faint
+  match found with
+    | None -> dark "…"
+    | Some (p : Specimen) ->
+      let q = p.found_so
+      match p.alive_as with
+        | None ->
+          dark "there is none"
+          write (str_concat [with_commas q.cases_gone, " cases gone through"]) x (top + u 188) (u 12) 100 faint
+        | Some (s, area) ->
+          play_specimen r p s
+          paint_ground s area x top wide (\() -> paint_letters s)
+          let (x0, y0, x1, y1) = area
+          let under = top + wide / (x1 - x0) * (y1 - y0)
+          iteri (\i t -> write t (x + i % 4 * (wide / 4)) (under + u (16 + i / 4 * 17)) (u 12) 100 (if i == p.at_line then gold else faint)) (wish_lines w)
+          let rows = (len p.its_lines + 3) / 4
+          write (str_concat [if q.stone_count == 1 then "one stone" else str_int q.stone_count ^ " stones", ", found after ", with_commas q.cases_gone, " cases"]) x (under + u (16 + rows * 17)) (u 12) 100 faint
+
+-- ---------------------------------------------------------------- the page
+
+-- What was asked of the quarry about one law: the findings in the order of the wishes, what is made
+-- of them, and a ground to play on where that law holds.
+type Inquest = { asked_under : Ruling, mut findings : List Quarried, mut specimens : List Specimen, mut begun : Bool, ground_there : Widget }
+
+new_inquest : Ruling -> Inquest
+new_inquest r = { asked_under = r, findings = [], specimens = [], begun = False, ground_there = play_ground (\() -> patch_under (ruled r) "......./......./>..o.../......./......." True) (\p -> ()) }
+
+-- The law by which a stone does these two things by turns. (Which of them comes first is only a
+-- matter of what is called 0 and what 1.)
+ruling_for : Int -> Int -> Ruling
+ruling_for a b =
+  let fits (r : Ruling) = (r.if_zero == a && r.if_one == b) || (r.if_zero == b && r.if_one == a)
+  if fits ours then ours else if fits doors then doors else { if_zero = min a b, if_one = max a b }
+
+-- the elements that this world began with
+home_kit : Ref Kit
+home_kit = ref the_kit
+
+-- what to say about a law, and about what was found under it
+words_about : Inquest -> List String
+words_about (q : Inquest) =
+  let r = q.asked_under
+  let same_always = r.if_zero == r.if_one
+  let what = if same_always then str_concat ["Such a stone always sends light ", nth ways_on r.if_zero, "."]
+    else str_concat ["A stone that holds 0 sends light ", nth ways_on r.if_zero, ", one that holds 1 ", nth ways_on r.if_one, if r == doors then ": it is by turns an open door and a closed one." else "."]
+  let home = way_home_under (ruled r)
+  let back = if same_always then "Whatever it holds, light never finds out. So nothing can be kept."
+    else if home == 0 then "Light that is sent back undoes what it did."
+    else if home == 1 then "Light that is sent back undoes what it did only if all stones are turned over first, and again in the end."
+    else "Light that is sent back goes astray."
+  let missing = length (filter (\(f : Quarried) -> f.stone_count == 0) q.findings)
+  let all = length q.findings == length wishes
+  let verdict = if not all || same_always then ""
+    else if missing == 0 then "All six can be had. So the great circle can be built by its plan."
+    else str_concat ["A bit can be kept and asked for, but not all six can be had with two stones. So the great circle cannot be built by its plan."]
+  [what, back, verdict]
+
+-- Choose a law, see what it is like, what the quarry finds under it, and go there.
+other_worlds : Widget
+other_worlds =
+  let wide = u 812
+  let known = ref []
+  let one_way = ref doors.if_zero
+  let next_way = ref doors.if_one
+  -- where one is about to go, and whether that was said
+  let leaving = ref None
+  let said_so = ref False
+  let inquest_now () =
+    let r = ruling_for !one_way !next_way
+    match find (\(q : Inquest) -> q.asked_under == r) !known with
+      | Some q -> q
+      | None ->
+        let q = new_inquest r
+        known := q :: !known
+        q
+  let search (q : Inquest) = iter (\(w : Wish) ->
+    let f = quarry (ruled q.asked_under) w.wish_text 2 24
+    q.findings <- q.findings ++ [f]) wishes
+  let live x y =
+    -- a line with four buttons, of which one is pressed
+    let choice words top chosen =
+      write words (x + u 300 - text_width words (u 17)) (top + u 19) (u 17) 100 bone
+      let at = ref (x + u 314)
+      iteri (\i name ->
+        let a = !at
+        let b = a + text_width name (u 15) + u 22
+        let here = over a top b (top + u 28)
+        rounded a top b (top + u 28) (u 5) (if i == !chosen then rgb 78 66 34 else if here then rgb 70 80 96 else panel_edge) 256
+        write name (a + u 11) (top + u 19) (u 15) 100 (if i == !chosen then gold else bone)
+        if click_in a top b (top + u 28) then chosen := i
+        at := b + u 8) ["back", "to the left", "straight on", "to the right"]
+    choice "A stone sends light by turns" y one_way
+    choice "and" (y + u 36) next_way
+    let q = inquest_now ()
+    let r = q.asked_under
+    -- the quarry works in the background, as long as somebody can read this
+    if not q.begun && not (working ()) && size_of (u 13) >= 900 then
+      q.begun <- True
+      start_task "quarry" (\() -> search q)
+    -- what was found is laid on its ground, one thing for each picture
+    let k = length q.specimens
+    if k < length q.findings then q.specimens <- q.specimens ++ [specimen_of (nth wishes k) (nth q.findings k)]
+    let top = y + u 84
+    q.ground_there.live x top
+    let at = ref (top + u 20)
+    iter (\words -> if words != "" then
+        let (ps, last) = set_words (read_words words) (x + u 324) (x + wide) !at (u 16) (u 24) bone []
+        ignore (paint_pieces (rev ps) 0 0)
+        at := last + u 34) (words_about q)
+    let foot = !at - u 14
+    (match (!leaving, kit_of q.findings) with
+      | (Some _, _) -> write "The law is being changed, and all that was made with it …" (x + u 324) (foot + u 16) (u 15) 100 gold
+      | (None, Some kit) ->
+        if present_ruling () == Some r then write "This is the law of this world just now." (x + u 324) (foot + u 16) (u 15) 100 moss
+        else if button_in_size 1 "go there" (x + u 324) foot then leaving := Some (r, kit)
+      | _ ->
+        if length q.findings < length wishes then write (if working () && str_eq !task_name "quarry" then "The quarry is at work …" else if q.begun then "" else "The quarry has to wait: something else is being worked out.") (x + u 324) (foot + u 16) (u 15) 100 faint)
+    if is_none !leaving && present_ruling () != Some ours && button "go home" (x + u 420) foot then leaving := Some (ours, !home_kit)
+    -- the six things
+    let row = top + u 262
+    let panel_wide = (wide - u 32) / 3
+    iteri (\i w -> paint_specimen r w (if i < length q.specimens then Some (nth q.specimens i) else None) (x + i % 3 * (panel_wide + u 16)) (row + i / 3 * (specimen_high + u 10)) panel_wide) wishes
+    -- one picture says where we go, and with the next we are there
+    match !leaving with
+      | None -> said_so := False
+      | Some (r, kit) ->
+        keep_moving 100
+        if not !said_so then said_so := True
+        else
+          leaving := None
+          (try go_to_world r kit with
+            | Fail m -> trouble := m)
+          go_to_thing "henge"
+  { wide = wide, high = u 346 + 2 * specimen_high + u 20, live = live }
+
+-- for the first page: what the law is just now
+law_now : Widget
+law_now = counts_line (\() -> str_concat ["The law just now: light that strikes a stone goes ", sends_words 0, " if that holds 0, and ", sends_words 1, " if it holds 1."])

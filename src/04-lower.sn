@@ -1,0 +1,1388 @@
+-- Lowering: from typed trees to simple instructions on unlimited registers.
+--
+-- Each local function is compiled in one of three ways:
+--   a join    every call is a tail call from the same function: it becomes a
+--             label and its parameters become registers. Loops are joins.
+--   lifted    it never escapes: it becomes a separate function that receives
+--             the variables it needs as extra parameters
+--   a closure it is used as a value: a block holding its code address, its
+--             arity, and the values of the variables it needs
+
+k_closure = 0
+
+k_join = 1
+
+k_lifted = 2
+
+max_args = 9
+
+type Opd = R Int | C Int
+
+-- Who a call goes to: a definition, or a nested function by its id.
+type Target = TGlobal String | TCode Int
+
+-- Constants that are addresses: a string, a function as a value, bare code.
+type Const = KText String | KFun Target | KCode Target
+
+type Ins =
+    IOp Int Int Opd Opd
+  | IMov Int Opd
+  | ILd Int Opd Opd Int
+  | ISt Opd Opd Opd Int
+  | ILab Int
+  | IJmp Int
+  | IBr Bool Opd Int
+  | ICall Int Target (List Opd)
+  | ITail Target (List Opd)
+  | ICallV Int Opd (List Opd)
+  | ITailV Opd (List Opd)
+  | IRet Opd
+  | IAlloc Int Opd
+  | IConst Int Const
+  | IValue Int String
+  | IHalt
+
+-- machine operation numbers
+o_add = 0
+o_sub = 1
+o_mul = 2
+o_mulh = 3
+o_div = 4
+o_rem = 5
+o_and = 6
+o_or = 7
+o_xor = 8
+o_shl = 9
+o_shr = 10
+o_sar = 11
+o_eq = 12
+o_lt = 13
+o_ltu = 14
+o_ld = 15
+o_st = 16
+o_jr = 17
+o_jal = 18
+o_bz = 19
+o_bnz = 20
+o_lui = 21
+o_halt = 22
+o_mark = 31
+
+-- block headers: size << 10 | padding << 8 | tag. What can be changed after it was made says so:
+-- the collector relies on it (see `begin_marks` in Runtime). Arrays always can.
+changeable = 256
+tag_closure = 240
+tag_array = 250
+tag_words = 251
+tag_text = 252
+tag_free = 255
+
+header size tag = (size << 10) .|. tag
+
+-- Primitive operations, known to the compiler itself.
+primitives : List (String, String)
+primitives = [
+  ("peek", "Int -> Int"), ("poke", "Int -> Int -> Unit"),
+  ("udiv", "Int -> Int -> Int"), ("urem", "Int -> Int -> Int"), ("ult", "Int -> Int -> Bool"), ("mulh", "Int -> Int -> Int"),
+  ("same", "a -> a -> Bool"), ("addr", "a -> Int"), ("cast", "a -> b"), ("not", "Bool -> Bool"),
+  ("alloc", "Int -> Int"), ("halt", "Unit -> Unit")]
+
+-- routines written directly in machine code (see Machine code)
+routines : List (String, String)
+routines = [("try_", "(Unit -> a) -> (Exn -> a) -> a"), ("raise", "Exn -> a"), ("call_mem", "a -> Int -> Int -> b"), ("call_code", "Int -> Int"), ("stack_pointer", "Unit -> Int"), ("swap_stack", "Int -> Unit"), ("collect_now", "Unit -> Unit")]
+
+-- ---------------------------------------------------------------- analysis
+
+u_escape = 1
+u_call = 2
+u_tail = 4
+
+-- how variable v is used in e; `tail` says e's value is the value of the scope
+uses : V -> Int -> Exp -> Bool -> Int
+uses v arity e tail =
+  let all es = fold (\m x -> m .|. uses v arity x False) 0 es
+  let is_v f = match f with
+    | EVar _ _ use -> (match !use with
+      | Local w -> same v w
+      | _ -> False)
+    | _ -> False
+  match e with
+    | EVar _ _ _ -> if is_v e then u_escape else 0
+    | EApp _ f args ->
+      let n = length args
+      let here = if not (is_v f) then uses v arity f False else if n < arity then u_escape else if n == arity && tail then u_tail else u_call
+      here .|. all args
+    | EIf _ c a b -> uses v arity c False .|. uses v arity a tail .|. (match b with
+      | Some x -> uses v arity x tail
+      | None -> 0)
+    | EMatch _ x arms ->
+      let arm m (Arm _ _ g b) = m .|. uses v arity b tail .|. (match g with
+        | Some y -> uses v arity y False
+        | None -> 0)
+      fold arm (uses v arity x False) arms
+    | ELet _ _ a b -> uses v arity a False .|. uses v arity b tail
+    | ELetMut _ _ a b -> uses v arity a False .|. uses v arity b tail
+    | EThen a b -> uses v arity a False .|. uses v arity b tail
+    | ETyped a _ -> uses v arity a tail
+    | ELetFn _ w f b ->
+      classify w f b
+      uses v arity f.body (tail && f.kind == k_join) .|. uses v arity b tail
+    | _ -> all (children e)
+
+classify : V -> Fn -> Exp -> Unit
+classify v (f : Fn) b = if f.kind < 0 then
+    let n = length f.params
+    let m = uses v n f.body True .|. uses v n b True
+    f.kind <- if n == 0 || m .&. u_escape != 0 then k_closure else if m .&. u_call != 0 then k_lifted else k_join
+
+-- A code unit during analysis: a function that gets its own code.
+type Scope = Scope Int (Maybe Fn) (Maybe Scope)
+
+pat_vars : Pat -> List V
+pat_vars p = match p with
+  | PVar v -> [v]
+  | PAs v q -> v :: pat_vars q
+  | PTyped q _ -> pat_vars q
+  | PTup ps -> concat_map pat_vars ps
+  | PCon _ _ ps -> concat_map pat_vars ps
+  | _ -> []
+
+-- Find which outer variables each function needs, and which mutable variables
+-- are shared between functions and must live in a cell. Repeats until stable,
+-- because a lifted function's needs become its callers' needs.
+analyse : Fn -> Unit
+analyse (top : Fn) =
+  let changed = ref True
+  let own id p = iter (\(v : V) -> v.owner <- id) (pat_vars p)
+  let touch (Scope id f parent) (v : V) =
+    let itself = match (f, v.vfn) with
+      | (Some (g : Fn), Some h) -> same g h
+      | _ -> False
+    if v.owner != id && not itself then
+      if v.vmut && not v.boxed then
+        v.boxed <- True
+        changed := True
+      match f with
+        | None -> ()
+        | Some g ->
+          if not (exists (same v) g.free) then
+            g.free <- v :: g.free
+            changed := True
+          match parent with
+            | Some q -> touch q v
+            | None -> ()
+  let refer s (v : V) = match v.vfn with
+    | Some f when f.kind == k_join -> ()
+    | Some f when f.kind == k_lifted -> iter (touch s) f.free
+    | _ -> touch s v
+  let walk (Scope id f parent as s) e =
+    let inner (g : Fn) =
+      iter (own g.fid) g.params
+      walk (Scope g.fid (Some g) (Some s)) g.body
+      if g.kind == k_lifted && length g.params + length g.free > max_args then
+        g.kind <- k_closure
+        changed := True
+    match e with
+      | EVar _ _ use -> (match !use with
+        | Local v -> refer s v
+        | _ -> ())
+      | ESet _ _ use x ->
+        (match !use with
+          | Local v -> touch s v
+          | _ -> ())
+        walk s x
+      | EFn _ g ->
+        g.kind <- k_closure
+        inner g
+      | ELet _ p a b ->
+        own id p
+        walk s a
+        walk s b
+      | ELetMut _ v a b ->
+        v.owner <- id
+        walk s a
+        walk s b
+      | ELetFn _ v g b ->
+        classify v g b
+        v.owner <- id
+        if g.kind == k_join then
+          iter (own id) g.params
+          walk s g.body
+        else inner g
+        walk s b
+      | EFor _ v a b _ c ->
+        v.owner <- id
+        walk s a
+        walk s b
+        walk s c
+      | EMatch _ x arms ->
+        walk s x
+        iter (\(Arm _ p g b) ->
+          own id p
+          (match g with
+            | Some y -> walk s y
+            | None -> ())
+          walk s b) arms
+      | _ -> iter (walk s) (children e)
+  iter (own top.fid) top.params
+  while !changed do
+    changed := False
+    walk (Scope top.fid None None) top.body
+
+-- Small functions without local functions are copied into their callers.
+inline_limit = 14
+
+inline_form : Fn -> String -> Maybe Fn
+inline_form (f : Fn) name =
+  let simple p = match p with
+    | PVar _ -> True
+    | PAny -> True
+    | PTyped q _ -> simple q
+    | _ -> False
+  let count = ref 0
+  let go e =
+    count := !count + 1
+    !count <= inline_limit && (match e with
+      | EFn _ _ -> False
+      | ELetFn _ _ _ _ -> False
+      | ELetMut _ _ _ _ -> False
+      | EFor _ _ _ _ _ _ -> False
+      | EWhile _ _ _ -> False
+      | EVar _ n _ -> not (str_eq n name)
+      | _ -> every go (children e))
+  if f.params != [] && every simple f.params && go f.body then Some f else None
+
+-- ---------------------------------------------------------------- code units
+
+-- Where a variable is, while lowering.
+type Loc = LVal Opd | LMut Int | LBox Opd | LJoin Int (List Int) | LLift Target (List V) Int
+
+alias Env = List (Int, Loc)
+
+-- A unit of code under construction. `marks` gives each instruction the span of
+-- source it came from; `vars` remembers which register held which variable.
+type Code = { target : Target, mut ins : Vec Ins, marks : Vec Int, mut regs : Int, mut labels : Int, mut incoming : List Int, mut self_reg : Int, mut vars : List (V, Int), mut start_label : Int }
+
+-- A nested function waiting to be lowered: its name if it has one, and the lifted
+-- functions it can see.
+type Job = Job Target Fn (Maybe V) (List (Int, Loc))
+
+type Lo = { lworld : World, mut code : Code, mut jobs : List Job, mut pos : Int, mut depth : Int }
+
+type Dest = DRet | DReg Int | DNone
+
+new_code t = { target = t, ins = vec IHalt, marks = vec 0, regs = 0, labels = 0, incoming = [], self_reg = 0 - 1, vars = [], start_label = 0 }
+
+emit (lo : Lo) i =
+  push lo.code.ins i
+  push lo.code.marks lo.pos
+
+reg (lo : Lo) =
+  let r = lo.code.regs
+  lo.code.regs <- r + 1
+  r
+
+label (lo : Lo) =
+  let l = lo.code.labels
+  lo.code.labels <- l + 1
+  l
+
+-- remember the source position, except inside inlined bodies
+at (lo : Lo) sp = if lo.depth == 0 then lo.pos <- sp
+
+locate : Env -> V -> Loc
+locate env (v : V) = match env with
+  | [] -> fail ("compiler: no location for " ^ v.vname)
+  | (id, l) :: r -> if id == v.vid then l else locate r v
+
+bind (lo : Lo) (env : Env) (v : V) l =
+  note_place lo.code v l
+  (v.vid, l) :: env
+
+-- remember which register holds a variable, for whoever asks later
+note_place (c : Code) (v : V) l = match l with
+  | LVal (R r) -> c.vars <- (v, r) :: c.vars
+  | LMut r -> c.vars <- (v, r) :: c.vars
+  | LBox (R r) -> c.vars <- ({ v with vty = TCon "Ref" [v.vty] }, r) :: c.vars
+  | _ -> ()
+
+-- deliver a value that is already computed; true if control continues
+deliver lo dest o = match dest with
+  | DRet ->
+    emit lo (IRet o)
+    False
+  | DReg r ->
+    (match o with
+      | R s -> if r != s then emit lo (IMov r o)
+      | _ -> emit lo (IMov r o))
+    True
+  | DNone -> True
+
+-- compute a value into a register chosen by the destination
+compute lo dest f = match dest with
+  | DReg r ->
+    ignore (f r)
+    True
+  | _ ->
+    let r = reg lo
+    ignore (f r)
+    deliver lo dest (R r)
+
+const_fold op a b =
+  if op == o_add then Some (a + b)
+  else if op == o_sub then Some (a - b)
+  else if op == o_mul then Some (a * b)
+  else if op == o_and then Some (a .&. b)
+  else if op == o_or then Some (a .|. b)
+  else if op == o_xor then Some (a .^. b)
+  else if op == o_shl then Some (a << b)
+  else if op == o_shr then Some (a >>> b)
+  else if op == o_sar then Some (a >> b)
+  else None
+
+-- apply a machine operation, folding constants
+operate lo op a b dest = match (a, b) with
+  | (C x, C y) when not (is_none (const_fold op x y)) -> (match const_fold op x y with
+    | Some z -> deliver lo dest (C z)
+    | None -> True)
+  | (_, C 0) when op == o_add || op == o_sub || op == o_or || op == o_xor || op == o_shl || op == o_shr || op == o_sar -> deliver lo dest a
+  | (C 0, _) when op == o_add || op == o_or || op == o_xor -> deliver lo dest b
+  | (_, C 1) when op == o_mul -> deliver lo dest a
+  | _ -> compute lo dest (\r -> emit lo (IOp op r a b))
+
+-- could evaluating e change a mutable variable of this function?
+rec_sets : Exp -> Bool
+rec_sets e = match e with
+  | ESet _ _ _ _ -> True
+  | EFn _ _ -> False
+  | EInt _ _ -> False
+  | EVar _ _ _ -> False
+  | _ -> exists rec_sets (children e)
+
+-- ---------------------------------------------------------------- expressions
+
+-- the value of e as an operand; a mutable variable is copied so that later
+-- assignments cannot change what was read
+val : Lo -> Env -> Exp -> Opd
+val lo env e = match e with
+  | EInt _ n -> C n
+  | ETup _ [] -> C 0
+  | ETyped x _ -> val lo env x
+  | EVar _ _ use -> (match !use with
+    | Local v -> (match locate env v with
+      | LVal o -> o
+      | _ -> val_reg lo env e)
+    | Global n -> (match constant_value lo n with
+      | Some k -> C k
+      | None -> val_reg lo env e)
+    | _ -> val_reg lo env e)
+  | ECon _ c -> (match tbl_get lo.lworld.cons c with
+    | Some k when k.con_args == [] -> C k.con_tag
+    | _ -> val_reg lo env e)
+  | _ -> val_reg lo env e
+
+-- the number a top-level constant stands for, if it is one
+constant_value (lo : Lo) n = match tbl_get lo.lworld.globals n with
+  | Some (g : Global) when g.arity == 0 -> (match g.inline with
+    | Some f -> (match f.body with
+      | EInt _ k -> Some k
+      | _ -> None)
+    | None -> None)
+  | _ -> None
+
+val_reg lo env e =
+  let r = reg lo
+  ignore (low lo env e (DReg r))
+  R r
+
+-- like val, but a mutable variable may be read in place because nothing
+-- evaluated before its use assigns it
+peek_val lo env e = match e with
+  | EVar _ _ use -> (match !use with
+    | Local v -> (match locate env v with
+      | LMut r -> R r
+      | _ -> val lo env e)
+    | _ -> val lo env e)
+  | _ -> val lo env e
+
+pair_val lo env a b =
+  let x = if rec_sets b then val lo env a else peek_val lo env a
+  let y = peek_val lo env b
+  (x, y)
+
+vals : Lo -> Env -> List Exp -> List Opd
+vals lo env es = match es with
+  | [] -> []
+  | e :: r ->
+    let o = if exists rec_sets r then val lo env e else peek_val lo env e
+    o :: vals lo env r
+
+small k = k >= 0 - 16384 && k < 16384
+
+-- an address as base, index and offset
+address : Lo -> Env -> Exp -> (Opd, Opd, Int)
+address lo env e = match e with
+  | EOp _ "+" a (EInt _ k) _ when small k ->
+    let (b, i, k2) = address lo env a
+    if small (k + k2) then (b, i, k + k2)
+    else
+      let r = reg lo
+      emit lo (IOp o_add r b (C k2))
+      (R r, i, k)
+  | EOp _ "+" a b _ ->
+    let (x, y) = pair_val lo env a b
+    (x, y, 0)
+  | EApp _ (EVar _ "addr" use) [x] when !use == Global "addr" -> (peek_val lo env x, C 0, 0)
+  | _ -> (peek_val lo env e, C 0, 0)
+
+arith_op : String -> Int
+arith_op op =
+  if str_eq op "+" then o_add
+  else if str_eq op "-" then o_sub
+  else if str_eq op "*" then o_mul
+  else if str_eq op ".&." then o_and
+  else if str_eq op ".|." then o_or
+  else if str_eq op ".^." then o_xor
+  else if str_eq op "<<" then o_shl
+  else if str_eq op ">>" then o_sar
+  else if str_eq op ">>>" then o_shr
+  else 0 - 1
+
+is_compare op = mem_str op ["==", "!=", "<", ">", "<=", ">="]
+
+log2 : Int -> Int
+log2 n =
+  let go k = if 1 << k == n then k else if k >= 30 then 0 - 1 else go (k + 1)
+  go 0
+
+-- values of this type are plain words: equal exactly when the words are equal
+is_plain : World -> Ty -> Bool
+is_plain (w : World) t = match repr t with
+  | TCon n _ -> (match tbl_get w.types n with
+    | Some (d : Data) -> str_eq n "Int" || str_eq n "Unit" || str_eq n "Array" || str_eq n "Ref" || (d.data_cons != [] && every (\(c : Con) -> c.con_args == []) d.data_cons)
+    | None -> False)
+  | _ -> False
+
+is_constant_con lo e = match e with
+  | ECon _ c -> (match tbl_get lo.lworld.cons c with
+    | Some k -> k.con_args == []
+    | None -> False)
+  | _ -> False
+
+-- a comparison as (operand, sense): it holds when (operand != 0) == sense
+compare lo env op a b slot =
+  let (x, y) = pair_val lo env a b
+  let test o p q sense =
+    let r = reg lo
+    emit lo (IOp o r p q)
+    (R r, sense)
+  if str_eq op "<" then test o_lt x y True
+  else if str_eq op ">" then test o_lt y x True
+  else if str_eq op "<=" then test o_lt y x False
+  else if str_eq op ">=" then test o_lt x y False
+  else
+    let sense = str_eq op "=="
+    if is_plain lo.lworld !slot || is_constant_con lo a || is_constant_con lo b then
+      match (x, y) with
+        | (R _, C 0) -> (x, not sense)
+        | (C 0, R _) -> (y, not sense)
+        | _ -> test o_eq x y sense
+    else
+      let r = reg lo
+      let f = match repr !slot with
+        | TCon "String" _ -> "str_eq"
+        | _ -> "equal"
+      emit lo (ICall r (TGlobal f) [x, y])
+      (R r, sense)
+
+-- jump to l when e's truth equals want, otherwise fall through
+branch : Lo -> Env -> Exp -> Bool -> Int -> Unit
+branch lo env e want l = match e with
+  | EOp _ "&&" a b _ ->
+    if want then
+      let skip = label lo
+      branch lo env a False skip
+      branch lo env b True l
+      emit lo (ILab skip)
+    else
+      branch lo env a False l
+      branch lo env b False l
+  | EOp _ "||" a b _ ->
+    if want then
+      branch lo env a True l
+      branch lo env b True l
+    else
+      let skip = label lo
+      branch lo env a True skip
+      branch lo env b False l
+      emit lo (ILab skip)
+  | EOp sp op a b slot when is_compare op ->
+    let (o, sense) = compare lo env op a b slot
+    at lo sp
+    emit lo (IBr (want == sense) o l)
+  | ECon _ "True" -> if want then emit lo (IJmp l)
+  | ECon _ "False" -> if not want then emit lo (IJmp l)
+  | ETyped x _ -> branch lo env x want l
+  | EApp sp (EVar _ n use) args when !use == Global n ->
+    if str_eq n "not" && length args == 1 then branch lo env (head args) (not want) l
+    else (match inlined lo env n args with
+      | Some (env2, body) ->
+        at lo sp
+        lo.depth <- lo.depth + 1
+        branch lo env2 body want l
+        lo.depth <- lo.depth - 1
+      | None -> emit lo (IBr want (val lo env e) l))
+  | _ ->
+    let o = peek_val lo env e
+    at lo (exp_span e)
+    emit lo (IBr want o l)
+
+-- if calling n with args can be replaced by n's body, evaluate the arguments
+-- and return the body with its environment
+inlined : Lo -> Env -> String -> List Exp -> Maybe (Env, Exp)
+inlined lo env n args = match tbl_get lo.lworld.globals n with
+  | Some (g : Global) -> (match g.inline with
+    | Some f when length f.params == length args && lo.depth < 8 ->
+      let os = map (val lo env) args
+      let one (env : Env) (p, o) = match p with
+        | PVar v -> (v.vid, LVal o) :: env
+        | PTyped (PVar v) _ -> (v.vid, LVal o) :: env
+        | _ -> env
+      Some (fold one [] (zip f.params os), f.body)
+    | _ -> None)
+  | None -> None
+
+-- allocate a block and fill it
+build lo tag os dest =
+  let r = reg lo
+  let n = length os
+  emit lo (IAlloc r (C (n + 1)))
+  emit lo (ISt (C (header n tag)) (R r) (C 0) 0)
+  iteri (\i o -> emit lo (ISt o (R r) (C 0) (i + 1))) os
+  deliver lo dest (R r)
+
+-- lower e, delivering its value to dest; true if control can continue after it
+low : Lo -> Env -> Exp -> Dest -> Bool
+low (lo : Lo) env e dest = match e with
+  | EInt _ n -> deliver lo dest (C n)
+  | EStr sp s ->
+    at lo sp
+    compute lo dest (\r -> emit lo (IConst r (KText s)))
+  | ETyped x _ -> low lo env x dest
+  | EVar sp n use ->
+    at lo sp
+    (match !use with
+      | Local v -> (match locate env v with
+        | LVal o -> deliver lo dest o
+        | LMut r -> deliver lo dest (R r)
+        | LBox o -> compute lo dest (\r -> emit lo (ILd r o (C 0) 1))
+        | LLift t [] _ -> compute lo dest (\r -> emit lo (IConst r (KFun t)))
+        | _ -> fail "compiler: local function used as a value")
+      | _ -> low_global lo env sp n dest)
+  | ECon sp c -> low_con lo env sp c [] dest
+  | EApp sp f args -> low_app lo env sp f args dest
+  | EFn sp f ->
+    at lo sp
+    low_fn lo env f None dest
+  | EOp sp op a b slot -> low_op lo env sp op a b slot dest
+  | EIf _ c a b ->
+    let other = label lo
+    let done = label lo
+    branch lo env c False other
+    (match b with
+      | None ->
+        if low lo env a dest then emit lo (IJmp done)
+        emit lo (ILab other)
+        ignore (deliver lo dest (C 0))
+        emit lo (ILab done)
+        match dest with
+          | DRet -> False
+          | _ -> True
+      | Some x ->
+        let live1 = low lo env a dest
+        if live1 then emit lo (IJmp done)
+        emit lo (ILab other)
+        let live2 = low lo env x dest
+        if live1 then emit lo (ILab done)
+        live1 || live2)
+  | EMatch sp x arms -> low_match lo env sp x arms dest
+  | ETup _ [] -> deliver lo dest (C 0)
+  | ETup sp xs ->
+    let os = vals lo env xs
+    at lo sp
+    build lo 0 os dest
+  | EList sp xs ->
+    let os = vals lo env xs
+    at lo sp
+    let go os = match os with
+      | [] -> C 0
+      | o :: r ->
+        let t = go r
+        let d = reg lo
+        ignore (build lo 1 [o, t] (DReg d))
+        R d
+    deliver lo dest (go os)
+  | ERec sp fs slots changes ->
+    let os = vals lo env (map snd fs)
+    at lo sp
+    let sorted = sort (\(i, _) (j, _) -> i - j) (zip !slots os)
+    build lo (if !changes then changeable else 0) (map snd sorted) dest
+  | EUpd sp o fs slots size changes ->
+    let os = vals lo env (o :: map snd fs)
+    at lo sp
+    let base = head os
+    let new = zip !slots (tail os)
+    let part i = match find (\(j, _) -> i == j) new with
+      | Some (_, x) -> x
+      | None ->
+        let r = reg lo
+        emit lo (ILd r base (C 0) (i + 1))
+        R r
+    let parts = map part (range 0 (!size - 1))
+    build lo (if !changes then changeable else 0) parts dest
+  | EDot sp o _ slot ->
+    let b = peek_val lo env o
+    at lo sp
+    compute lo dest (\r -> emit lo (ILd r b (C 0) (!slot + 1)))
+  | EIdx sp a i ->
+    let (b, j) = pair_val lo env a i
+    at lo sp
+    check_index lo b j
+    compute lo dest (\r -> emit lo (ILd r b j 1))
+  | EGet sp r ->
+    let b = peek_val lo env r
+    at lo sp
+    compute lo dest (\r -> emit lo (ILd r b (C 0) 1))
+  | ELet sp p x b -> low_let lo env sp p x b dest
+  | ELetMut sp v x b ->
+    let o = val lo env x
+    at lo sp
+    if v.boxed then
+      let r = reg lo
+      ignore (build lo changeable [o] (DReg r))
+      low lo (bind lo env v (LBox (R r))) b dest
+    else
+      let r = reg lo
+      emit lo (IMov r o)
+      low lo (bind lo env v (LMut r)) b dest
+  | ELetFn sp v f b -> low_letfn lo env sp v f b dest
+  | EThen a b ->
+    ignore (low lo env a DNone)
+    low lo env b dest
+  | EFor sp v a b down c ->
+    let i = reg lo
+    let lim = reg lo
+    let top = label lo
+    let done = label lo
+    emit lo (IMov i (val lo env a))
+    emit lo (IMov lim (val lo env b))
+    emit lo (ILab top)
+    let t = reg lo
+    at lo sp
+    emit lo (if down then IOp o_lt t (R i) (R lim) else IOp o_lt t (R lim) (R i))
+    emit lo (IBr True (R t) done)
+    ignore (low lo (bind lo env v (LVal (R i))) c DNone)
+    at lo sp
+    emit lo (IOp o_add i (R i) (C (if down then 0 - 1 else 1)))
+    emit lo (IJmp top)
+    emit lo (ILab done)
+    deliver lo dest (C 0)
+  | EWhile _ c b ->
+    let top = label lo
+    let done = label lo
+    emit lo (ILab top)
+    branch lo env c False done
+    ignore (low lo env b DNone)
+    emit lo (IJmp top)
+    emit lo (ILab done)
+    deliver lo dest (C 0)
+  | ESet sp _ use x -> (match !use with
+    | Local v -> (match locate env v with
+      | LMut r ->
+        (match x with
+          | EOp _ op _ _ _ when arith_op op >= 0 -> ignore (low lo env x (DReg r))
+          | _ ->
+            let o = val lo env x
+            at lo sp
+            emit lo (IMov r o))
+        deliver lo dest (C 0)
+      | LBox b ->
+        let o = val lo env x
+        at lo sp
+        emit lo (ISt o b (C 0) 1)
+        deliver lo dest (C 0)
+      | _ -> fail "compiler: assignment to a constant")
+    | _ -> fail "compiler: unresolved assignment")
+  | ESetDot sp o _ slot x ->
+    let (b, y) = pair_val lo env o x
+    at lo sp
+    emit lo (ISt y b (C 0) (!slot + 1))
+    deliver lo dest (C 0)
+  | ESetIdx sp a i x -> (match vals lo env [a, i, x] with
+    | [b, j, y] ->
+      at lo sp
+      check_index lo b j
+      emit lo (ISt y b j 1)
+      deliver lo dest (C 0)
+    | _ -> False)
+  | ESetRef sp r x ->
+    let (b, y) = pair_val lo env r x
+    at lo sp
+    emit lo (ISt y b (C 0) 1)
+    deliver lo dest (C 0)
+
+-- stop with an error unless 0 <= j < length of array b
+check_index lo b j =
+  let h = reg lo
+  let t = reg lo
+  let ok = label lo
+  emit lo (ILd h b (C 0) 0)
+  emit lo (IOp o_shr h (R h) (C 10))
+  emit lo (IOp o_ltu t j (R h))
+  emit lo (IBr True (R t) ok)
+  emit lo (ICall (reg lo) (TGlobal "index_error") [j, R h])
+  emit lo (ILab ok)
+
+low_global : Lo -> Env -> Int -> String -> Dest -> Bool
+low_global (lo : Lo) env sp n dest = match tbl_get lo.lworld.globals n with
+  | None -> fail ("compiler: unknown " ^ n)
+  | Some g ->
+    if mem_str n (map fst primitives) then partial lo env sp (EVar sp n (ref (Global n))) g.arity [] dest
+    else if g.arity > 0 then compute lo dest (\r -> emit lo (IConst r (KFun (TGlobal n))))
+    else match constant_value lo n with
+      | Some k -> deliver lo dest (C k)
+      | None -> compute lo dest (\r -> emit lo (IValue r n))
+
+low_op (lo : Lo) env sp op a b slot dest =
+  let k = arith_op op
+  if k >= 0 then
+    let (x, y) = pair_val lo env a b
+    at lo sp
+    operate lo k x y dest
+  else if str_eq op "&&" || str_eq op "||" then
+    low lo env (if str_eq op "&&" then EIf sp a b (Some (ECon sp "False")) else EIf sp a (ECon sp "True") (Some b)) dest
+  else if is_compare op then
+    let (o, sense) = compare lo env op a b slot
+    at lo sp
+    if sense then
+      match o with
+        | R r -> if str_eq op "!=" then compute lo dest (\d -> emit lo (IOp o_ltu d (C 0) o)) else deliver lo dest o
+        | _ -> deliver lo dest o
+    else if str_eq op "!=" || str_eq op "==" || True then compute lo dest (\d -> emit lo (IOp o_eq d o (C 0)))
+    else False
+  else if str_eq op "/" || str_eq op "%" then
+    let (x, y) = pair_val lo env a b
+    at lo sp
+    let power = match y with
+      | C c -> if c > 0 then log2 c else 0 - 1
+      | _ -> 0 - 1
+    if power >= 0 then
+      if str_eq op "/" then operate lo o_sar x (C power) dest else operate lo o_and x (C ((1 << power) - 1)) dest
+    else call_to lo (TGlobal (if str_eq op "/" then "idiv" else "imod")) [x, y] dest
+  else if str_eq op "^" then
+    let (x, y) = pair_val lo env a b
+    at lo sp
+    call_to lo (TGlobal "str_cat") [x, y] dest
+  else if str_eq op "++" then
+    let (x, y) = pair_val lo env a b
+    at lo sp
+    call_to lo (TGlobal "append") [x, y] dest
+  else if str_eq op "::" then
+    let (x, y) = pair_val lo env a b
+    at lo sp
+    build lo 1 [x, y] dest
+  else fail ("compiler: operator " ^ op)
+
+call_to lo target os dest = match dest with
+  | DRet ->
+    emit lo (ITail target os)
+    False
+  | DReg r ->
+    emit lo (ICall r target os)
+    True
+  | DNone ->
+    emit lo (ICall (reg lo) target os)
+    True
+
+call_value lo f os dest = match dest with
+  | DRet ->
+    emit lo (ITailV f os)
+    False
+  | DReg r ->
+    emit lo (ICallV r f os)
+    True
+  | DNone ->
+    emit lo (ICallV (reg lo) f os)
+    True
+
+low_con (lo : Lo) env sp c args dest = match tbl_get lo.lworld.cons c with
+  | None -> fail ("compiler: constructor " ^ c)
+  | Some k ->
+    let n = length k.con_args
+    if n == 0 then deliver lo dest (C k.con_tag)
+    else if length args == n then
+      let os = vals lo env args
+      at lo sp
+      build lo k.con_tag os dest
+    else partial lo env sp (ECon sp c) n args dest
+
+-- f applied to too few arguments: make a function of the rest
+partial lo env sp f arity args dest =
+  let os = map (val lo env) args
+  let held = map (\a -> new_var "held" sp) args
+  let rest = map (\i -> new_var "rest" sp) (range 1 (arity - length args))
+  let use v = EVar sp v.vname (ref (Local v))
+  let g = new_fn (map (\v -> PVar v) rest) (EApp sp f (map use (held ++ rest)))
+  g.kind <- k_closure
+  g.free <- held ++ (match f with
+    | EVar _ _ u -> (match !u with
+      | Local v -> (match v.vfn with
+        | Some h -> h.free
+        | None -> [v])
+      | _ -> [])
+    | _ -> [])
+  let env2 = fold (\env (v, o) -> (v.vid, LVal o) :: env) env (zip held os)
+  at lo sp
+  low_fn lo env2 g None dest
+
+-- the operand a closure or lifted function receives for outer variable v
+handed : Lo -> Env -> V -> Opd
+handed lo env v = match locate env v with
+  | LVal o -> o
+  | LBox o -> o
+  | LLift t [] _ ->
+    let r = reg lo
+    emit lo (IConst r (KFun t))
+    R r
+  | _ -> fail ("compiler: cannot hand over " ^ v.vname)
+
+lifted_only : Env -> Env
+lifted_only env = filter (\(_, l) -> match l with
+  | LLift _ _ _ -> True
+  | _ -> False) env
+
+low_fn : Lo -> Env -> Fn -> Maybe V -> Dest -> Bool
+low_fn (lo : Lo) env (f : Fn) name dest =
+  let t = TCode f.fid
+  lo.jobs <- Job t f name (lifted_only env) :: lo.jobs
+  if f.free == [] then compute lo dest (\r -> emit lo (IConst r (KFun t)))
+  else
+    let os = map (handed lo env) f.free
+    let c = reg lo
+    emit lo (IConst c (KCode t))
+    build lo tag_closure (R c :: C (length f.params) :: os) dest
+
+low_letfn (lo : Lo) env sp v (f : Fn) b dest =
+  at lo sp
+  if f.kind == k_join then
+    let l = label lo
+    let done = label lo
+    let ps = map (\p -> reg lo) f.params
+    let env2 = bind lo env v (LJoin l ps)
+    let live1 = low lo env2 b dest
+    if live1 then emit lo (IJmp done)
+    emit lo (ILab l)
+    let live2 = low_params lo env2 f.params (map (\r -> R r) ps) f.body dest
+    if live1 then emit lo (ILab done)
+    live1 || live2
+  else if f.kind == k_lifted then
+    let t = TCode f.fid
+    let env2 = bind lo env v (LLift t f.free (length f.params))
+    lo.jobs <- Job t f None (lifted_only env2) :: lo.jobs
+    low lo env2 b dest
+  else if f.free == [] then
+    -- a closure over nothing is a constant, and can be called directly
+    let t = TCode f.fid
+    let env2 = bind lo env v (LLift t [] (length f.params))
+    lo.jobs <- Job t f None (lifted_only env2) :: lo.jobs
+    low lo env2 b dest
+  else
+    let r = reg lo
+    ignore (low_fn lo env f (Some v) (DReg r))
+    low lo (bind lo env v (LVal (R r))) b dest
+
+-- bind parameters (which may be patterns) and lower the body
+low_params : Lo -> Env -> List Pat -> List Opd -> Exp -> Dest -> Bool
+low_params lo env ps os body dest =
+  let simple (env : Env) (p, o) = match p with
+    | PVar v -> bind lo env v (LVal o)
+    | PTyped (PVar v) _ -> bind lo env v (LVal o)
+    | _ -> env
+  let easy p = match p with
+    | PVar _ -> True
+    | PAny -> True
+    | PTyped (PVar _) _ -> True
+    | PTyped PAny _ -> True
+    | _ -> False
+  let env2 = fold simple env (zip ps os)
+  let hard = filter (\(p, _) -> not (easy p)) (zip ps os)
+  if hard == [] then low lo env2 body dest
+  else
+    let done = label lo
+    let arm = { guard = None, action = body, arm_vars = concat_map (\(p, _) -> pat_vars p) hard, arm_label = 0 - 1, arm_home = [] }
+    let live = match_rows lo [Row (map (\(p, o) -> (o, p)) hard) env2 arm] dest done
+    if live then emit lo (ILab done)
+    live
+
+-- assign several registers at once
+assign : Lo -> List Int -> List Opd -> Unit
+assign lo rs os =
+  let clash (r, o) = match o with
+    | R s -> r != s && mem_int s rs
+    | _ -> False
+  let settle (r, o) = if clash (r, o) then
+      let t = reg lo
+      emit lo (IMov t o)
+      (r, R t)
+    else (r, o)
+  iter (\(r, o) -> ignore (deliver lo (DReg r) o)) (map settle (zip rs os))
+
+low_app : Lo -> Env -> Int -> Exp -> List Exp -> Dest -> Bool
+low_app (lo : Lo) env sp f args dest =
+  let n = length args
+  -- call a known function of known arity, with extra arguments for lifted ones
+  let known target arity extra =
+    if n < arity then partial lo env sp f arity args dest
+    else if n == arity then
+      let os = vals lo env args
+      at lo sp
+      match dest with
+        | DRet when lo.code.target == target ->
+          assign lo (take n lo.code.incoming) os
+          emit lo (IJmp lo.code.start_label)
+          False
+        | _ -> call_to lo target (os ++ extra) dest
+    else
+      let os = map (val lo env) args
+      let r = reg lo
+      at lo sp
+      emit lo (ICall r target (take arity os ++ extra))
+      call_value lo (R r) (drop arity os) dest
+  match f with
+    | ETyped g _ -> low_app lo env sp g args dest
+    | ECon _ c -> low_con lo env sp c args dest
+    | EVar _ name use -> (match !use with
+      | Local v -> (match locate env v with
+        | LJoin l ps ->
+          let os = vals lo env args
+          at lo sp
+          assign lo ps os
+          emit lo (IJmp l)
+          False
+        | LLift t free arity -> known t arity (map (handed lo env) free)
+        | _ -> low_unknown lo env sp f args dest)
+      | _ -> (match tbl_get lo.lworld.globals name with
+        | None -> fail ("compiler: unknown " ^ name)
+        | Some g ->
+          if g.arity > 0 && g.arity == n && mem_str name (map fst primitives) then low_prim lo env sp name args dest
+          else if g.arity == 0 then low_unknown lo env sp f args dest
+          else (match inlined lo env name args with
+            | Some (env2, body) ->
+              at lo sp
+              lo.depth <- lo.depth + 1
+              let live = low lo env2 body dest
+              lo.depth <- lo.depth - 1
+              live
+            | None -> known (TGlobal name) g.arity [])))
+    | _ -> low_unknown lo env sp f args dest
+
+low_unknown lo env sp f args dest =
+  let os = vals lo env (f :: args)
+  at lo sp
+  if length args > max_args then fail "too many arguments"
+  call_value lo (head os) (tail os) dest
+
+low_prim (lo : Lo) env sp name args dest =
+  let two op =
+    let (x, y) = pair_val lo env (head args) (nth args 1)
+    at lo sp
+    operate lo op x y dest
+  if str_eq name "peek" then
+    let (b, i, k) = address lo env (head args)
+    at lo sp
+    compute lo dest (\r -> emit lo (ILd r b i k))
+  else if str_eq name "poke" then
+    let x = nth args 1
+    if rec_sets x then
+      let a = val lo env (head args)
+      let y = val lo env x
+      at lo sp
+      emit lo (ISt y a (C 0) 0)
+    else
+      let (b, i, k) = address lo env (head args)
+      let y = peek_val lo env x
+      at lo sp
+      emit lo (ISt y b i k)
+    deliver lo dest (C 0)
+  else if str_eq name "udiv" then two o_div
+  else if str_eq name "urem" then two o_rem
+  else if str_eq name "ult" then two o_ltu
+  else if str_eq name "mulh" then two o_mulh
+  else if str_eq name "same" then two o_eq
+  else if str_eq name "addr" || str_eq name "cast" then low lo env (head args) dest
+  else if str_eq name "not" then
+    let x = peek_val lo env (head args)
+    at lo sp
+    operate lo o_xor x (C 1) dest
+  else if str_eq name "alloc" then
+    let x = val lo env (head args)
+    at lo sp
+    let r = reg lo
+    emit lo (IAlloc r x)
+    deliver lo dest (R r)
+  else if str_eq name "halt" then
+    at lo sp
+    emit lo IHalt
+    deliver lo dest (C 0)
+  else fail ("compiler: primitive " ^ name)
+
+low_let lo env sp p x b dest = match (p, x) with
+  | (PVar v, _) ->
+    let o = val lo env x
+    low lo (bind lo env v (LVal o)) b dest
+  | (PAny, _) ->
+    ignore (low lo env x DNone)
+    low lo env b dest
+  | (PTyped q _, _) -> low_let lo env sp q x b dest
+  | (PTup ps, ETup _ xs) when length ps == length xs ->
+    let os = map (val lo env) xs
+    low_params lo env ps os b dest
+  | _ ->
+    let o = val lo env x
+    at lo sp
+    low_params lo env [p] [o] b dest
+
+-- ---------------------------------------------------------------- matching
+--
+-- A match is a table of rows, each a list of tests still to be made. We split
+-- on the first test of the first row, sharing its work among all rows. An arm
+-- reached along several paths is emitted once; later paths move its variables
+-- into place and jump to it.
+
+type ArmCode = { guard : Maybe Exp, action : Exp, arm_vars : List V, mut arm_label : Int, mut arm_home : List Opd }
+
+type Row = Row (List (Opd, Pat)) Env ArmCode
+
+low_match lo env sp x arms dest =
+  let whole p = match p with
+    | PTup _ -> False
+    | PAny -> False
+    | _ -> True
+  let arm (Arm _ p g b) = { guard = g, action = b, arm_vars = pat_vars p, arm_label = 0 - 1, arm_home = [] }
+  let rows = match x with
+    | ETup _ xs when not (exists (\(Arm _ p _ _) -> whole p) arms) ->
+      let os = map (val lo env) xs
+      map (\a -> match a with
+        | Arm _ (PTup ps) _ _ -> Row (zip os ps) env (arm a)
+        | _ -> Row [] env (arm a)) arms
+    | _ ->
+      let o = val lo env x
+      map (\(Arm _ p _ _ as a) -> Row [(o, p)] env (arm a)) arms
+  at lo sp
+  let done = label lo
+  let live = match_rows lo rows dest done
+  if live then emit lo (ILab done)
+  live
+
+-- settle tests that cannot fail, binding their variables
+settle_tests : Lo -> Env -> List (Opd, Pat) -> (List (Opd, Pat), Env)
+settle_tests lo env tests = match tests with
+  | [] -> ([], env)
+  | (o, p) :: r -> match p with
+    | PAny -> settle_tests lo env r
+    | PVar v -> settle_tests lo (bind lo env v (LVal o)) r
+    | PAs v q -> settle_tests lo (bind lo env v (LVal o)) ((o, q) :: r)
+    | PTyped q _ -> settle_tests lo env ((o, q) :: r)
+    | _ ->
+      let (ts, env2) = settle_tests lo env r
+      ((o, p) :: ts, env2)
+
+-- true if some path reaches `done`
+match_rows : Lo -> List Row -> Dest -> Int -> Bool
+match_rows (lo : Lo) rows dest done = match rows with
+  | [] ->
+    emit lo (ICall (reg lo) (TGlobal "match_error") [C 0])
+    emit lo (IRet (C 0))
+    False
+  | Row tests env arm :: rest ->
+    let (tests2, env2) = settle_tests lo env tests
+    match tests2 with
+      | [] -> low_arm lo env2 arm rest dest done
+      | (o, p) :: _ ->
+        let rows2 = Row tests2 env2 arm :: rest
+        match p with
+          | PTup ps -> split_tuple lo o (length ps) rows2 dest done
+          | PCon _ c _ -> split_con lo o c rows2 dest done
+          | PInt k ->
+            let t = reg lo
+            let test = if k == 0 then (o, True) else
+                emit lo (IOp o_eq t o (C k))
+                (R t, False)
+            split_literal lo o p test rows2 dest done
+          | PStr _ s ->
+            let t = reg lo
+            let c = reg lo
+            emit lo (IConst c (KText s))
+            emit lo (ICall t (TGlobal "str_eq") [o, R c])
+            split_literal lo o p (R t, False) rows2 dest done
+          | _ -> False
+
+low_arm (lo : Lo) env (arm : ArmCode) rest dest done =
+  let next = label lo
+  (match arm.guard with
+    | Some g -> branch lo env g False next
+    | None -> ())
+  let here = map (\v -> match locate env v with
+    | LVal o -> o
+    | _ -> C 0) arm.arm_vars
+  let live = if arm.arm_label >= 0 then
+      let move (h, o) = match h with
+        | R r -> Some (r, o)
+        | _ -> None
+      let moves = filter_map move (zip arm.arm_home here)
+      assign lo (map fst moves) (map snd moves)
+      emit lo (IJmp arm.arm_label)
+      False
+    else
+      arm.arm_label <- label lo
+      arm.arm_home <- here
+      emit lo (ILab arm.arm_label)
+      low lo env arm.action dest
+  if live then emit lo (IJmp done)
+  match arm.guard with
+    | Some _ ->
+      emit lo (ILab next)
+      match_rows lo rest dest done || live
+    | None -> live
+
+same_opd a b = match (a, b) with
+  | (R i, R j) -> i == j
+  | (C i, C j) -> i == j
+  | _ -> False
+
+-- For each row, what its test on operand o says; f decides what remains:
+-- None drops the row, Some tests replaces the test.
+specialise : Opd -> (Pat -> Maybe (List (Opd, Pat))) -> List Row -> List Row
+specialise o f rows =
+  let go tests = match tests with
+    | [] -> Some []
+    | (p_o, p) :: r ->
+      if same_opd p_o o then
+        (match f p with
+          | None -> None
+          | Some new -> Some (new ++ r))
+      else (match go r with
+        | None -> None
+        | Some s -> Some ((p_o, p) :: s))
+  filter_map (\(Row tests env arm) -> match go tests with
+    | None -> None
+    | Some t -> Some (Row t env arm)) rows
+
+-- look through names and annotations: the names are kept as tests of their own
+peel : Opd -> Pat -> (List (Opd, Pat), Pat)
+peel o p = match p with
+  | PAs v q ->
+    let (vs, r) = peel o q
+    ((o, PVar v) :: vs, r)
+  | PTyped q _ -> peel o q
+  | _ -> ([], p)
+
+-- Which of n fields do the rows look at? For each the span of the pattern that does,
+-- plus one; 0 if none does.
+fields_seen : Opd -> Int -> (Pat -> Maybe (List Pat)) -> List Row -> List Int
+fields_seen o n parts rows =
+  let seen = array n 0
+  let place q = match q with
+    | PVar v -> v.vspan
+    | PAs v _ -> v.vspan
+    | PTyped p _ -> place p
+    | PCon sp _ _ -> sp
+    | _ -> 0
+  let note i q = match q with
+    | PAny -> ()
+    | _ -> if seen.[i] == 0 then seen.[i] <- 1 + place q
+  iter (\(Row tests _ _) -> iter (\(p_o, p) -> if same_opd p_o o then
+      match parts (snd (peel o p)) with
+        | Some qs -> iteri note qs
+        | None -> ()) tests) rows
+  array_list seen
+
+load_fields (lo : Lo) o seen =
+  let whole = lo.pos
+  let load i s = if s == 0 then C 0
+    else
+      let r = reg lo
+      at lo (if s > 1 then s - 1 else whole)
+      emit lo (ILd r o (C 0) (i + 1))
+      at lo whole
+      R r
+  mapi load seen
+
+split_tuple lo o n rows dest done =
+  let parts p = match p with
+    | PTup qs -> Some qs
+    | _ -> None
+  let fields = load_fields lo o (fields_seen o n parts rows)
+  let f p =
+    let (names, q) = peel o p
+    match q with
+      | PTup qs -> Some (names ++ zip fields qs)
+      | _ -> Some (names ++ [(o, q)])
+  match_rows lo (specialise o f rows) dest done
+
+split_literal lo o lit (test, sense) rows dest done =
+  let equal_lit p = match (p, lit) with
+    | (PInt a, PInt b) -> a == b
+    | (PStr _ a, PStr _ b) -> str_eq a b
+    | _ -> False
+  let is_lit p = match p with
+    | PInt _ -> True
+    | PStr _ _ -> True
+    | _ -> False
+  let yes p =
+    let (names, q) = peel o p
+    if equal_lit q then Some names else if is_lit q then None else Some (names ++ [(o, q)])
+  let no p =
+    let (names, q) = peel o p
+    if equal_lit q then None else Some (names ++ [(o, q)])
+  let other = label lo
+  emit lo (IBr sense test other)
+  let a = match_rows lo (specialise o yes rows) dest done
+  emit lo (ILab other)
+  let b = match_rows lo (specialise o no rows) dest done
+  a || b
+
+-- constructors named by the rows' tests on o, each once
+named_cons : Opd -> List Row -> List String
+named_cons o rows =
+  let add acc c = if mem_str c acc then acc else acc ++ [c]
+  fold (\acc (Row tests _ _) -> fold (\acc (p_o, p) -> if same_opd p_o o then
+      match snd (peel o p) with
+        | PCon _ c _ -> add acc c
+        | _ -> acc
+    else acc) acc tests) [] rows
+
+-- jump to the label paired with the value of x; if complete, one of them fits
+dispatch : Lo -> Opd -> List (Int, Int) -> Int -> Bool -> Unit
+dispatch lo x cases other complete = match cases with
+  | [] -> emit lo (IJmp other)
+  | [(_, l)] when complete -> emit lo (IJmp l)
+  | (k, l) :: r ->
+    let n = length cases
+    if n <= 4 then
+      if k == 0 then emit lo (IBr False x l)
+      else
+        let t = reg lo
+        emit lo (IOp o_eq t x (C k))
+        emit lo (IBr True (R t) l)
+      dispatch lo x r other complete
+    else
+      let h = n / 2
+      let low_half = take h cases
+      let high_half = drop h cases
+      let t = reg lo
+      let high = label lo
+      emit lo (IOp o_lt t x (C (fst (head high_half))))
+      emit lo (IBr False (R t) high)
+      dispatch lo x low_half other complete
+      emit lo (ILab high)
+      dispatch lo x high_half other complete
+
+split_con (lo : Lo) o c rows dest done =
+  let w = lo.lworld
+  let con_of n = match tbl_get w.cons n with
+    | Some (k : Con) -> k
+    | None -> fail ("compiler: constructor " ^ n)
+  let d = get_data w (con_of c).con_type
+  let is_flat (k : Con) = k.con_args == []
+  let by_tag (a : Con, _) (b : Con, _) = a.con_tag - b.con_tag
+  let present = sort by_tag (map (\n -> (con_of n, label lo)) (named_cons o rows))
+  let other = label lo
+  let (flat, deep) = partition (\(k, _) -> is_flat k) present
+  let (all_flat, all_deep) = partition is_flat d.data_cons
+  let cases ps = map (\((k : Con), l) -> (k.con_tag, l)) ps
+  let flat_done = length flat == length all_flat
+  let deep_done = length deep == length all_deep
+  let go_flat () = dispatch lo o (cases flat) other flat_done
+  let go_deep () = match deep with
+    | [(_, l)] when deep_done -> emit lo (IJmp l)
+    | [] -> emit lo (IJmp other)
+    | _ ->
+      let t = reg lo
+      emit lo (ILd t o (C 0) 0)
+      emit lo (IOp o_and t (R t) (C 255))
+      dispatch lo (R t) (cases deep) other deep_done
+  (if all_flat == [] then go_deep ()
+  else if all_deep == [] then go_flat ()
+  else
+    let t = reg lo
+    let l = label lo
+    emit lo (IOp o_lt t o (C 0))
+    emit lo (IBr True (R t) l)
+    go_flat ()
+    emit lo (ILab l)
+    go_deep ())
+  let one (k : Con, l) =
+    emit lo (ILab l)
+    let parts p = match p with
+      | PCon _ n qs -> if str_eq n k.con_name then Some qs else None
+      | _ -> None
+    let fields = load_fields lo o (fields_seen o (length k.con_args) parts rows)
+    let f p =
+      let (names, q) = peel o p
+      match q with
+        | PCon _ n qs -> if str_eq n k.con_name then Some (names ++ zip fields qs) else None
+        | _ -> Some (names ++ [(o, q)])
+    match_rows lo (specialise o f rows) dest done
+  let lives = map one present
+  let rest = if flat_done && deep_done then False
+    else
+      emit lo (ILab other)
+      let f p =
+        let (names, q) = peel o p
+        match q with
+          | PCon _ _ _ -> None
+          | _ -> Some (names ++ [(o, q)])
+      match_rows lo (specialise o f rows) dest done
+  rest || exists id lives
+
+-- ---------------------------------------------------------------- definitions
+
+-- lower one function to a code unit
+low_unit : Lo -> Job -> Code
+low_unit (lo : Lo) (Job target f name outer) =
+  let c = new_code target
+  lo.code <- c
+  lo.depth <- 0
+  lo.pos <- 0
+  let ps = map (\p -> reg lo) f.params
+  let give (v : V) o = if v.boxed then LBox o else LVal o
+  let start env =
+    c.start_label <- label lo
+    emit lo (ILab c.start_label)
+    ignore (low_params lo env f.params (map (\r -> R r) ps) f.body DRet)
+  (if f.kind == k_closure && f.free != [] then
+    let self = reg lo
+    c.incoming <- ps
+    c.self_reg <- self
+    let load i (v : V) =
+      let r = reg lo
+      emit lo (ILd r (R self) (C 0) (i + 3))
+      note_place c v (give v (R r))
+      (v.vid, give v (R r))
+    -- inside a closure, its own name means the closure we were entered through
+    let itself = match name with
+      | Some v -> [(v.vid, LVal (R self))]
+      | None -> []
+    start (itself ++ mapi load f.free ++ outer)
+  else if f.kind == k_lifted then
+    let extra = map (\v -> reg lo) f.free
+    c.incoming <- ps ++ extra
+    let handed_in ((v : V), r) =
+      note_place c v (give v (R r))
+      (v.vid, give v (R r))
+    start (map handed_in (zip f.free extra) ++ outer)
+  else
+    c.incoming <- ps
+    start outer)
+  c

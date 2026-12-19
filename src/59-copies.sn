@@ -1,0 +1,401 @@
+-- Copies: another world like this one, for a while.
+--
+-- Some work needs more room than a world full of things has left, or more time than anybody would
+-- wait. For that the world can be copied, just as it stands. The copy does one thing, with nobody
+-- looking on; then it tells what it has found, and is gone. Whatever it did to itself has not
+-- happened here. So a change can be tried there before it is made.
+--
+-- What a copy has found comes in by the Door, like a key that was struck. For the past of this
+-- world it makes no difference where that was worked out, or how long it took.
+
+-- ---------------------------------------------------------------- sending one off
+
+-- What is away just now: what it is doing, in words; what to do with what it finds; how far it has
+-- come, by a number that it tells; when it left, and when it was last asked after.
+-- (`patience_ms`: how long to wait for it at most, or 0)
+type Away = { mut away_doing : String, mut when_back : Outcome (Array Int) -> Unit, mut so_far : Int, mut left_ms : Int, mut asked_ms : Int, mut patience_ms : Int }
+
+away : Away
+away = { away_doing = "", when_back = \found -> (), so_far = 0, left_ms = 0, asked_ms = 0, patience_ms = 0 }
+
+-- what a copy has to do, and the name of the definition that does it, if the copy may forget all
+-- that this does not need (otherwise nothing)
+type Mission = { mission : Unit -> Array Int, needs_only : String }
+
+mission_there : Ref Mission
+mission_there = ref { mission = \() -> words 0, needs_only = "" }
+
+-- are we the copy?
+is_copy = ref False
+
+-- Have a copy of this world do something, and something be done here with what it finds. False if
+-- another copy is away already.
+in_a_copy : String -> Mission -> (Outcome (Array Int) -> Unit) -> Bool
+in_a_copy what m back =
+  if away.away_doing != "" then False
+  else
+    mission_there := m
+    is_copy := True
+    ask ask_split (code_of copy_main) copy_stack 0
+    -- (this is the world that stays: the copy goes on at `copy_main`)
+    is_copy := False
+    mission_there := { mission = \() -> words 0, needs_only = "" }
+    let begun = peek (door + 1) == 1
+    if begun then
+      away.away_doing <- what
+      away.when_back <- back
+      away.so_far <- 0
+      away.left_ms <- now ()
+      away.asked_ms <- now ()
+      away.patience_ms <- 0
+    begun
+
+-- where the stack of a machine begins
+copy_stack = 0xCFFFF0
+
+-- Where a copy begins: on an empty stack, with nothing going on beside it, and nothing that the
+-- collector takes for settled.
+copy_main : Int -> Unit
+copy_main u =
+  poke cell_stack copy_stack
+  poke cell_limit main_limit
+  poke cell_other_stack 0
+  poke cell_budget 0
+  poke cell_settled 0
+  task := None
+  let m = !mission_there
+  if m.needs_only != "" then keep_only m.needs_only
+  let found = try with_first 1 (m.mission ()) with
+    | Fail why -> with_first 0 (letters_of why)
+    | _ -> with_first 0 (letters_of "it was stopped")
+  ask ask_found (addr found + 1) (len found) 0
+
+-- (said by a copy) how far it has come
+tell_so_far : Int -> Unit
+tell_so_far n = ask ask_so_far n 0 0
+
+-- Forget the values of all definitions that this one does not need: for work that wants all the
+-- room there is. (Nobody but a copy can do that and go on.)
+keep_only : String -> Unit
+keep_only name =
+  let w = !the_world
+  let needed = needed_by w name
+  let is_spare (g : Global) = g.slot > 0 && not (tbl_has needed g.gname) && not (mem_str g.home ["runtime", "prelude"])
+  iter (\(g : Global) -> poke g.slot 0) (filter is_spare (vec_list w.ids))
+  -- the text of all chapters
+  poke sources_cell 0
+
+-- the characters of a text as numbers
+letters_of : String -> Array Int
+letters_of s =
+  let a = words (str_len s)
+  for i = 0 to len a - 1 do a.[i] <- str_at s i
+  a
+
+with_first : Int -> Array Int -> Array Int
+with_first k a =
+  let b = words (len a + 1)
+  b.[0] <- k
+  blit a 0 b 1 (len a)
+  b
+
+-- Ask how it is doing. If it is back, do what was to be done with what it has found.
+ask_after_copy : Unit -> Unit
+ask_after_copy () =
+  let a = away
+  keep_moving 300
+  if now () - a.asked_ms >= 100 then
+    a.asked_ms <- now ()
+    ask ask_away 0 0 0
+    let state = peek (door + 1)
+    let found = words (if state == 1 then peek (door + 2) else 0)
+    a.so_far <- peek (door + 3)
+    if state == 1 then ask ask_take (addr found + 1) 0 0
+    if state != 0 then
+      let back = a.when_back
+      copy_is_gone ()
+      let n = len found
+      back (if n > 0 && found.[0] == 1 then Got (part_from found 1) else if n > 1 then Got_not (str_pack found 1 (n - 1)) else Got_not "the copy was lost")
+    else if a.patience_ms > 0 && now () - a.left_ms > a.patience_ms then let_copy_go_for "it does not come to an end"
+
+part_from : Array Int -> Int -> Array Int
+part_from a i =
+  let b = words (len a - i)
+  blit a i b 0 (len b)
+  b
+
+copy_is_gone : Unit -> Unit
+copy_is_gone () =
+  away.away_doing <- ""
+  away.when_back <- (\found -> ())
+
+-- do not wait for it any longer
+let_copy_go : Unit -> Unit
+let_copy_go () = let_copy_go_for "nobody waited for it"
+
+let_copy_go_for : String -> Unit
+let_copy_go_for why =
+  ask ask_let_go 0 0 0
+  let back = away.when_back
+  copy_is_gone ()
+  back (Got_not why)
+
+-- ---------------------------------------------------------------- the ground for another plan
+
+-- the plan or the surveyor is another now
+ground_wanted = ref False
+
+-- (In a copy) the ground for the plan as it is, as numbers. The grid wants most of the large heap in
+-- one piece, but nothing that lives is ever moved. So the plan is given up as well, and made again
+-- when all is empty: then it lies at the edge. `entry` and `slot`: its code, and where its value is.
+survey_there : Int -> Int -> Array Int
+survey_there entry slot =
+  poke slot 0
+  collect_now ()
+  poke slot (call_code entry)
+  let said = ref 0
+  pack_ground (survey the_plan.works (\words ->
+    said := !said + 1
+    tell_so_far !said))
+
+-- Lay the great circle on the right ground. If nobody knows that, a copy goes to survey it.
+fetch_ground : Unit -> Unit
+fetch_ground () =
+  ground_wanted := False
+  let key = ground_key the_plan.works
+  -- (somebody may have changed something and set it right again)
+  if not (str_eq key !ground_key_now) then fetch_ground_for key
+
+fetch_ground_for : String -> Unit
+fetch_ground_for key =
+  let remark words = match !the_henge with
+    | Some (s : Show) -> s.remark <- words
+    | None -> ()
+  let put_down found = match found with
+    | Got kept ->
+      remember_ground key kept
+      -- (meanwhile the plan may have become yet another)
+      if not (str_eq (ground_key the_plan.works) key) then ground_wanted := True
+      else if lay_circle_again () then
+        let_stay ()
+        remark "The ground was surveyed for the new plan, and the circle is laid anew."
+    | Got_not why -> remark (str_concat ["The ground could not be surveyed for the new plan: ", why, ". This is the old circle."])
+  let mission = match get_global "the_plan" with
+    | Some (g : Global) -> { mission = \() -> survey_there g.entry g.slot, needs_only = "survey_there" }
+    | None -> fail "there is no plan"
+  if lay_circle_again () then let_stay ()
+  else if in_a_copy "surveys the ground for the new plan" mission put_down then remark "The plan is another now. A copy of this world surveys the ground for it; until it is back, this is the old circle."
+  else ground_wanted := True
+
+-- ---------------------------------------------------------------- trying a change
+
+-- What would come of it if this definition were changed so? A copy does it, computes all values
+-- again that depend on it, proves all theorems again that speak of it, and tells what happened.
+try_in_a_copy : Stone -> String -> Unit
+try_in_a_copy (s : Stone) text = match get_global s.stone_name with
+  | None -> ()
+  | Some (g : Global) ->
+    let say good words =
+      s.message <- words
+      s.message_good <- good
+      keep_moving 100
+    let trial () =
+      let before = fallen_names ()
+      let n = redefine g text
+      let followed = !values_followed
+      let proofs = to_make_again.used > 0
+      let fallen = new_fallen_after before
+      letters_of (str_concat [
+        if fallen == [] then "+" else "-",
+        "In a copy of this world it went into its place", if n > 1 then str_concat [", with ", str_int (n - 1), " that depend on it"] else "",
+        if followed == 0 then "" else if followed == 1 then "; one value followed" else str_concat ["; ", str_int followed, " values followed"],
+        if not proofs then ". No theorem speaks of it." else if fallen == [] then ". All theorems that speak of it would stand." else ". " ^ would_fall fallen])
+    let back found = match found with
+      | Got a -> say (a.[0] == '+') (str_pack a 1 (len a - 1))
+      | Got_not why -> say False ("In a copy of this world it could not be done: " ^ why)
+    if in_a_copy ("tries another " ^ s.stone_name) { mission = trial, needs_only = "" } back then say True "A copy of this world is trying it …"
+    else say False "Another copy is away just now."
+
+fallen_names : Unit -> List String
+fallen_names () = map (\(l : Lintel) -> l.lintel_name) (filter (\l -> not (still_stands l)) !lintels)
+
+-- (In a copy, which has time) prove all again that has to be, and tell what has fallen since.
+new_fallen_after : List String -> List String
+new_fallen_after before =
+  while to_make_again.used > 0 do prove_what_changed ()
+  filter (\x -> not (mem_str x before)) (fallen_names ())
+
+would_fall : List String -> String
+would_fall fallen = str_concat [plural (length fallen) "theorem" "theorems", " would fall: ", join ", " (take 4 fallen), if length fallen > 4 then ", …" else "."]
+
+-- ---------------------------------------------------------------- what the compiler needs
+--
+-- The compiler can be changed as well. But the next change is put in place by the compiler as it is then.
+-- So if it was spoilt, it does not help to write the old text again: for that is compiled by the spoilt
+-- one, and while the text is right the code is not. Therefore whatever the compiler needs is tried in a copy
+-- of the world before it is changed here. There the changed compiler has to make itself; what comes of that has
+-- to make itself once more; both times the same has to come out, word for word; and one has to be able to
+-- take the change back.
+
+-- Is this needed for putting definitions in place? (The machine code asks for the collector by its name
+-- only: so all that belongs to the runtime counts.)
+is_needed_to_compile : Global -> Bool
+is_needed_to_compile (g : Global) =
+  let needs name = tbl_has (needed_by !the_world name) g.gname
+  str_eq g.home "runtime" || needs "redefine" || needs "compile_here"
+
+-- the chapters up to this one
+upto_chapter : String -> List (String, String) -> List (String, String)
+upto_chapter name chapters = match chapters with
+  | [] -> fail ("there is no chapter called " ^ name)
+  | (n, t) :: r -> if str_eq n name then [(n, t)] else (n, t) :: upto_chapter name r
+
+-- (In a copy) the compiler as it is makes itself, and what came of that does so again. Fails if these are
+-- not the same. Returns whether it is also the code that is running here.
+makes_itself : Unit -> Bool
+makes_itself () =
+  let own = upto_chapter "compiler" (source_as_it_is ())
+  let second = compile_here own
+  let third = match tbl_get second.globals "compile_here" with
+    | Some (g : Global) ->
+      let again = (cast (ptr (g.entry - 4)) : List (String, String) -> World)
+      again own
+    | None -> fail "there is no compiler in it"
+  if not (str_eq (fingerprints second) (fingerprints third)) then fail "what it makes of itself does not make the same again"
+  every (\(g : Global) -> g.code_size == 0 || (match get_global g.gname with
+    | Some (o : Global) -> o.hash == g.hash
+    | None -> False)) (vec_list second.ids)
+
+-- (In a copy) is what is changed done from then on? Whoever carries this out may have made a faster form of
+-- what is done often; he has to be told that it is another now (see `put_in_place` in Living).
+changes_are_seen : Unit -> Bool
+changes_are_seen () =
+  let often n sum = if n == 0 then sum else often (n - 1) (sum + done_often n)
+  let before = often 400000 0
+  (match get_global "done_often" with
+    | Some g -> ignore (redefine g "done_often : Int -> Int\ndone_often n = if n < 0 then done_often (n + 1) else 2")
+    | None -> ())
+  before == 400000 && often 1000 0 == 2000
+
+-- (only for that)
+done_often : Int -> Int
+done_often n = if n < 0 then done_often (n + 1) else 1
+
+-- (In a copy) is the compiler still what it has to be, now that something was changed? Fails with the reason
+-- if it is not. Returns whether it makes the same code as before.
+compiler_is_sound : Unit -> Bool
+compiler_is_sound () =
+  let same_code = makes_itself ()
+  if not (changes_are_seen ()) then fail "what is changed would not be seen any more"
+  if snd (evaluate "6 * 7") != 42 then fail "it does not compute rightly any more"
+  same_code
+
+-- (In a copy) change this definition, and try what becomes of the compiler. Returns a letter: = all is as it
+-- was, ~ the compiler makes other code now, ! the change was refused: then follow the place and the reason.
+try_with_compiler : Global -> String -> Array Int
+try_with_compiler (g : Global) text =
+  let before = g.source
+  match try_to (\() -> redefine g text) with
+    | Got_not m -> letters_of (str_concat ["!", str_int (where_refused g.gname), " ", m])
+    | Got _ ->
+      let same_code = compiler_is_sound ()
+      (match get_global g.gname with
+        | Some now_g -> ignore (redefine now_g before)
+        | None -> fail "it cannot be found any more")
+      if snd (evaluate "6 * 7") != 42 then fail "it does not compute rightly any more"
+      letters_of (if same_code then "=" else "~")
+
+change_with_care : Stone -> Editor -> Global -> Unit
+change_with_care (s : Stone) (e : Editor) g =
+  let text = e.body_text
+  let say good words =
+    s.message <- words
+    s.message_good <- good
+    keep_moving 100
+  let back found = match found with
+    | Got_not why -> say False (str_concat ["This was not put in place, for the compiler needs it. In a copy of this world it could not make itself any more: ", one_line why 160])
+    | Got a ->
+      if a.[0] == '!' then
+        let words = str_pack a 1 (len a - 1)
+        let blank = str_index words ' ' 0
+        refuse_change s e (str_sub words (blank + 1) (str_len words - blank - 1)) (match parse_int (str_sub words 0 blank) with
+          | Some at -> at
+          | None -> 0)
+      else
+        change_now s e text
+        if a.[0] == '~' && s.message_good then
+          -- (once more, by the compiler as it has become)
+          (match get_global s.stone_name with
+            | Some now_g -> ignore (try_to (\() -> redefine now_g text))
+            | None -> ())
+          s.message <- s.message ^ ". The compiler makes other code now; what is here already stays as it was made (raise a new world, and all is made anew)"
+  if in_a_copy "tries whether the compiler can still make itself" { mission = \() -> try_with_compiler g text, needs_only = "" } back then
+    away.patience_ms <- 90000
+    say True "The compiler needs this too. So a copy of this world tries first whether it can still make itself …"
+  else say False "The compiler needs this too, so it has to be tried in a copy first; but another copy is away just now."
+
+-- ---------------------------------------------------------------- long questions
+
+-- A question that a copy answers, while this world goes on.
+copied_question : String -> Widget
+copied_question text =
+  let e = new_editor text False
+  let width = u 800
+  let answer = ref ""
+  let good = ref True
+  let began = ref 0
+  let self = ref None
+  let mine = "answers a question"
+  let ask_it () =
+    let q = e.body_text
+    began := now ()
+    let work () = match ask_for q with
+      | Reply t v -> letters_of (str_concat [show_value t v, "  :  ", show_ty t])
+      | Refused m -> fail m
+    let back found =
+      good := (match found with
+        | Got _ -> True
+        | Got_not _ -> False)
+      answer := (match found with
+        | Got a -> str_concat [str_pack a 0 (len a), "      (after ", tenths (now () - !began), " seconds)"]
+        | Got_not why -> why)
+    answer := ""
+    if not (in_a_copy mine { mission = work, needs_only = "" } back) then
+      good := False
+      answer := "Another copy is away just now."
+  let live x y =
+    let tall = editor_height e
+    (match !self with
+      | Some (w : Widget) -> w.high <- tall + u 40
+      | None -> ())
+    rounded x y (x + width) (y + tall + u 36) (u 6) (if focused e then rgb 30 36 46 else rgb 18 22 28) 256
+    if run_editor e (x + u 16) (y + u 3) (width - u 120) || button "ask a copy" (x + width - u 92) (y + u 6) then ask_it ()
+    let words = if !answer != "" then !answer else if str_eq away.away_doing mine then str_concat ["a copy of this world is at work, for ", tenths (now () - !began), " seconds so far"] else ""
+    if words != "" then write (if !good then "=" else "!") (x + u 16) (y + tall + u 22) (u 15) 130 (if !good then gold else rust)
+    clipped (sx x >> 8) (sy y >> 8) (sx (x + width - u 10) >> 8) (sy (y + tall + u 36) >> 8) (\() -> write words (x + u 34) (y + tall + u 22) (u 15) 100 (if !good then gold else rust))
+  let w = { wide = width, high = editor_height e + u 40, live = live }
+  self := Some w
+  w
+
+-- milliseconds as seconds, with one place
+tenths : Int -> String
+tenths ms = str_concat [str_int (ms / 1000), ".", str_int (ms % 1000 / 100)]
+
+-- ---------------------------------------------------------------- what one sees of it
+
+-- at the lower right corner of the window, above what is said about theorems
+paint_away : Unit -> Unit
+paint_away () =
+  let right = px (screen_w ()) - u 20
+  let y = py (screen_h ()) - u 52
+  let words = str_concat ["A copy of this world ", away.away_doing, ".   ", str_int ((now () - away.left_ms) / 1000), " s"]
+  let left = right - text_width words (u 13) - u 72
+  rounded (left - u 10) (y - u 20) (right + u 10) (y + u 10) (u 6) (rgb 22 27 34) 235
+  write words left y (u 13) 100 lilac
+  if button "let it go" (right - u 58) (y - u 16) then let_copy_go ()
+
+set_up_copies : Unit -> Unit
+set_up_copies () =
+  let look () = if away.away_doing != "" then ask_after_copy () else if !ground_wanted then fetch_ground ()
+  let over_all () = if away.away_doing != "" then on_glass paint_away
+  overlays := !overlays ++ [{ olabel = "copies", first_look = look, paint_over = over_all }]

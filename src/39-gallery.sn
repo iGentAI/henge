@@ -1,0 +1,370 @@
+-- Gallery: small things made here.
+--
+-- Each is a widget in a page's worth of code, made of nothing but what the other
+-- chapters give. They can be changed while they run.
+
+-- ---------------------------------------------------------------- dust that comes back
+--
+-- Cells in blocks of two by two. At each step every block is turned by half, unless it
+-- is empty, full, or holds exactly two; then it is left or inverted. Between steps the
+-- blocks move by one cell. Every step can be undone, so nothing is lost, however much
+-- it looks like it.
+
+type Dust = { grains : Array Int, dust_w : Int, dust_h : Int, mut dust_step : Int, mut dust_way : Int }
+
+-- What becomes of a block of four cells, as a number of four bits: blocks with two
+-- grains stay; others are inverted, and those with three were turned as well. This is
+-- the rule called Critters; its inverse is the second table.
+critter_rule : Array Int
+critter_rule =
+  let count b = (b .&. 1) + ((b >> 1) .&. 1) + ((b >> 2) .&. 1) + (b >> 3)
+  let half_turn b = ((b .&. 1) << 3) .|. ((b .&. 2) << 1) .|. ((b .&. 4) >> 1) .|. (b >> 3)
+  let becomes b = if count b == 2 then b else if count b == 3 then half_turn (15 - b) else 15 - b
+  array_of 0 (map becomes (range 0 15))
+
+critter_back : Array Int
+critter_back =
+  let a = words 16
+  for b = 0 to 15 do a.[critter_rule.[b]] <- b
+  a
+
+-- one step with a table; the blocks begin at the corner or one cell from it
+dust_turn : Dust -> Array Int -> Int -> Unit
+dust_turn (d : Dust) table odd =
+  let w = d.dust_w
+  let h = d.dust_h
+  let g = addr d.grains + 1
+  let t = addr table + 1
+  let row y = if y < h then
+      let y0 = g + y * w
+      let y1 = g + (if y + 1 == h then 0 else y + 1) * w
+      let cell x = if x < w then
+          let x2 = if x + 1 == w then 0 else x + 1
+          let b = peek (y0 + x) .|. (peek (y0 + x2) << 1) .|. (peek (y1 + x) << 2) .|. (peek (y1 + x2) << 3)
+          if b != 3 && b != 5 && b != 6 && b != 9 && b != 10 && b != 12 then
+            let n = peek (t + b)
+            poke (y0 + x) (n .&. 1)
+            poke (y0 + x2) ((n >> 1) .&. 1)
+            poke (y1 + x) ((n >> 2) .&. 1)
+            poke (y1 + x2) (n >> 3)
+          cell (x + 2)
+      cell odd
+      row (y + 2)
+  row odd
+
+dust_on (d : Dust) =
+  dust_turn d critter_rule (d.dust_step .&. 1)
+  d.dust_step <- d.dust_step + 1
+
+dust_back (d : Dust) =
+  d.dust_step <- d.dust_step - 1
+  dust_turn d critter_back (d.dust_step .&. 1)
+
+-- write a word into the dust, by looking at how the letters are drawn
+write_in_dust : Dust -> String -> Unit
+write_in_dust (d : Dust) s =
+  fill_row (addr d.grains + 1) (addr d.grains + 1 + len d.grains) 0
+  d.dust_step <- 0
+  let size = 42 * 256
+  let wide = text_width s size >> 8
+  let go i x = if i < str_len s then
+      let g = make_glyph (str_at s i) size 150 0
+      for a = 0 to g.gh - 1 do
+        for b = 0 to g.gw - 1 do
+          let px = x + g.gx + b
+          let py = d.dust_h / 2 + 15 + g.gy + a
+          if px >= 0 && px < d.dust_w && py >= 0 && py < d.dust_h && glyphs.store.[g.dots + a * g.gw + b] > 128 then d.grains.[py * d.dust_w + px] <- 1
+      go (i + 1) (x + ((letter (str_at s i)).advance * size / em >> 8))
+  go 0 ((d.dust_w - wide) / 2)
+
+dust : String -> Widget
+dust word =
+  let d = { grains = words (200 * 100), dust_w = 200, dust_h = 100, dust_step = 0, dust_way = 0 }
+  write_in_dust d word
+  let live x y =
+    if not !stillness then
+      for i = 1 to 2 do
+        if d.dust_way > 0 then dust_on d
+        else if d.dust_way < 0 then (if d.dust_step > 0 then dust_back d else d.dust_way <- 0)
+    if d.dust_way != 0 then keep_moving 100
+    rounded x y (x + u 800) (y + u 400) (u 6) turf 256
+    for j = 0 to d.dust_h - 1 do
+      -- runs of grains are painted as one
+      let row = j * d.dust_w
+      let go i = if i < d.dust_w then
+          if d.grains.[row + i] == 0 then go (i + 1)
+          else
+            let e = run_of_grains d.grains (row + i) (row + d.dust_w) - row
+            box (x + u (4 * i)) (y + u (4 * j)) (x + u (4 * e)) (y + u (4 * j + 4)) bone 220
+            go e
+      go 0
+    let press name at way = if button name (x + u at) (y + u 410) then
+        d.dust_way <- way
+        keep_moving 100
+    press "let it go" 0 1
+    press "stop" 72 0
+    press "go back" 120 (0 - 1)
+    write (str_concat ["step ", with_commas d.dust_step]) (x + u 196) (y + u 426) (u 14) 100 faint
+    if press_in x y (x + u 800) (y + u 400) then
+      let i = (px input.mx - x) / u 4
+      let j = (py input.my - y) / u 4
+      for a = 0 to 5 do d.grains.[((j + a / 2) % d.dust_h) * d.dust_w + (i + a % 2) % d.dust_w] <- 1
+  { wide = u 800, high = u 440, live = live }
+
+run_of_grains : Array Int -> Int -> Int -> Int
+run_of_grains a i e = if i < e && a.[i] != 0 then run_of_grains a (i + 1) e else i
+
+-- ---------------------------------------------------------------- ripples
+
+ripples : Widget
+ripples =
+  let w = 160
+  let h = 80
+  let now_at = ref (words (w * h))
+  let before = ref (words (w * h))
+  let calm = ref 0
+  -- each point is pulled towards the mean of its neighbours, and goes on as it went
+  let flow () =
+    let a = addr !now_at + 1
+    let b = addr !before + 1
+    for j = 1 to h - 2 do
+      let p = a + j * w
+      let q = b + j * w
+      for i = 1 to w - 2 do
+        let v = ((peek (p + i - 1) + peek (p + i + 1) + peek (p + i - w) + peek (p + i + w)) >> 1) - peek (q + i)
+        poke (q + i) (v - (v >> 7))
+    let t = !now_at
+    now_at := !before
+    before := t
+  let drop_at i j k = for a = 0 - 2 to 2 do for b = 0 - 2 to 2 do
+    let x = clamp 1 (w - 2) (i + a)
+    let y = clamp 1 (h - 2) (j + b)
+    (!now_at).[y * w + x] <- (!now_at).[y * w + x] - k
+  let live x y =
+    if press_in x y (x + u 800) (y + u 400) then input.grasp <- "ripples"
+    if str_eq input.grasp "ripples" then
+      drop_at ((px input.mx - x) / u 5) ((py input.my - y) / u 5) (if input.pressed then 500 else 90)
+      calm := 900
+    if not !stillness && !calm > 0 then
+      calm := !calm - 1
+      flow ()
+      flow ()
+      keep_moving 100
+    rounded x y (x + u 800) (y + u 400) (u 6) (rgb 14 26 38) 256
+    let a = !now_at
+    for j = 1 to h - 2 do
+      for i = 1 to w - 2 do
+        -- light falls from the left: what rises is bright, what falls is dark
+        let s = a.[j * w + i + 1] - a.[j * w + i - 1]
+        if s > 12 || s < 0 - 12 then box (x + u (5 * i)) (y + u (5 * j)) (x + u (5 * i + 5)) (y + u (5 * j + 5)) (if s > 0 then rgb 150 200 230 else rgb 4 8 14) (min 230 (abs s))
+    if !calm == 0 then write_centred "touch the water" (x + u 400) (y + u 205) (u 18) 100 faint
+  { wide = u 800, high = u 410, live = live }
+
+-- ---------------------------------------------------------------- life
+
+life : Widget
+life =
+  let w = 100
+  let h = 50
+  let cells = ref (words (w * h))
+  let other = ref (words (w * h))
+  let running = ref False
+  let count = ref 0
+  let put_all ps = iter (\(i, j) -> (!cells).[j * w + i] <- 1) ps
+  -- one after another, guns that send out gliders
+  let gun = [(1, 5), (2, 5), (1, 6), (2, 6), (11, 5), (11, 6), (11, 7), (12, 4), (12, 8), (13, 3), (13, 9), (14, 3), (14, 9), (15, 6), (16, 4), (16, 8), (17, 5), (17, 6), (17, 7), (18, 6), (21, 3), (21, 4), (21, 5), (22, 3), (22, 4), (22, 5), (23, 2), (23, 6), (25, 1), (25, 2), (25, 6), (25, 7), (35, 3), (35, 4), (36, 3), (36, 4)]
+  put_all gun
+  let next () =
+    let a = !cells
+    let b = !other
+    let p = addr a + 1
+    for j = 0 to h - 1 do
+      let up = (if j == 0 then h - 1 else j - 1) * w
+      let down = (if j == h - 1 then 0 else j + 1) * w
+      let here = j * w
+      for i = 0 to w - 1 do
+        let l = if i == 0 then w - 1 else i - 1
+        let r = if i == w - 1 then 0 else i + 1
+        let n = peek (p + up + l) + peek (p + up + i) + peek (p + up + r) + peek (p + here + l) + peek (p + here + r) + peek (p + down + l) + peek (p + down + i) + peek (p + down + r)
+        b.[here + i] <- if n == 3 || (n == 2 && peek (p + here + i) == 1) then 1 else 0
+    cells := b
+    other := a
+    count := !count + 1
+  let last = ref 0
+  let live x y =
+    if !running && not !stillness then
+      if now () - !last > 60 then
+        last := now ()
+        next ()
+      keep_moving 100
+    rounded x y (x + u 800) (y + u 400) (u 6) turf 256
+    for j = 0 to h - 1 do
+      for i = 0 to w - 1 do if (!cells).[j * w + i] == 1 then box (x + u (8 * i)) (y + u (8 * j)) (x + u (8 * i + 7)) (y + u (8 * j + 7)) moss 256
+    if press_in x y (x + u 800) (y + u 400) then input.grasp <- "life"
+    if str_eq input.grasp "life" then
+      let i = clamp 0 (w - 1) ((px input.mx - x) / u 8)
+      let j = clamp 0 (h - 1) ((py input.my - y) / u 8)
+      (!cells).[j * w + i] <- 1
+      keep_moving 100
+    if button (if !running then "stop" else "run") x (y + u 410) then
+      running := not !running
+      keep_moving 100
+    if button "one step" (x + u 48) (y + u 410) then next ()
+    if button "a gun" (x + u 122) (y + u 410) then
+      fill_row (addr !cells + 1) (addr !cells + 1 + w * h) 0
+      count := 0
+      put_all gun
+    if button "empty" (x + u 178) (y + u 410) then
+      fill_row (addr !cells + 1) (addr !cells + 1 + w * h) 0
+      count := 0
+    write (str_concat ["generation ", with_commas !count, "; draw with the mouse"]) (x + u 244) (y + u 426) (u 14) 100 faint
+  { wide = u 800, high = u 440, live = live }
+
+-- ---------------------------------------------------------------- a coast without end
+--
+-- The set of Mandelbrot. It is painted at whatever distance one looks from, first
+-- coarsely and then ever finer, as long as one stays.
+
+-- product with 28 fractional bits
+mul28 a b = (mulh a b << 4) .|. ((a * b) >>> 28)
+
+-- how long the point wanders before it is lost; `most` if it stays
+wander : Int -> Int -> Int -> Int
+wander cx cy most =
+  -- beyond two in either direction it is lost for certain; and only up to there do the
+  -- squares fit into a word
+  let far v = v > 0x20000000 || v < 0 - 0x20000000
+  let go x y n = if n >= most || far x || far y then n
+    else
+      let x2 = mul28 x x
+      let y2 = mul28 y y
+      if ult 0x40000000 (x2 + y2) then n else go (x2 - y2 + cx) ((mul28 x y << 1) + cy) (n + 1)
+  go 0 0 0
+
+-- the colours, and last the one for what is never lost
+coast_colours : Array Int
+coast_colours = array_of 0 (map (\i ->
+  let w f p = 128 + (mulq (sine (i * f + p)) 127)
+  rgb (w 1024 40000) (w 1024 46000) (w 1024 54000)) (range 0 63) ++ [rgb 10 12 18])
+
+-- What has been worked out: for each point of the window that it fills the number of its colour,
+-- four to a word, since a whole window of colours would want more room than there is.
+type Coast = { mut shore : Array Int, mut seen_x : Int, mut seen_y : Int, mut seen_zoom : Int, mut seen_wide : Int, mut seen_high : Int, mut grain : Int, mut next_row : Int }
+
+coast : Widget
+coast =
+  let c = { shore = words 0, seen_x = 0, seen_y = 0, seen_zoom = 0, seen_wide = 0, seen_high = 0, grain = 0, next_row = 0 }
+  let width = 800 * 256
+  let height = 500 * 256
+  let live x y =
+    -- the part of the window it fills
+    let x0 = max 0 (sx x >> 8)
+    let y0 = max 0 (sy y >> 8)
+    let x1 = min (screen_w ()) (sx (x + width) >> 8)
+    let y1 = min (screen_h ()) (sy (y + height) >> 8)
+    let w = screen_w ()
+    -- the words that a row takes
+    let stride = (x1 - x0 + 3) / 4
+    if x1 > x0 && y1 > y0 then
+      -- (from afar it needs next to nothing)
+      let need = stride * (y1 - y0)
+      if len c.shore < need then
+        c.shore <- words (if need <= 4096 then 4096 else (need + 65535) / 65536 * 65536)
+        c.grain <- 0
+      if c.seen_wide != x1 - x0 || c.seen_high != y1 - y0 then
+        c.seen_wide <- x1 - x0
+        c.seen_high <- y1 - y0
+        c.grain <- 0
+      if c.seen_x != view.vx || c.seen_y != view.vy || c.seen_zoom != view.zoom || c.grain == 0 then
+        c.seen_x <- view.vx
+        c.seen_y <- view.vy
+        c.seen_zoom <- view.zoom
+        c.grain <- 16
+        c.next_row <- y0
+      let row_at j = addr c.shore + 1 + (j - y0) * stride
+      -- from a place of the plain to a number: 800 units are 3.2
+      let most = clamp 40 300 (60 + (log_2 view.zoom >> 12))
+      let row g j =
+        let cy = ((py j - y) - height / 2) * 4194
+        let go i = if i < x1 then
+            let cx = ((px i - x) - width * 5 / 8) * 4194
+            let n = wander cx cy most
+            let colour = if n == most then 64 else n .&. 63
+            for b = j to min (y1 - 1) (j + g - 1) do fill_bytes (row_at b) (i - x0) (min x1 (i + g) - x0) colour
+            go (i + g)
+        go x0
+      -- as many rows as fit into a frame
+      let work left = if left > 0 && c.grain > 0 then
+          let g = c.grain
+          row g c.next_row
+          c.next_row <- c.next_row + g
+          if c.next_row >= y1 then
+            c.next_row <- y0
+            c.grain <- if g == 1 then 0 - 1 else g / 2
+          work (left - (x1 - x0) / g)
+      if not !stillness || c.grain == 16 then work 24000
+      if c.grain > 0 then keep_moving 100
+      for j = y0 to y1 - 1 do paint_bytes (row_at j) (picture + j * w + x0) 0 (x1 - x0) (addr coast_colours + 1)
+  { wide = width, high = height + u 10, live = live }
+
+-- write k into the bytes from a up to b, counted from word p
+fill_bytes : Int -> Int -> Int -> Int -> Unit
+fill_bytes p a b k = if a < b then
+    let at = p + (a >> 2)
+    if a .&. 3 == 0 && a + 4 <= b then
+      poke at (k * 0x01010101)
+      fill_bytes p (a + 4) b k
+    else
+      let shift = (a .&. 3) << 3
+      poke at ((peek at .&. (0 - 1 - (255 << shift))) .|. (k << shift))
+      fill_bytes p (a + 1) b k
+
+-- paint the points from i up to the end in a row that begins at q: the bytes from word p on
+-- say which colour of the table each has
+paint_bytes : Int -> Int -> Int -> Int -> Int -> Unit
+paint_bytes p q i end table = if i < end then
+    let v = peek (p + (i >> 2))
+    if i .&. 3 == 0 && i + 4 <= end then
+      poke (q + i) (peek (table + (v .&. 255)))
+      poke (q + i + 1) (peek (table + ((v >>> 8) .&. 255)))
+      poke (q + i + 2) (peek (table + ((v >>> 16) .&. 255)))
+      poke (q + i + 3) (peek (table + (v >>> 24)))
+      paint_bytes p q (i + 4) end table
+    else
+      poke (q + i) (peek (table + ((v >>> ((i .&. 3) << 3)) .&. 255)))
+      paint_bytes p q (i + 1) end table
+
+-- ---------------------------------------------------------------- a carillon
+
+carillon : Widget
+carillon =
+  let steps = 16
+  let tones = 10
+  let on = words (steps * tones)
+  iter (\(i, j) -> on.[j * steps + i] <- 1) [(0, 2), (2, 4), (4, 5), (6, 7), (7, 6), (8, 5), (10, 4), (12, 7), (14, 5), (0, 9), (4, 9), (8, 8), (12, 8), (3, 1), (11, 0)]
+  let at = ref (0 - 1)
+  let last = ref 0
+  let going = ref False
+  let live x y =
+    let s = u 50
+    if !going && not !stillness then
+      if now () - !last > 170 then
+        last := if now () - !last > 400 then now () else !last + 170
+        at := (!at + 1) % steps
+        for j = 0 to tones - 1 do if on.[j * steps + !at] == 1 then ring_note (tones + 2 - j)
+      keep_moving 100
+    for j = 0 to tones - 1 do
+      for i = 0 to steps - 1 do
+        let a = x + i * s
+        let b = y + j * u 32
+        let lit = on.[j * steps + i] == 1
+        rounded (a + u 2) (b + u 2) (a + s - u 2) (b + u 30) (u 5) (if lit then (if i == !at && !going then light_colour else gold) else if i == !at && !going then rgb 52 60 72 else if i % 4 == 0 then rgb 34 40 49 else rgb 28 33 41) 256
+        if click_in (a + u 2) (b + u 2) (a + s - u 2) (b + u 30) then
+          on.[j * steps + i] <- if lit then 0 else 1
+          if not lit then ring_note (tones + 2 - j)
+    if button (if !going then "stop" else "play") x (y + u 332) then
+      going := not !going
+      keep_moving 100
+    if button "silence" (x + u 52) (y + u 332) then for k = 0 to steps * tones - 1 do on.[k] <- 0
+    write "each column is struck in its turn; click to change what is struck" (x + u 124) (y + u 348) (u 14) 100 faint
+  { wide = u 800, high = u 362, live = live }

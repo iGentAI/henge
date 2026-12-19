@@ -1,0 +1,207 @@
+-- Heavens: the sun and the moon over Stonehenge.
+--
+-- Nothing is looked up. Where the sun stands follows from how the earth turns and goes
+-- round it, and from what your clock says; all of it is done in whole numbers. The sun
+-- is right to about a tenth of a degree, the moon to about one.
+
+-- A direction in space, as three numbers with 16 fractional bits.
+type Toward = { to_x : Int, to_y : Int, to_z : Int }
+
+-- The place: 51.179 degrees north, 1.826 west. Angles that only grow are kept as parts
+-- of 2^32 of a turn, so that whole turns fall away by themselves.
+north_sine = 51062
+north_cosine = 41081
+place_turn = 0 - 21785000
+
+-- the tilt of the earth's axis: 23.44 degrees
+tilt_sine = 26069
+tilt_cosine = 60128
+
+-- whole days since noon of the first of January 2000, and the rest in 1/65536 day
+days_since : Int -> (Int, Int)
+days_since clock =
+  let s = clock - 946728000
+  (s / 86400, (s % 86400) * 8192 / 10800)
+
+-- an angle that begins at a0 and grows by `rate` a day, in 1/65536 turns
+angle_at : Int -> Int -> (Int, Int) -> Int
+angle_at a0 rate (d, f) = (a0 + rate * d + (rate >>> 16) * f) >>> 16
+
+-- from the plane of the earth's way round the sun to the plane of its equator
+from_ecliptic : Int -> Int -> Toward
+from_ecliptic long lat =
+  let x = mulq (cosine lat) (cosine long)
+  let y = mulq (cosine lat) (sine long)
+  let z = sine lat
+  { to_x = x, to_y = mulq y tilt_cosine - mulq z tilt_sine, to_z = mulq y tilt_sine + mulq z tilt_cosine }
+
+-- where the sun stands among the stars: its mean place, and what the oval way adds
+sun_long : (Int, Int) -> Int
+sun_long t =
+  let mean = angle_at 0xC7702F55 11759232 t
+  let g = angle_at 0xFE3DFC73 11758670 t
+  mean + mulq 349 (sine g) + mulq 4 (sine (2 * g))
+
+-- the moon is pulled about by the sun, so more has to be added
+moon_long_lat : (Int, Int) -> (Int, Int)
+moon_long_lat t =
+  let l = angle_at 0x9B3F3706 157200527 t
+  let m = angle_at 0x5FF943AD 155871438 t
+  let f = angle_at 0x4253A641 157832293 t
+  let d = l - sun_long t
+  (l + mulq 1145 (sine m) + mulq 232 (sine (2 * d - m)) + mulq 120 (sine (2 * d)), mulq 934 (sine f))
+
+-- How it is seen from the place: to the east, to the north, and up.
+type Seen = { east : Int, north : Int, up : Int }
+
+seen_from_here : Toward -> (Int, Int) -> Seen
+seen_from_here (p : Toward) (d, f) =
+  -- how far the earth has turned: once for each day, and once more in a year
+  let turn = (0xC7704C3A + place_turn + 11759231 * d + (11759231 >>> 16) * f + (f << 16)) >>> 16
+  let s = sine turn
+  let c = cosine turn
+  let toward = mulq p.to_x c + mulq p.to_y s
+  let west = mulq p.to_x s - mulq p.to_y c
+  { east = 0 - west, north = mulq north_cosine p.to_z - mulq north_sine toward, up = mulq north_sine p.to_z + mulq north_cosine toward }
+
+sun_at : Int -> Seen
+sun_at clock =
+  let t = days_since clock
+  seen_from_here (from_ecliptic (sun_long t) 0) t
+
+moon_at : Int -> Seen
+moon_at clock =
+  let t = days_since clock
+  let (l, b) = moon_long_lat t
+  seen_from_here (from_ecliptic l b) t
+
+-- how far the moon is ahead of the sun, in 1/65536 turns: 0 new, 32768 full
+moon_age : Int -> Int
+moon_age clock =
+  let t = days_since clock
+  (fst (moon_long_lat t) - sun_long t) .&. 0xffff
+
+-- the angle whose sine this is, in degrees
+degrees_of_sine : Int -> Int
+degrees_of_sine s =
+  let go a = if a >= 90 || sine (a * 65536 / 360 + 91) >= abs s then a else go (a + 1)
+  sign s * go 0
+
+-- the direction along the ground from north over east, and the height over the horizon,
+-- in 1/65536 turns
+way_round : Seen -> Int
+way_round (p : Seen) = (16384 - turn_of p.east p.north) .&. 0xffff
+
+height_of : Seen -> Int
+height_of (p : Seen) =
+  let flat = isqrt ((p.east >> 2) * (p.east >> 2) + (p.north >> 2) * (p.north >> 2)) << 2
+  let a = turn_of flat p.up
+  if a >= 32768 then a - 65536 else a
+
+-- the direction in whole degrees
+bearing : Seen -> Int
+bearing (p : Seen) = (way_round p * 360 + 32768) / 65536 % 360
+
+-- ---------------------------------------------------------------- painting
+
+sky_ring = 4050
+
+-- Sun and moon stand round the henge in the directions in which they stand round the
+-- real one; north is up. What is below the horizon is dim.
+paint_heavens : Unit -> Unit
+paint_heavens () =
+  let clock = peek door_clock
+  let spot_of (p : Seen) =
+    let a = turn_of p.east (0 - p.north)
+    (mulq (cosine a) (u sky_ring), mulq (sine a) (u sky_ring))
+  hoop 0 0 (u sky_ring) (u 6) faint 60
+  iter (\(n, x, y) -> write_centred n (u (x * (sky_ring + 130))) (u (y * (sky_ring + 130) + 40)) (u 130) 100 faint) [("N", 0, 0 - 1), ("E", 1, 0), ("S", 0, 1), ("W", 0 - 1, 0)]
+  let s = sun_at clock
+  let (x, y) = spot_of s
+  let is_up = s.up > 0
+  if is_up then
+    spot x y (u 210) gold 40
+    spot x y (u 150) gold 60
+  spot x y (u 95) (if is_up then rgb 255 224 150 else rgb 92 74 52) 256
+  let m = moon_at clock
+  let (mx, my) = spot_of m
+  paint_moon mx my (u 70) (moon_age clock) (if m.up > 0 then 256 else 80)
+  if over (x - u 110) (y - u 110) (x + u 110) (y + u 110) then hovered := "sky:sun"
+  if over (mx - u 90) (my - u 90) (mx + u 90) (my + u 90) then hovered := "sky:moon"
+
+-- the moon with the part of it that is lit
+paint_moon : Int -> Int -> Int -> Int -> Int -> Unit
+paint_moon x y r age a =
+  spot x y r (rgb 52 56 64) a
+  let rows = 24
+  for i = 0 to rows - 1 do
+    let h = (2 * i + 1 - rows) * 65536 / rows
+    let half = mulq r (isqrt (max 0 (0x3fffffff - (h >> 1) * (h >> 1))) << 1)
+    -- the edge of the light crosses each row at the same part of its width
+    let edge = mulq half (cosine age)
+    let y0 = y + mulq r h - r / rows
+    let y1 = y + mulq r h + r / rows
+    if age < 32768 then box (x + edge) y0 (x + half) y1 (rgb 222 220 206) a
+    else box (x - half) y0 (x - edge) y1 (rgb 222 220 206) a
+
+two_digits n = if n < 10 then "0" ^ str_int n else str_int n
+
+about_sky : String -> String
+about_sky what =
+  let clock = peek door_clock
+  let tell name (p : Seen) = str_concat [name, " over Stonehenge, now\n", if p.up > 0 then str_int (degrees_of_sine p.up) ^ " degrees above the horizon" else str_int (0 - degrees_of_sine p.up) ^ " degrees below the horizon", ", direction ", str_int (bearing p), " (north is 0, east is 90)"]
+  if str_eq what "sun" then tell "The sun" (sun_at clock)
+  else
+    let age = moon_age clock
+    str_concat [tell "The moon" (moon_at clock), "\n", str_int ((65536 - cosine age) * 100 / 131072), " of 100 parts lit, ", if age < 32768 then "growing" else "waning"]
+
+-- For a page: the way of the sun on any day of this year.
+sky_widget : Widget
+sky_widget =
+  let day = ref (0 - 1)
+  let live x y =
+    let clock = peek door_clock
+    let today = clock - clock % 86400
+    let year_day = (clock - 1735689600) / 86400 % 365
+    if !day < 0 then day := year_day
+    let v = slider "year" (x + u 10) (y + u 20) (u 600) (!day * 65536 / 364)
+    day := (v * 364 + 32768) / 65536
+    let at = today + (!day - year_day) * 86400
+    write (str_concat ["day ", str_int (!day + 1), " of the year", if !day == year_day then ", today" else ""]) (x + u 630) (y + u 25) (u 14) 100 bone
+    -- the sky from north over east and south to north again, the horizon in the middle
+    let top = y + u 50
+    let w = u 800
+    let h = u 220
+    let ground = top + h * 3 / 4
+    rounded x top (x + w) (top + h) (u 6) (rgb 18 24 36) 256
+    box x ground (x + w) (top + h) turf 256
+    iter (\(n, d) -> write_centred n (x + w * d / 360) (top + h - u 12) (u 14) 100 faint) [("north", 24), ("east", 90), ("south", 180), ("west", 270)]
+    let place_of (p : Seen) = (x + (w >> 4) * way_round p / 4096, ground - ((h * 3 / 4) >> 4) * height_of p / 751)
+    clipped (sx x >> 8) (sy top >> 8) (sx (x + w) >> 8) (sy (top + h) >> 8) (\() ->
+      for k = 0 to 95 do
+        let (a, b) = place_of (sun_at (at + k * 900))
+        spot a b (u 2) gold (if b < ground then 170 else 50)
+      let (a, b) = place_of (sun_at (at + clock % 86400))
+      spot a b (u 9) (if b < ground then rgb 255 224 150 else rgb 92 74 52) 256
+      let (a, b) = place_of (moon_at (at + clock % 86400))
+      paint_moon a b (u 8) (moon_age (at + clock % 86400)) 256)
+    -- when and where it rises: the first quarter of an hour in which it is up
+    let rise k = if k >= 96 then None
+      else
+        let a = sun_at (at + k * 900)
+        let b = sun_at (at + (k + 1) * 900)
+        if a.up < 0 && b.up >= 0 then
+          -- between the two, as far as the horizon is
+          let part n = n * (0 - a.up >> 2) / (b.up - a.up >> 2)
+          Some (15 * k + part 15, (way_round a + part (way_round b - way_round a)) * 3600 / 65536)
+        else rise (k + 1)
+    write (match rise 0 with
+      | Some (m, d) -> str_concat ["It rises at about ", str_int (m / 60), ":", two_digits (m % 60), " (world time), ", str_int (d / 10), ".", str_int (d % 10), " degrees from north."]
+      | None -> "It does not rise.") x (top + h + u 24) (u 14) 100 faint
+  { wide = u 800, high = u 305, live = live }
+
+set_up_heavens : Unit -> Unit
+set_up_heavens () =
+  let r = u (sky_ring + 320)
+  place { label = "heavens", tx = 0 - r, ty = 0 - r, tw = 2 * r, th = 2 * r, paint = \t -> paint_heavens () }
+  link_kinds := { kind_name = "sky", go_there = \n -> (), about = about_sky } :: !link_kinds

@@ -1,0 +1,123 @@
+-- Henge: how everything begins.
+--
+-- The first image was made elsewhere, and can do nothing but compile (see Door). It made this
+-- world beside itself and handed over to `arrive`. From then on every running instruction
+-- was written by the compiler running here.
+
+-- the first thing that happens in the new world
+arrive : World -> Unit
+arrive w =
+  the_world := w
+  put_away ()
+  take_over w
+  (try layout () with
+    | Fail m -> ask ask_stopped (addr ("layout: " ^ m)) 0 0)
+  let_stay ()
+  tidy ()
+  run_plain ()
+
+-- Data made by an earlier generation may hold texts that lie in its code, between
+-- lo and hi. Copy each into the heap and change every reference, so that the
+-- old code can be erased. The heap can be walked only while nothing is allocated,
+-- so the references are first noted in the collector's scratch space.
+adopt_texts : Int -> Int -> Unit
+adopt_texts lo hi =
+  collect_now ()
+  let n = note_texts large_low large_high lo hi (note_texts heap_low heap_high lo hi work_base) - work_base
+  let refs = words n
+  for i = 0 to n - 1 do refs.[i] <- peek (work_base + i)
+  let copies = itbl ()
+  for i = 0 to n - 1 do
+    let w = peek refs.[i]
+    let c = match itbl_get copies w with
+      | Some c -> c
+      | None ->
+        let c = addr (copy_of (cast w))
+        itbl_set copies w c
+        c
+    poke refs.[i] c
+
+copy_of : String -> String
+copy_of s = str_sub s 0 (str_len s)
+
+-- note the places in live blocks from a on that refer to texts between lo and hi
+note_texts : Int -> Int -> Int -> Int -> Int -> Int
+note_texts a end lo hi out =
+  if a >= end then out
+  else
+    let h = peek a
+    let next = a + (h >>> 10) + 1
+    note_texts next end lo hi (if is_marked a && h .&. 255 < 251 then note_fields (a + 1) next lo hi out else out)
+
+note_fields : Int -> Int -> Int -> Int -> Int -> Int
+note_fields p end lo hi out =
+  if p >= end then out
+  else
+    let w = peek p
+    let a = w .&. 0x7fffffff
+    if w < 0 && a >= lo && a < hi && peek a .&. 255 == tag_text then
+      poke out p
+      note_fields (p + 1) end lo hi (out + 1)
+    else note_fields (p + 1) end lo hi out
+
+-- Point the machine-code routines at this world's functions, keep what must be
+-- kept, and erase the world before.
+take_over : World -> Unit
+take_over w =
+  -- the sources lie in the old world's memory as well
+  poke sources_cell (addr (map (\(n, t) -> (copy_of n, copy_of t)) (stored_sources ())))
+  let a = assemble_routines ()
+  link w a routine_base
+  let top = routine_base + a.out.count
+  -- where the code and the values of this world begin
+  let first = fold (\m (g : Global) -> if g.code_size > 0 then min m g.entry else m) 0x100000 (vec_list w.ids)
+  let mine = fold (\m (g : Global) -> if g.slot > 0 then min m g.slot else m) routine_base (vec_list w.ids)
+  -- New code must be announced before it can be run, and the collector may run at any
+  -- time: so nothing is made between these two lines.
+  for i = 0 to a.out.count - 1 do poke (routine_base + i) (vec_get a.out i)
+  ask ask_code routine_base top 0
+  adopt_texts top first
+  fill_row top (first - 8) 0
+  ask ask_code top first 0
+  poke code_low_cell top
+  poke code_low_end_cell (first - 8)
+  -- the values of the world before would otherwise be kept for ever
+  fill_row 0x100 mine 0
+
+-- where everything stands
+layout : Unit -> Unit
+layout () =
+  for c = '!' to '~' do ignore (reach_of c)
+  set_up_editing ()
+  set_up_heavens ()
+  raise_henge note
+  bring_worlds ()
+  set_up_why ()
+  set_up_code ()
+  set_up_finding ()
+  set_up_time ()
+  set_up_trilithons 5200 (0 - 2600)
+  set_up_avenue ()
+  set_up_small ()
+  set_up_book ()
+  set_up_standing ()
+  set_up_copies ()
+  set_up_letters ()
+  -- (so wide that all of it together has about the form of a window)
+  library (0 - 36000) 8800 72000
+  set_up_wayposts ()
+  show_opening ()
+
+-- all chapters of the source, in rows; each row is as high as its highest chapter
+library : Int -> Int -> Int -> Unit
+library x0 y0 wide =
+  let go names x y high = match names with
+    | [] -> ()
+    | n :: r ->
+      let t = source_thing n x y
+      let w = t.tw >> 8
+      if x > x0 && x + w > x0 + wide then go names x0 (y + high + 300) 0
+      else
+        place t
+        go r (x + w + 400) y (max high (t.th >> 8))
+  go (vec_list (!the_world).chapters) x0 y0 0

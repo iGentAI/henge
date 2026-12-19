@@ -1,0 +1,202 @@
+-- Time: looking at what has been, and going back.
+--
+-- Between two halts this machine is deterministic, and the world remembers what it said
+-- at each halt. So any moment can be lived again, exactly, by a second machine beside
+-- this one; what we see of the past is not a recording but the past happening again.
+-- And if the second machine takes the place of this one, what came after never was.
+
+-- something that was done in the world: the moment, its place among the events of that
+-- moment, and what it was
+type Happening = { when_done : Int, place_done : Int, kind_done : Int, done_a : Int, done_b : Int }
+
+type Rewind = {
+  -- the last moment before we began to look back
+  mut newest : Int,
+  -- the moment we want to see, and the one whose picture we have
+  mut wanted : Int,
+  mut pictured : Int,
+  mut wanted_at : Int,
+  mut playing : Bool,
+  mut asking_there : Bool,
+  -- what was done, the latest first, and what of it has been picked out
+  mut things_done : List Happening,
+  mut picked : Maybe Happening,
+  -- what might have been so from some moment on
+  other_way : Editor,
+  mut panel_high : Int
+}
+
+rewind : Rewind
+rewind = { newest = 0, wanted = 0, pictured = 0 - 1, wanted_at = 0, playing = False, asking_there = False, things_done = [], picked = None, other_way = new_editor "turf = rgb 70 34 40" True, panel_high = u 130 }
+
+-- when moment k was, in milliseconds since the beginning
+time_of_moment : Int -> Int
+time_of_moment k =
+  inquire 8 k 0
+  heard 0
+
+moments_so_far () =
+  inquire 8 0 0
+  heard 1
+
+-- the last n things done before place i of moment k
+done_before : Int -> Int -> Int -> List Happening
+done_before k i n = if n == 0 then [] else
+    inquire 12 k i
+    let h = { when_done = heard 0, place_done = heard 1, kind_done = heard 2, done_a = heard 3, done_b = heard 4 }
+    if h.when_done < 0 then [] else h :: done_before h.when_done h.place_done (n - 1)
+
+look_back : Unit -> Unit
+look_back () =
+  let n = moments_so_far () - 1
+  rewind.newest <- n
+  rewind.wanted <- n
+  rewind.pictured <- 0 - 1
+  rewind.playing <- False
+  rewind.asking_there <- False
+  rewind.picked <- None
+  -- (not the press that brought us here)
+  let here (h : Happening) = h.kind_done == 2 && h.done_b < 48 * peek door_scale / 256 && n - h.when_done < 60
+  rewind.things_done <- (match done_before n 99 120 with
+    | h :: r when here h -> r
+    | hs -> hs)
+  curtain := Some paint_past
+  keep_moving 100
+
+stop_looking () =
+  focus := None
+  curtain := None
+
+want_moment k =
+  let k = clamp 1 rewind.newest k
+  if k != rewind.wanted then
+    rewind.wanted <- k
+    rewind.wanted_at <- now ()
+
+paint_past : Unit -> Unit
+paint_past () =
+  let r = rewind
+  if r.playing then
+    if r.wanted >= r.newest then r.playing <- False else r.wanted <- r.wanted + 1
+  -- living a distant moment again takes a while, so wait until the hand rests
+  if r.playing || r.pictured < 0 || now () - r.wanted_at > 120 then r.pictured <- r.wanted
+  ask ask_past r.pictured 0 0
+  if r.pictured != r.wanted || r.playing then keep_moving 100
+  let ask_here = input.pressed && not input.taken && r.asking_there
+  on_glass (\() -> paint_timeline r)
+  if struck k_escape then stop_looking ()
+  if struck k_left then want_moment (r.wanted - 1)
+  if struck k_right then want_moment (r.wanted + 1)
+  if typed 'w' || typed '?' then ask_in_past input.mx input.my
+  if input.pressed && not input.taken then
+    input.taken <- True
+    if ask_here || input.button == 2 then ask_in_past input.mx input.my
+
+-- why was this point so, then?
+ask_in_past x y =
+  inquire 7 (rewind.pictured - 1) 0
+  inquiry.stage <- 3
+  inquiry.back_from <- Some back_to_past
+  ask_point x y
+  curtain := Some paint_inquiry
+  keep_moving 100
+
+ago : Int -> String
+ago ms =
+  let s = ms / 1000
+  if ms < 60 then "now"
+  else if s < 10 then str_concat [str_int s, ".", str_int (ms % 1000 / 100), " seconds ago"]
+  else if s < 120 then str_int s ^ " seconds ago"
+  else str_concat [str_int (s / 60), " minutes ", str_int (s % 60), " seconds ago"]
+
+back_to_past () = curtain := Some paint_past
+
+paint_timeline : Rewind -> Unit
+paint_timeline (r : Rewind) =
+  let w = px (screen_w ())
+  let y = py (screen_h ()) - r.panel_high
+  box 0 y w (y + r.panel_high) (rgb 19 23 30) 245
+  box 0 y w (y + one) panel_edge 256
+  let x0 = u 24
+  let long = w - u 48
+  paint_happenings r x0 (y + u 20) long
+  let v = slider "time" x0 (y + u 38) long (ratio (r.wanted - 1) (max 1 (r.newest - 1)))
+  if str_eq input.grasp "time" then
+    r.playing <- False
+    want_moment (1 + mulq v (r.newest - 1))
+  -- rows of buttons; where one is full, the next begins
+  let mut at = u 22
+  let mut row = y + u 60
+  let room width = if at + width > w - u 12 && at > u 22 then
+      at <- u 22
+      row <- row + u 30
+  let press name f =
+    let wide = text_width name (u 13) + u 22
+    room wide
+    if button name at row then f ()
+    at <- at + wide
+  press "back to now" stop_looking
+  press (if r.playing then "stop" else "play on") (\() ->
+    r.playing <- not r.playing
+    keep_moving 100)
+  press "one frame back" (\() -> want_moment (r.wanted - 1))
+  press "one frame on" (\() -> want_moment (r.wanted + 1))
+  press (if r.asking_there then "click on anything" else "why?") (\() -> r.asking_there <- not r.asking_there)
+  press "take it apart" (\() ->
+    inquire 7 (r.pictured - 1) 0
+    dissect (0 - 1) back_to_past)
+  press "make this the present" (\() -> ask ask_return r.pictured 0 0)
+  let t = time_of_moment (r.wanted - 1)
+  let words = str_concat [ago (time_of_moment r.newest - t), "   ·   frame ", with_commas r.wanted, " of ", with_commas r.newest]
+  if at + text_width words (u 13) + u 30 < w then write words (w - u 24 - text_width words (u 13)) (row + u 16) (u 13) 100 faint
+  -- what might have been
+  at <- u 22
+  row <- row + u 32
+  (match r.picked with
+    | Some (h : Happening) ->
+      let name = str_concat ["what if you had not ", deed_words h.kind_done h.done_a h.done_b, "?"]
+      press name (\() -> suppose_not h.when_done h.place_done h.kind_done h.done_a h.done_b r.newest back_to_past)
+    | None -> ())
+  let say = "suppose that from here on"
+  let wide = text_width say (u 13) + u 12
+  room (wide + u 300)
+  write say at (row + u 16) (u 13) 100 faint
+  let box_wide = max (u 140) (min (u 420) (w - at - wide - u 90))
+  rounded (at + wide) (row - u 2) (at + wide + box_wide) (row + u 25) (u 5) (if focused r.other_way then rgb 34 41 52 else rgb 13 16 21) 256
+  let accept = run_editor r.other_way (at + wide + u 8) (row - u 2) (box_wide - u 14)
+  at <- at + wide + box_wide + u 8
+  if button "suppose it" at row || accept then suppose_so r.pictured r.other_way.body_text r.newest back_to_past
+  r.panel_high <- row + u 36 - y
+  if over 0 y w (y + r.panel_high) then cover ()
+
+-- what was done, each where its moment is on the line of time
+paint_happenings : Rewind -> Int -> Int -> Int -> Unit
+paint_happenings (r : Rewind) x y long =
+  let x_of (h : Happening) = x + mulq long (ratio (h.when_done - 1) (max 1 (r.newest - 1)))
+  let mx = px input.mx
+  let inside = over (x - u 8) (y - u 16) (x + long + u 8) (y + u 10)
+  let away (h : Happening) = abs (x_of h - mx)
+  let nearest = if not inside then None else fold (\best (h : Happening) -> match best with
+      | Some b when away b <= away h -> best
+      | _ -> if away h < u 12 then Some h else best) None r.things_done
+  iter (\(h : Happening) ->
+    let same_one o = match o with
+      | Some (p : Happening) -> p.when_done == h.when_done && p.place_done == h.place_done
+      | None -> False
+    let c = if same_one nearest || same_one r.picked then gold else faint
+    let a = x_of h
+    if h.kind_done == 5 && h.done_b > 32 then write_centred (chr h.done_b) a (y + u 2) (u 13) (if c == gold then 150 else 100) c
+    else spot a (y - u 2) (u (if h.kind_done == 2 then 3 else 2)) c 256) r.things_done
+  match nearest with
+    | Some (h : Happening) ->
+      paint_note (str_concat ["You ", deed_words h.kind_done h.done_a h.done_b, ".\nClick to pick it out."]) (input.mx - 40) (input.my - 70)
+      if press_in (x - u 8) (y - u 16) (x + long + u 8) (y + u 10) then
+        r.picked <- Some h
+        r.playing <- False
+        want_moment (h.when_done + 1)
+    | None -> ()
+
+set_up_time : Unit -> Unit
+set_up_time () =
+  let over_all () = on_glass (\() -> if button "past" (px (screen_w ()) - u 116) (u 12) then look_back ())
+  overlays := !overlays ++ [{ olabel = "time", first_look = \() -> (), paint_over = over_all }]

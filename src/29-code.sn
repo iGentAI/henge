@@ -1,0 +1,622 @@
+-- Code: what the compiler has made of a text.
+--
+-- Between the words that somebody wrote and the stones there is one thing more to look at: the
+-- instructions. Here they stand beside the text they were made of, each with what it means in the
+-- words of that text, and with how often it was carried out in the moment before one came. And
+-- each can be asked when that was last, and why.
+
+-- ---------------------------------------------------------------- reading it
+
+-- What a register holds, as the source would say it; how strongly the words hang together (3 a name,
+-- 2 something applied, 1 a sum or a product, 0 a comparison); and the type, as far as it is known.
+-- Nothing is known if the words are empty.
+type Content = Content String Int Ty
+
+unknown_content = Content "" 3 t_unit
+
+-- While code is read from its beginning to its end: what is in the registers, and in the places on
+-- the stack, where it did not get a name. To some places one comes by jumping: from further up, with
+-- what was known there (`brought`), or from further down, and then nothing can be said beforehand.
+-- `ends_here`: the instruction before does not lead on to this one. `wanted`: how many things the
+-- function that is about to be called was asked to take. `is_within`: we are in a function within it.
+-- `otherwise`: of questions that were put in the negative, how their opposite is said.
+type Code_reader = { read_of : Global, in_registers : Array Content, on_stack : Array Content, from_below : Tbl Unit, brought : Tbl (List (Array Content)), mut ends_here : Bool, mut wanted : Int, mut is_within : Bool, otherwise : Tbl String }
+
+-- One line: its place; 0 for an instruction, 1 where a function begins, 2 for a text that the code
+-- speaks of; what it is and what that means; and the words of the source that it comes from.
+type Code_line = { line_at : Int, line_kind : Int, line_is : String, line_means : String, line_span : Int }
+
+-- The block of a definition, cut into lines. (What begins with nine zeros is no instruction, for
+-- nothing is ever put into register 0: it is the header of a function or of a text.)
+lines_of_code : Global -> List Code_line
+lines_of_code (g : Global) =
+  let base = g.entry - 4
+  let stop = base + g.code_size
+  let r = { read_of = g, in_registers = array 16 unknown_content, on_stack = array 64 unknown_content, from_below = tbl (), brought = tbl (), ends_here = False, wanted = 0, is_within = False, otherwise = tbl () }
+  for p = base to stop - 1 do
+    let w = peek p
+    let op = w >>> 27
+    let there = p + 1 + signed_low w 23
+    if w >>> 23 != 0 && there <= p && (op == o_bz || op == o_bnz || (op == o_jal && field w 23 == 0)) then tbl_set r.from_below (str_int there) ()
+  let one p kind words means span = { line_at = p, line_kind = kind, line_is = words, line_means = means, line_span = span }
+  let go p = if p >= stop then []
+    else
+      let w = peek p
+      if w >>> 23 != 0 then
+        let sp = g.spans.[p - base]
+        let means = read_instruction r p
+        one p 0 (instruction_by_name g w p) means (if sp == 0 then 0 else sp + (g.skip << 16)) :: go (p + 1)
+      else if w .&. 255 == tag_closure then
+        let n = peek (p + 2)
+        let takes = str_concat ["takes ", plural n "thing" "things"]
+        let words = if p == base then (if g.arity == 0 then "how its value was worked out, once" else str_concat [g.gname, " ", takes])
+          else if n == 0 then "a function within it, which carries along what it needs"
+          else "a function within it, which " ^ takes
+        forget_contents r
+        r.is_within <- p != base
+        if p == base then name_arguments r
+        one p 1 words "" 0 :: go (p + 4)
+      else one p 2 (one_line (quoted (cast (ptr p) : String)) 60) "" 0 :: go (p + 1 + (w >>> 10))
+  go base
+
+forget_contents : Code_reader -> Unit
+forget_contents (r : Code_reader) =
+  for i = 0 to 15 do r.in_registers.[i] <- unknown_content
+  for i = 0 to 63 do r.on_stack.[i] <- unknown_content
+
+-- when a definition begins, its arguments are in the registers from 1 on
+name_arguments : Code_reader -> Unit
+name_arguments (r : Code_reader) =
+  let g = r.read_of
+  let name p = match p with
+    | PVar v -> v.vname
+    | PTyped (PVar v) _ -> v.vname
+    | PAs v _ -> v.vname
+    | _ -> ""
+  match (try definition_of g.gname with
+    | _ -> None) with
+    | Some (f, _) when g.arity > 0 ->
+      let (types, _) = split_type g.gty g.arity
+      iteri (\i (p, t) -> if i < 9 then r.in_registers.[i + 1] <- Content (name p) 3 t) (zip f.params types)
+    | _ -> ()
+
+-- all that is known just now, the registers first
+all_contents : Code_reader -> Array Content
+all_contents (r : Code_reader) =
+  let all = array 80 unknown_content
+  blit r.in_registers 0 all 0 16
+  blit r.on_stack 0 all 16 64
+  all
+
+-- Here one can come from elsewhere. What all have to say who come here is still so.
+meet_contents : Code_reader -> Int -> Unit
+meet_contents (r : Code_reader) p =
+  let key = str_int p
+  (match tbl_get r.brought key with
+    | None -> if r.ends_here then forget_contents r
+    | Some others ->
+      let all = if r.ends_here then others else all_contents r :: others
+      let agreed i =
+        let (Content t _ _ as c) = (head all).[i]
+        if every (\(o : Array Content) -> match o.[i] with
+          | Content u _ _ -> str_eq t u) all then c else unknown_content
+      for i = 0 to 15 do r.in_registers.[i] <- agreed i
+      for i = 0 to 63 do r.on_stack.[i] <- agreed (16 + i))
+  if tbl_has r.from_below key then forget_contents r
+  r.ends_here <- False
+
+-- from the instruction at p one can go to this place: what is known now is brought there
+bring_contents : Code_reader -> Int -> Int -> Unit
+bring_contents (r : Code_reader) p there = if there > p then
+    let key = str_int there
+    tbl_set r.brought key (all_contents r :: (match tbl_get r.brought key with
+      | Some l -> l
+      | None -> []))
+
+-- the instruction, with places counted from the beginning, and calls by name
+instruction_by_name : Global -> Int -> Int -> String
+instruction_by_name (g : Global) w p =
+  let there = p + 1 + signed_low w 23
+  if w >>> 27 == o_jal && (there < g.entry || there >= g.entry + g.code_size) then str_concat ["JAL r", str_int (field w 23), ", ", who_begins_at g there]
+  else show_instruction w (p - g.entry)
+
+who_begins_at : Global -> Int -> String
+who_begins_at (g : Global) a = match global_at a with
+  | Some (f : Global) -> if same f g && a != g.entry then "the function within it" else f.gname
+  | None -> (match find (\(_, e) -> e == a) (tbl_list routine_table) with
+    | Some (n, _) -> n
+    | None -> str_hex a)
+
+-- the variable that has its home there at address p: a register, or a place on the stack (-1 and down)
+variable_at : Global -> Int -> Int -> Content
+variable_at (g : Global) p home = match find (\(Place _ _ w a b) -> w == home && p >= a && p < b) g.places with
+  | Some (Place n t _ _ _) -> Content n 3 t
+  | None -> unknown_content
+
+is_unknown (Content t _ _) = t == ""
+
+-- the words of a content as a part of something that hangs together so strongly
+part_of_words : Int -> Content -> String
+part_of_words level (Content t l _) = if l >= level then t else str_concat ["(", t, ")"]
+
+-- What is part k of this? If its type has names for its parts, by that name.
+part_at : Content -> Int -> Content
+part_at (Content t _ ty as c) k =
+  let whole = part_of_words 3 c
+  let other = Content (str_concat ["part ", str_int k, " of ", whole]) 2 t_unit
+  if k == 0 then Content ("the header of " ^ whole) 2 ty
+  else match repr ty with
+    | TCon "List" [a] -> if k == 1 then Content ("head " ^ whole) 2 a else Content ("tail " ^ whole) 2 ty
+    | TCon "Ref" [a] -> Content ("!" ^ whole) 3 a
+    | TFun _ _ -> if k == 1 then Content ("code " ^ whole) 2 ty else if k == 2 then Content ("arity " ^ whole) 2 t_int else other
+    | TCon "(,)" ts -> if k <= length ts then Content (if length ts == 2 then (if k == 1 then "fst " else "snd ") ^ whole else str_concat ["part ", str_int k, " of ", whole]) 2 (nth ts (k - 1)) else other
+    | TCon n ts -> (match tbl_get (!the_world).types n with
+      | Some (d : Data) when k <= length d.data_fields ->
+        let (f : Field) = nth d.data_fields (k - 1)
+        Content (str_concat [whole, ".", f.fld_name]) 3 (substitute (array_of t_unit ts) f.fld_ty)
+      | _ -> other)
+    | _ -> other
+
+-- the name of the plain value k of a type, as [] for lists; or else the number
+value_by_name : Ty -> Int -> String
+value_by_name ty k = match repr ty with
+  | TCon "List" _ when k == 0 -> "[]"
+  | TCon n _ -> (match tbl_get (!the_world).types n with
+    | Some (d : Data) -> (match find (\(c : Con) -> c.con_tag == k && c.con_args == []) d.data_cons with
+      | Some (c : Con) -> c.con_name
+      | None -> str_int k)
+    | None -> str_int k)
+  | _ -> str_int k
+
+code_signs = ["+", "-", "*", "*", "/", "%", ".&.", ".|.", ".^.", "<<", ">>>", ">>", "==", "<", "<"]
+
+-- words that were spoken of the header of something
+header_words = "the header of "
+
+kind_words = "the kind of "
+
+-- What comes of an operation, in words.
+worked_with : Code_reader -> Int -> Content -> Content -> Content
+worked_with (r : Code_reader) op (Content t l ty as a) (Content u m _ as b) =
+  let negative words opposite =
+    tbl_set r.otherwise words opposite
+    Content words 0 t_bool
+  let sign = nth code_signs op
+  let after_header = str_sub t (min (str_len t) (str_len header_words)) (max 0 (str_len t - str_len header_words))
+  if op == o_shr && starts_with header_words t && u == "10" then Content ("len " ^ after_header) 2 t_int
+  else if op == o_and && starts_with header_words t && u == "255" then Content (kind_words ^ after_header) 2 ty
+  else if op == o_eq && starts_with kind_words t then
+    let tag = match parse_int u with
+      | Some k -> k
+      | None -> 0 - 1
+    let maker = match repr ty with
+      | TCon n _ -> (match tbl_get (!the_world).types n with
+        | Some (d : Data) -> find (\(c : Con) -> c.con_tag == tag) d.data_cons
+        | None -> None)
+      | _ -> None
+    let thing = str_sub t (str_len kind_words) (str_len t - str_len kind_words)
+    Content (match maker with
+      | Some (c : Con) -> str_concat [thing, " is a ", c.con_name]
+      | None -> str_concat [t, " == ", u]) 0 t_bool
+  -- (what is compared with nothing is denied)
+  else if op == o_eq && l == 0 && u == "0" then (match tbl_get r.otherwise t with
+    | Some opposite -> Content opposite 0 t_bool
+    | None -> negative (str_concat ["not (", t, ")"]) t)
+  -- a thing that was made of parts is an address, and those look like negative numbers
+  else if op == o_lt && u == "0" && not (is_plain_number ty) then (match flat_ones ty with
+    | [c] -> negative (str_concat [t, " is not ", c]) (str_concat [t, " is ", c])
+    | _ -> Content (t ^ " is made of parts") 0 t_bool)
+  else if op >= o_eq then
+    let v = match parse_int u with
+      | Some k when op == o_eq -> value_by_name ty k
+      | _ -> part_of_words 1 b
+    Content (str_concat [part_of_words 1 a, " ", sign, " ", v]) 0 t_bool
+  else Content (str_concat [if op == o_mulh then "the upper half of " else "", part_of_words (if op == o_add || op == o_sub then 1 else 2) a, " ", sign, " ", part_of_words 2 b]) 1 t_int
+
+-- is this a number, or nothing that we know?
+is_plain_number : Ty -> Bool
+is_plain_number ty = match repr ty with
+  | TCon n _ -> mem_str n ["Int", "Unit", "Bool"]
+  | _ -> True
+
+-- the names of those things of a type that have no parts
+flat_ones : Ty -> List String
+flat_ones ty = match repr ty with
+  | TCon "List" _ -> ["[]"]
+  | TCon n _ -> (match tbl_get (!the_world).types n with
+    | Some (d : Data) -> map (\(c : Con) -> c.con_name) (filter (\(c : Con) -> c.con_args == []) d.data_cons)
+    | None -> [])
+  | _ -> []
+
+-- Read the instruction at p: what it means; and what is in the registers afterwards.
+read_instruction : Code_reader -> Int -> String
+read_instruction (r : Code_reader) p =
+  let g = r.read_of
+  meet_contents r p
+  let w = peek p
+  let op = w >>> 27
+  let rd = field w 23
+  let ra = field w 19
+  let rb = field w 15
+  let k = signed_low w 15
+  -- what a register holds now
+  let holds i = if i == 0 then Content "0" 3 t_int else
+      let v = variable_at g p i
+      if not (is_unknown v) then v else if not (is_unknown r.in_registers.[i]) then r.in_registers.[i] else Content ("r" ^ str_int i) 3 t_unit
+  let number n = Content (str_int n) (if n < 0 then 1 else 3) t_int
+  let second = if rb == 0 then number k else if k == 0 then holds rb else worked_with r (if k < 0 then o_sub else o_add) (holds rb) (number (abs k))
+  -- It gets this content, under the name that it has from the next instruction on. (Whatever is put
+  -- where a variable lives is a new value of that variable: so it is when something begins again.)
+  let gives (Content t l ty as c) =
+    let (Content n _ _) = variable_at g (p + 1) rd
+    -- what was said with the help of a variable does not hold any more when that changes
+    if n != "" then forget_words r n
+    r.in_registers.[rd] <- if str_len t > 60 then unknown_content else c
+    str_concat [if n != "" then n else "r" ^ str_int rd, " = ", t]
+  let say t l ty = gives (Content t l ty)
+  let there = p + 1 + signed_low w 23
+  let place a = str_int (a - g.entry)
+  -- a call of the function that begins at a, with what it is given; and what comes of it
+  let call_of a =
+    let n = peek (a - 2)
+    let name = who_begins_at g a
+    let words = join " " (name :: map (\i -> part_of_words 3 (holds i)) (range 1 (min n max_args)))
+    let gives_type = match global_at a with
+      | Some (f : Global) when f.entry == a && f.arity > 0 -> snd (split_type f.gty f.arity)
+      | _ -> t_unit
+    (words, Content (if str_len words > 40 then str_concat ["what ", name, " gave"] else words) 2 gives_type)
+  -- The same for the function in r11, whose code has just been fetched.
+  let call_of_given () =
+    let (Content f _ ty as c) = holds 11
+    let words = join " " (part_of_words 3 c :: map (\i -> part_of_words 3 (holds i)) (range 1 r.wanted))
+    let gives_type = try snd (split_type ty r.wanted) with
+      | _ -> t_unit
+    (words, Content (if str_len words > 40 then str_concat ["what ", f, " gave"] else words) 2 gives_type)
+  let after_call c =
+    for i = 1 to 11 do r.in_registers.[i] <- unknown_content
+    r.in_registers.[1] <- c
+  let before = peek (p - 1)
+  let is_second_half = op == o_add && ra == rd && rb == 0 && before >>> 27 == o_lui && field before 23 == rd
+  if op == o_lui then
+    let next = peek (p + 1)
+    if next >>> 27 == o_add && field next 23 == rd && field next 19 == rd && field next 15 == 0 then "(the first half of what follows)" else say (constant_in_words (signed_low w 23 << 9)) 3 t_int
+  else if is_second_half then say (constant_in_words ((signed_low before 23 << 9) + k)) 3 t_unit
+  else if op == o_add && rd == r_sp then (if k < 0 then "takes room on the stack for " else "gives back room on the stack for ") ^ plural (abs k) "word" "words"
+  -- making something new (see Runtime)
+  else if op == o_add && ra == r_hp then (if rd == 10 then
+      r.in_registers.[10] <- unknown_content
+      str_concat ["something new is wanted, of ", part_of_words 0 second, " words"]
+    else say "the new thing" 3 t_unit)
+  else if op == o_add && rd == r_hp then "that room is taken"
+  else if op == o_ltu && ra == r_hl then
+    r.in_registers.[rd] <- Content "there is no room for it" 0 t_bool
+    "is there room for it?"
+  else if op == o_ltu && ra == r_sp then
+    r.in_registers.[rd] <- Content "the stack is at its end" 0 t_bool
+    "is there any stack left?"
+  else if op == o_add && rb == 0 && k == 0 then gives (holds ra)
+  else if op == o_add && ra == 0 then gives second
+  else if op < o_ld then
+    let (Content t _ _) = holds ra
+    if op == o_add && k < 0 && rb == 0 && starts_with "arity " t then r.wanted <- 0 - k
+    let c = if k < 0 && rb == 0 && op == o_add then worked_with r o_sub (holds ra) (number (0 - k)) else worked_with r op (holds ra) second
+    gives c
+  else if op == o_ld then (
+    if ra == r_sp && rb == 0 then
+      let v = variable_at g p (0 - 1 - k)
+      let kept = if k >= 0 && k < 64 then r.on_stack.[k] else unknown_content
+      let c = if rd == r_ra then Content "where to go back to" 3 t_unit else if not (is_unknown v) then v else if not (is_unknown kept) then kept else Content "what was put away" 2 t_unit
+      gives c ^ ", from the stack"
+    else if ra == 0 && rb == 0 then gives (match value_in_slot k with
+      | Some (v : Global) -> Content v.gname 3 v.gty
+      | None -> Content (if k == c_limit then "how far the stack may grow" else str_concat ["memory word ", str_int k]) 2 t_int)
+    else if rb == 0 && k >= 0 then gives (part_at (holds ra) k)
+    else if k == 1 then say (str_concat [part_of_words 3 (holds ra), ".[", part_of_words 0 (holds rb), "]"]) 3 (element_type (holds ra))
+    else say (str_concat ["the word at ", part_of_words 1 (holds ra), " + ", part_of_words 1 second]) 2 t_int)
+  else if op == o_st then
+    let what = part_of_words 0 (holds rd)
+    (if ra == r_sp && rb == 0 then (if rd == r_ra then "where to go back to is kept on the stack" else
+        let (Content n _ _ as v) = variable_at g (p + 1) (0 - 1 - k)
+        if k >= 0 && k < 64 then r.on_stack.[k] <- if is_unknown v then holds rd else v
+        if n == "" || str_eq n what then what ^ " is put away on the stack" else str_concat [n, " = ", what, ", on the stack"])
+    else if ra == 0 && rb == 0 then str_concat ["memory word ", str_int k, " = ", what]
+    else if rb == 0 && k >= 0 then
+      let (Content t _ _) = part_at (holds ra) k
+      let dot = if str_search t "." 0 > 0 then str_sub t (str_index t '.' 0 + 1) (str_len t - str_index t '.' 0 - 1) else ""
+      if starts_with "!" t then forget_words r "!"
+      else if dot != "" then forget_words r dot
+      str_concat [t, " = ", what]
+    else if k == 1 then
+      forget_words r "["
+      str_concat [part_of_words 3 (holds ra), ".[", part_of_words 0 (holds rb), "] = ", what]
+    else str_concat ["the word at ", part_of_words 1 (holds ra), " + ", part_of_words 1 second, " = ", what])
+  else if op == o_jr then (if rd != 0 then
+      let (words, c) = call_of_given ()
+      after_call c
+      "calls " ^ words
+    else
+      r.ends_here <- True
+      -- (what a definition gives back has a known type, so that None need not be called 0)
+      let given_back =
+        let words = part_of_words 0 (holds 1)
+        match parse_int words with
+          | Some k when not r.is_within -> value_by_name (if g.arity == 0 then g.gty else snd (split_type g.gty g.arity)) k
+          | _ -> words
+      if ra == r_ra then "goes back to whoever called, with " ^ given_back else "goes on with " ^ fst (call_of_given ()))
+  else if op == o_jal then (if rd == 11 then "has room made"
+    else if rd != 0 then
+      let name = who_begins_at g there
+      let (words, c) = if starts_with "apply" name && is_digit (str_at name (str_len name - 1)) then call_of_given () else call_of there
+      after_call c
+      str_concat ["calls ", words, if starts_with "apply" name then ", which takes more or less than that" else ""]
+    else
+      r.ends_here <- True
+      if peek (there - 1) >>> 27 == o_mark then "goes on with " ^ fst (call_of there)
+      else
+        bring_contents r p there
+        (if there <= p then "goes back to " else "goes on at ") ^ place there)
+  else if op == o_bz || op == o_bnz then
+    bring_contents r p there
+    let (Content t l ty) = if starts_with kind_words (part_of_words 0 (holds rd)) then worked_with r o_eq (holds rd) (number 0) else holds rd
+    let asks_for_nothing = starts_with kind_words (part_of_words 0 (holds rd))
+    let is_question = l == 0 || (match repr ty with
+      | TCon "Bool" _ -> True
+      | _ -> False)
+    let yes = if is_question && not asks_for_nothing then op == o_bnz else op == o_bz
+    let words = if is_question then t else str_concat [t, " is ", value_by_name ty 0]
+    str_concat [if yes then "if " ^ words else match tbl_get r.otherwise words with
+      | Some opposite -> "if " ^ opposite
+      | None -> "unless " ^ words, ", goes on at ", place there]
+  else if op == o_halt then "stops, and the world answers"
+  else ""
+
+-- the type of what is in an array
+element_type : Content -> Ty
+element_type (Content _ _ ty) = match repr ty with
+  | TCon "Array" [a] -> a
+  | _ -> t_unit
+
+-- forget what was said with this word in it; `[` stands for all parts of arrays, and `!` for all
+-- that references held
+forget_words : Code_reader -> String -> Unit
+forget_words (r : Code_reader) word =
+  let sign = str_at word 0
+  let stale (Content t _ _) = t != "" && (if is_ident sign then has_word word t else str_index t sign 0 < str_len t)
+  for i = 0 to 15 do if stale r.in_registers.[i] then r.in_registers.[i] <- unknown_content
+  for i = 0 to 63 do if stale r.on_stack.[i] then r.on_stack.[i] <- unknown_content
+
+-- a number that stands in the code, as what it stands for
+constant_in_words : Int -> String
+constant_in_words v =
+  let a = v .&. 0x7fffffff
+  if v >>> 24 == 255 then colour_words v
+  else if v < 0 && a >= routine_base && a < end_of_code then (if peek a .&. 255 == tag_text then one_line (quoted (cast v : String)) 40
+    else match global_at (a + 4) with
+      | Some (f : Global) -> f.gname
+      | None -> str_hex v)
+  else show_hex v
+
+-- ---------------------------------------------------------------- the desk
+
+type Code_desk = {
+  desk_of : Global,
+  desk_lines : Array Code_line,
+  -- how far down one has gone, in 1/256 lines
+  mut desk_top : Int,
+  -- the part of the source that is lit, and how that looks
+  mut desk_span : Int,
+  mut desk_scene : Scene,
+  -- how often each word was carried out in the moment before one came; nothing until that is known
+  desk_moment : Int,
+  mut desk_counts : Array Int,
+  mut desk_seen : Bool,
+  mut desk_remark : String,
+  -- what to do when one leaves
+  desk_back : Unit -> Unit
+}
+
+the_desk : Ref (Maybe Code_desk)
+the_desk = ref None
+
+show_code_of : Global -> (Unit -> Unit) -> Unit
+show_code_of (g : Global) back = if g.code_size > 0 then
+    let lines = array_of { line_at = 0, line_kind = 0, line_is = "", line_means = "", line_span = 0 } (lines_of_code g)
+    show_desk { desk_of = g, desk_lines = lines, desk_top = 0, desk_span = 0, desk_scene = { no_scene with tint = 0 }, desk_moment = max 0 (moments_so_far () - 2), desk_counts = words 0, desk_seen = False, desk_remark = "", desk_back = back }
+
+show_desk : Code_desk -> Unit
+show_desk d =
+  the_desk := Some d
+  focus := None
+  curtain := Some paint_desk
+  keep_moving 100
+
+leave_desk : Code_desk -> Unit
+leave_desk (d : Code_desk) =
+  the_desk := None
+  curtain := None
+  d.desk_back ()
+  keep_moving 100
+
+-- let the moment be recorded that this is about, unless it is
+recall_desk : Code_desk -> Unit
+recall_desk (d : Code_desk) = if recorded_moment () != d.desk_moment then inquire 7 d.desk_moment 0
+
+count_desk : Code_desk -> Unit
+count_desk (d : Code_desk) =
+  recall_desk d
+  let base = d.desk_of.entry - 4
+  let counts = words d.desk_of.code_size
+  ignore (find_into counts 18 base (base + d.desk_of.code_size) 0)
+  d.desk_counts <- counts
+
+paint_desk : Unit -> Unit
+paint_desk () = match !the_desk with
+  | None -> curtain := None
+  | Some (d : Code_desk) ->
+    rect 0 0 (screen_w ()) (screen_h ()) (rgb 17 20 26) 256
+    on_glass (\() -> paint_desk_panel d)
+    -- (to count takes a while; so it is done when one can already read)
+    if len d.desk_counts == 0 then
+      if d.desk_seen then count_desk d
+      d.desk_seen <- True
+      keep_moving 100
+    if struck k_escape || struck k_back then leave_desk d
+
+paint_desk_panel : Code_desk -> Unit
+paint_desk_panel (d : Code_desk) =
+  let g = d.desk_of
+  let w = px (screen_w ())
+  let h = py (screen_h ())
+  let wide = w > u 1000
+  let left = u 28
+  let right = w - u 28
+  let known = len d.desk_counts > 0
+  write g.gname left (u 44) (u 26) 110 gold
+  if button "leave" (right - u 52) (u 22) then leave_desk d
+  let the_stone = tbl_get stones g.gname
+  if wide && not (is_none the_stone) && button "go to the source" (right - u 178) (u 22) then
+    the_desk := None
+    curtain := None
+    fly_to_stone g.gname
+  let count = length (filter (\(l : Code_line) -> l.line_kind == 0) (array_list d.desk_lines))
+  let in_all = if known then sum (array_list d.desk_counts) else 0
+  let often = if known then d.desk_counts.[4] else 0
+  let told = if not known then "looking how often it was carried out …"
+    else if in_all == 0 then "In the moment before you came here it was not carried out."
+    else str_concat ["In the moment before you came here it was called ", if often == 1 then "once" else with_commas often ^ " times", ": ", with_commas in_all, " instructions, ", hundredths in_all (max 1 (recorded_length ())), "."]
+  write (str_concat ["The compiler made ", plural count "instruction" "instructions", " of it. ", told]) left (u 70) (u (if wide then 14 else 11)) 100 faint
+  -- the source, and the code beside it or below
+  let top = u 92
+  let foot = h - u 40
+  let column = if wide then (right - left) * 40 / 100 else right - left
+  let rows = if wide then (foot - top - u 70) / u 18 else 7
+  let source_high = paint_desk_source d left top (column - u 10) rows
+  if wide then (match the_stone with
+    | Some (s : Stone) when not s.is_type && g.arity > 0 -> paint_is_it_right s left (top + source_high + u 4)
+    | _ -> ())
+  let x = if wide then left + column + u 22 else left
+  let y0 = if wide then top else top + source_high
+  paint_code_lines d x y0 right foot
+  if d.desk_remark != "" then write d.desk_remark left (h - u 14) (u 13) 100 rust
+  else write (if wide then "Rest on a line to see the words it comes from; click it to ask why. Click on the source to find what was made of it." else "Click a line to ask why.") left (h - u 14) (u 12) 100 faint
+
+-- whether the code does what the text says: that can be asked here as well as at the stone (see Programs)
+paint_is_it_right : Stone -> Int -> Int -> Unit
+paint_is_it_right (s : Stone) x y =
+  let known = match s.code_proved with
+    | Some l -> Some l
+    | None -> (match lintel_named (if s.stone_name == "euclid" then "euclid_code" else "code of " ^ s.stone_name) with
+      | Some l when still_stands l -> Some l
+      | _ -> None)
+  match known with
+    | Some l ->
+      let words = "That this code does what the text says is proved."
+      write words x (y + u 18) (u 14) 100 moss
+      if button "why?" (x + text_width words (u 14) + u 12) (y + u 2) then open_proof l
+    | None ->
+      if button "is it right?" x (y + u 2) then ask_about_code s
+      if s.message != "" then write s.message (x + u 96) (y + u 18) (u 13) 100 (if s.message_good then moss else rust)
+
+-- the source with the words lit that are spoken of; returns its height
+paint_desk_source : Code_desk -> Int -> Int -> Int -> Int -> Int
+paint_desk_source (d : Code_desk) x y width rows =
+  let g = d.desk_of
+  let src = g.source
+  if (d.desk_scene : Scene).lit_span != d.desk_span then d.desk_scene <- { no_scene with lit_span = d.desk_span }
+  let (from, high) = paint_code_within rows d.desk_scene g x y width
+  -- where is the mouse in it?
+  if over x y (x + width) (y + high) then
+    let row = from + (py input.my - y - u 6) / u 18
+    if row < count_lines src then
+      let at = nearest src (line_start src row) (px input.mx - x) (u 13)
+      let within (l : Code_line) = l.line_span != 0 && at >= span_start l.line_span && at < span_start l.line_span + span_len l.line_span
+      let best = fold (\b (l : Code_line) -> if within l && (b == 0 || span_len l.line_span < span_len b) then l.line_span else b) 0 (array_list d.desk_lines)
+      if best != 0 then
+        if input.moved_now then d.desk_span <- best
+        if click_in x y (x + width) (y + high) then
+          let first i = if i >= len d.desk_lines || d.desk_lines.[i].line_span == best then i else first (i + 1)
+          d.desk_top <- max 0 ((first 0 - 4) << 8)
+  high
+
+code_lead = 19 * one
+
+paint_code_lines : Code_desk -> Int -> Int -> Int -> Int -> Unit
+paint_code_lines (d : Code_desk) x y0 right foot =
+  let g = d.desk_of
+  let base = g.entry - 4
+  let n = len d.desk_lines
+  let room = (foot - y0) / code_lead
+  let most = max 0 ((n - room) << 8)
+  -- going up and down
+  let go by = d.desk_top <- d.desk_top + by
+  if over x y0 right foot then
+    if input.wheel != 0 then go (input.wheel * 8)
+    if input.pan_y != 0 then go (ratio (input.pan_y << 8) view.zoom * 256 / code_lead)
+    if input.pressed && not input.taken then
+      input.grasp <- "code"
+      held_y := py input.my + mulq (d.desk_top << 8) code_lead
+  if str_eq input.grasp "code" && input.held && input.moved then
+    d.desk_top <- (!held_y - py input.my) / (code_lead >> 8)
+    keep_moving 100
+  if struck k_down then go 256
+  if struck k_up then go (0 - 256)
+  if struck k_page_down then go ((room - 2) << 8)
+  if struck k_page_up then go ((2 - room) << 8)
+  d.desk_top <- clamp 0 most d.desk_top
+  let known = len d.desk_counts > 0
+  let highest = if known then fold max 0 (array_list d.desk_counts) else 0
+  -- (counts differ so much that bars can only tell of how many digits they are)
+  let size_of_count n = log_2 n + (17 << 16) >> 10
+  let first = d.desk_top >> 8
+  let y = y0 - mulq ((d.desk_top .&. 255) << 8) code_lead
+  let col_count = x + u 34
+  let col_is = x + u 112
+  let col_means = x + u 290
+  let narrow = right - x < u 560
+  clipped (sx (x - u 8) >> 8) (sy y0 >> 8) (sx right >> 8) (sy foot >> 8) (\() ->
+    for i = first to min (n - 1) (first + room + 1) do
+      let l = d.desk_lines.[i]
+      let top = y + (i - first) * code_lead
+      let base_line = top + u 14
+      let here = l.line_kind == 0 && over (x - u 8) (max top y0) right (min foot (top + code_lead))
+      let lit = l.line_span != 0 && l.line_span == d.desk_span
+      if here && input.moved_now then d.desk_span <- l.line_span
+      if lit || here then box (x - u 8) top right (top + code_lead) (if here then rgb 48 54 66 else rgb 46 42 32) 256
+      if l.line_kind == 1 then write l.line_is x base_line (u 13) 110 gold
+      else if l.line_kind == 2 then write l.line_is col_is base_line (u 13) 100 moss
+      else
+        let count = if known then d.desk_counts.[l.line_at - base] else 0
+        -- (what others of the same definition did and this one did not is dim)
+        let dim = count == 0 && highest > 0
+        write (str_int (l.line_at - g.entry)) x base_line (u 12) 100 faint
+        if count > 0 then
+          box col_count (top + u 4) (col_count + u 68 * size_of_count count / size_of_count highest) (top + code_lead - u 4) ember 110
+          write (with_commas count) (col_count + u 3) base_line (u 11) 100 bone
+        write l.line_is col_is base_line (u 12) 100 (if dim then mix_colours night faint 150 else faint)
+        if not narrow then write l.line_means col_means base_line (u 13) 100 (if dim then mix_colours night bone 110 else bone)
+        if here && narrow && l.line_means != "" then paint_note l.line_means (input.mx + 14) (input.my + 20)
+        if here && click_in (x - u 8) (max top y0) right (min foot (top + code_lead)) then ask_code_line d l)
+  -- how far down one is
+  if most > 0 then
+    let track = foot - y0
+    let size = max (u 20) (track * room / n)
+    let at = y0 + mulq (track - size) (ratio d.desk_top most)
+    box (right + u 6) at (right + u 9) (at + size) panel_edge 256
+
+-- when was this last carried out, and why?
+ask_code_line : Code_desk -> Code_line -> Unit
+ask_code_line (d : Code_desk) (l : Code_line) =
+  recall_desk d
+  let k = last_within l.line_at (l.line_at + 1) (recorded_length ())
+  if k < 0 then d.desk_remark <- "That one was not carried out in the moment before you came here, so there is nothing to ask."
+  else
+    d.desk_remark <- ""
+    ask_about_step k (\() -> show_desk d)
+
+set_up_code : Unit -> Unit
+set_up_code () =
+  let with_name f other n = match get_global n with
+    | Some (g : Global) when g.code_size > 0 -> f g
+    | _ -> other
+  let about (g : Global) = str_concat [g.gname, ": ", plural (length (filter (\(l : Code_line) -> l.line_kind == 0) (lines_of_code g))) "instruction" "instructions", "\nclick to look at them"]
+  link_kinds := { kind_name = "code", go_there = with_name (\g -> show_code_of g (\() -> ())) (), about = with_name about "" } :: !link_kinds

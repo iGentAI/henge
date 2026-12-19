@@ -1,0 +1,381 @@
+-- Anatomy: what a moment is made of.
+--
+-- One picture takes some ten million instructions. Here they all are, the first at the
+-- left and the last at the right. Every call is a bar as long as it took, and beneath it
+-- stand the calls it made. Come closer and the bars part, down to single instructions,
+-- and each of these can be asked why.
+
+-- a call: its first step, the one after its last, how deep it lies, and whose it is
+type Strip = { s_from : Int, s_upto : Int, s_deep : Int, s_whose : Maybe Global, s_home : String, s_tint : Int }
+
+type Anatomy = {
+  mut moment_cut : Int,
+  mut steps_in_all : Int,
+  -- places along the moment are counted in parts of a step: 2^fine to each
+  mut fine : Int,
+  -- the left edge of the window and how much it shows, in such parts
+  mut edge_left : Int,
+  mut breadth : Int,
+  -- where a flight began, where it leads, and when it began (0: there is none)
+  mut flown_from : (Int, Int),
+  mut flown_to : (Int, Int),
+  mut flown_at : Int,
+  -- a step that is marked, or -1
+  mut marked_step : Int,
+  mut strips : List Strip,
+  mut strips_for : (Int, Int, Int),
+  mut deepest_strip : Int,
+  mut shares : List (String, Int),
+  mut lit_home : String,
+  mut chosen_strip : Maybe Strip,
+  mut single : ITbl Deed,
+  mut leave_cut : Unit -> Unit
+}
+
+-- what is being looked at; each time a moment is taken apart there is a new one, so that
+-- one can come back to the old
+the_cut : Ref (Maybe Anatomy)
+the_cut = ref None
+
+-- Take the recorded moment apart; step k is marked, unless it is -1.
+dissect : Int -> (Unit -> Unit) -> Unit
+dissect k back =
+  let n = recorded_length ()
+  let finest f = if n >> (29 - f) > 0 || f > 8 then f else finest (f + 1)
+  let fine = max 0 (finest 0 - 1)
+  let a = { moment_cut = recorded_moment (), steps_in_all = n, fine = fine, edge_left = 0, breadth = n << fine, flown_from = (0, 0), flown_to = (0, 0), flown_at = 0, marked_step = k, strips = [], strips_for = (0 - 1, 0, 0), deepest_strip = 0, shares = shares_of_homes (), lit_home = "", chosen_strip = None, single = itbl (), leave_cut = back }
+  if k >= 0 then look_at_steps a (k - 12) 24
+  show_cut a
+  keep_moving 100
+
+show_cut : Anatomy -> Unit
+show_cut a =
+  the_cut := Some a
+  focus := None
+  curtain := Some paint_anatomy
+
+-- Record the next frame, and take it apart.
+dissect_now : Unit -> Unit
+dissect_now () =
+  inquire 0 0 0
+  inquiry.stage <- 1
+  inquiry.pointing <- False
+  inquiry.to_dissect <- True
+  keep_moving 200
+
+-- the host puts its findings into an array; returns how many numbers there are
+find_into : Array Int -> Int -> Int -> Int -> Int -> Int
+find_into found q x y z =
+  poke (door + 4) z
+  poke (door + 5) (addr found)
+  inquire q x y
+  heard 0
+
+-- the chapters by the instructions that were their own, the busiest first
+shares_of_homes : Unit -> List (String, Int)
+shares_of_homes () =
+  let found = words 6000
+  let n = find_into found 14 0 0 0
+  let sums = tbl ()
+  for i = 0 to n / 3 - 1 do
+    let home = match global_at found.[3 * i] with
+      | Some (g : Global) -> g.home
+      | None -> "routines"
+    let so_far = match tbl_get sums home with
+      | Some k -> k
+      | None -> 0
+    tbl_set sums home (so_far + found.[3 * i + 1])
+  sort (\(_, a) (_, b) -> b - a) (tbl_list sums)
+
+-- ---------------------------------------------------------------- moving along
+
+-- a / b with 16 fractional bits, for large numbers too
+ratio_of_large : Int -> Int -> Int
+ratio_of_large a b = if b > 0x100000 then ratio_of_large (a >> 4) (b >> 4) else ratio a (max 1 b)
+
+-- b times 2^(d / 65536), without losing what is small
+times_power : Int -> Int -> Int
+times_power b d =
+  let up k = if b << k >= 0x10000000 || k > 27 then k else up (k + 1)
+  let k = up 0
+  let whole = d >> 16
+  let m = mulq (b << k) (exp2 (d .&. 0xffff))
+  if whole >= k then m << (whole - k) else m >> min 31 (k - whole)
+
+look_at_steps : Anatomy -> Int -> Int -> Unit
+look_at_steps (a : Anatomy) from count =
+  let all = a.steps_in_all << a.fine
+  let wide = clamp (min all (8 << a.fine)) all (count << a.fine)
+  a.flown_from <- (a.edge_left, a.breadth)
+  a.flown_to <- (clamp 0 (all - wide) (max 0 from << a.fine), wide)
+  a.flown_at <- now ()
+
+fly_along : Anatomy -> Unit
+fly_along (a : Anatomy) = if a.flown_at != 0 then
+    let t = clamp 0 65536 (ratio (now () - a.flown_at) 700)
+    let e = ease t
+    let (l0, b0) = a.flown_from
+    let (l1, b1) = a.flown_to
+    if t >= 65536 || stillness_now () then
+      a.edge_left <- l1
+      a.breadth <- b1
+      a.flown_at <- 0
+    else
+      let b = times_power b1 (mulq (log_2 b0 - log_2 b1) (65536 - e))
+      let within = (l0 <= l1 && l0 + (b0 - b1) >= l1) || (l1 <= l0 && l1 + (b1 - b0) >= l0)
+      a.breadth <- b
+      -- one window within the other: both edges move as the breadth does
+      a.edge_left <- if within && b0 != b1 then l1 + mulq (b - b1) (if b0 > b1 then ratio_of_large (l0 - l1) (b0 - b1) else 0 - ratio_of_large (l0 - l1) (b1 - b0)) else l1 + mulq (l0 - l1) (65536 - e)
+    keep_moving 100
+
+stillness_now () = !stillness
+
+-- zoom by a power of two about a part (16 fractional bits) of the window
+zoom_along : Anatomy -> Int -> Int -> Unit
+zoom_along (a : Anatomy) part dz =
+  let all = a.steps_in_all << a.fine
+  let b = if dz > 0 && a.breadth > 0x10000000 then all else clamp (min all (8 << a.fine)) all (times_power a.breadth dz)
+  let p = a.edge_left + mulq a.breadth part
+  a.flown_at <- 0
+  a.breadth <- b
+  a.edge_left <- clamp 0 (all - b) (p - mulq b part)
+
+-- ---------------------------------------------------------------- what is to be seen
+
+-- each chapter has a colour of its own: going round the circle of colours by the golden
+-- part of a turn, one never comes near where one was lately
+tint_of_home : String -> Int
+tint_of_home home =
+  let all = (!the_world).chapters
+  let go i = if i >= all.count then rgb 70 74 80
+    else if str_eq (vec_get all i) home then
+      let part turn = 88 + mulq (sine (i * 40503 + turn)) 32
+      rgb (part 0) (part 43690) (part 21845)
+    else go (i + 1)
+  go 0
+
+-- the calls in the window that are long enough to be seen
+find_strips : Anatomy -> Int -> Unit
+find_strips (a : Anatomy) long =
+  let from = a.edge_left >> a.fine
+  let upto = (a.edge_left + a.breadth >> a.fine) + 1
+  let least = max 1 ((upto - from) / max 1 (long >> 8) * 3 / 2)
+  let key = (from, upto, least)
+  if a.strips_for != key then
+    a.strips_for <- key
+    let found = words 10000
+    let n = find_into found 13 from upto least
+    let tints = tbl ()
+    a.deepest_strip <- 0
+    let go i acc = if i < 0 then acc
+      else
+        let whose = global_at found.[4 * i + 3]
+        let home = match whose with
+          | Some (g : Global) -> g.home
+          | None -> "routines"
+        let tint = match tbl_get tints home with
+          | Some c -> c
+          | None ->
+            let c = tint_of_home home
+            tbl_set tints home c
+            c
+        a.deepest_strip <- max a.deepest_strip found.[4 * i + 2]
+        go (i - 1) ({ s_from = found.[4 * i], s_upto = found.[4 * i + 1], s_deep = found.[4 * i + 2], s_whose = whose, s_home = home, s_tint = tint } :: acc)
+    a.strips <- go (n / 4 - 1) []
+
+name_of_strip (s : Strip) = match s.s_whose with
+  | Some (g : Global) -> called_in_words g
+  | None -> "a routine"
+
+-- so many of so many, in hundredths, with one digit more
+hundredths : Int -> Int -> String
+hundredths n all =
+  let t = mulq 1000 (ratio_of_large n all)
+  str_concat [str_int (t / 10), ".", str_int (t % 10), " of 100"]
+
+paint_anatomy : Unit -> Unit
+paint_anatomy () = match !the_cut with
+  | None -> curtain := None
+  | Some (a : Anatomy) ->
+    -- another moment may have been recorded since
+    if recorded_moment () != a.moment_cut then inquire 7 a.moment_cut 0
+    fly_along a
+    rect 0 0 (screen_w ()) (screen_h ()) (rgb 12 14 18) 256
+    on_glass (\() -> paint_moment a)
+    if struck k_escape then leave_anatomy a
+    if struck k_back then look_at_steps a 0 a.steps_in_all
+
+leave_anatomy : Anatomy -> Unit
+leave_anatomy (a : Anatomy) =
+  the_cut := None
+  curtain := None
+  a.leave_cut ()
+  keep_moving 100
+
+paint_moment : Anatomy -> Unit
+paint_moment (a : Anatomy) =
+  let w = px (screen_w ())
+  let h = py (screen_h ())
+  let x0 = u 20
+  let long = w - u 40
+  let y0 = u 104
+  write "One moment" x0 (u 40) (u 26) 110 gold
+  let told = str_concat [with_commas a.steps_in_all, " instructions made frame ", with_commas (a.moment_cut + 1), ". The first is at the left; beneath each call stand those it made."]
+  if w > u 900 then write told (x0 + u 160) (u 39) (u 14) 100 faint else write told x0 (u 62) (u 11) 100 faint
+  if button "leave" (w - u 70) (u 20) then leave_anatomy a
+  if a.breadth < a.steps_in_all << a.fine && button "the whole of it" (w - u 186) (u 20) then look_at_steps a 0 a.steps_in_all
+  find_strips a long
+  let place_of step =
+    let d = (step << a.fine) - a.edge_left
+    if d < 0 then x0 - u 4 else if d > a.breadth then x0 + long + u 4 else x0 + mulq long (ratio_of_large d a.breadth)
+  let steps = a.breadth >> a.fine
+  let singly = steps <= 90
+  let foot = h - u 74
+  let tall = clamp (u 7) (u 22) ((foot - y0 - (if singly then u 84 else u 8)) / (a.deepest_strip + 1))
+  -- the calls
+  let under = ref None
+  set_clip 0 (sy y0 >> 8) (screen_w ()) (sy foot >> 8)
+  iter (\(s : Strip) ->
+    let left = place_of s.s_from
+    let right = place_of s.s_upto
+    let y = y0 + s.s_deep * tall
+    let dim = a.lit_home != "" && not (str_eq a.lit_home s.s_home)
+    let here = over left y (max right (left + one)) (y + tall) && input.my < sy foot >> 8
+    if here then under := Some s
+    box left y (max (right - one / 2) (left + one / 2)) (y + tall - one) (if here then mix_colours s.s_tint bone 70 else s.s_tint) (if dim then 60 else 256)
+    if right - left > u 26 && tall >= u 11 then
+      let from = max left x0
+      clipped (sx from >> 8) (sy y0 >> 8) (sx (right - u 2) >> 8) (sy foot >> 8) (\() -> write (name_of_strip s) (from + u 5) (y + tall * 2 / 3 + one) (min (u 13) (tall * 2 / 3)) 100 (if dim then faint else bone))) a.strips
+  -- close by, the instructions themselves
+  if singly then paint_singly a place_of (y0 + (a.deepest_strip + 1) * tall + u 10)
+  -- the step in question
+  if a.marked_step >= 0 then
+    let x = (place_of a.marked_step + place_of (a.marked_step + 1)) / 2
+    if x > x0 && x < x0 + long then
+      box (x - one) (y0 - u 10) (x + one) foot gold 110
+      spot x (y0 - u 10) (u 4) gold 256
+  no_clip ()
+  paint_chosen a x0
+  paint_shares a x0 (foot + u 26) long
+  -- the mouse moves along the moment
+  let part = clamp 0 65536 (ratio (px input.mx - x0) long)
+  if input.wheel != 0 then zoom_along a part (input.wheel * 180)
+  if input.pan_x != 0 || input.pan_y != 0 then
+    if abs input.pan_y > abs input.pan_x then zoom_along a part (input.pan_y * 300) else a.edge_left <- clamp 0 ((a.steps_in_all << a.fine) - a.breadth) (a.edge_left + mulq a.breadth (ratio (input.pan_x << 8) (screen_w () << 8)))
+  if input.pressed && not input.taken then
+    input.grasp <- "moment"
+    held_x := px input.mx
+    held_y := a.edge_left
+  if str_eq input.grasp "moment" && input.held && input.moved then
+    a.flown_at <- 0
+    a.edge_left <- clamp 0 ((a.steps_in_all << a.fine) - a.breadth) (!held_y - mulq a.breadth (ratio (px input.mx - !held_x) long))
+    keep_moving 100
+  match !under with
+    | Some (s : Strip) ->
+      let n = s.s_upto - s.s_from
+      let about = match s.s_whose with
+        | Some (g : Global) -> first_remark g.source
+        | None -> ""
+      paint_note (str_concat [name_of_strip s, ", in the chapter on ", s.s_home, "\n", with_commas n, if n == 1 then " instruction" else " instructions", ", ", hundredths n a.steps_in_all, if about == "" then "" else "\n" ^ about]) (input.mx + 14) (input.my + 20)
+      if click_in 0 y0 w foot then
+        a.chosen_strip <- Some s
+        look_at_steps a (s.s_from - n / 60) (n + n / 30)
+    | None -> ()
+
+-- single instructions: the words they come from, what they are, and what they gave
+paint_singly : Anatomy -> (Int -> Int) -> Int -> Unit
+paint_singly (a : Anatomy) place_of y =
+  let first = a.edge_left >> a.fine
+  let upto = min (a.steps_in_all - 1) (a.edge_left + a.breadth >> a.fine)
+  for k = first to upto do
+    let left = place_of k
+    let right = place_of (k + 1)
+    let d = match itbl_get a.single k with
+      | Some d -> d
+      | None ->
+        let d = deed k
+        itbl_set a.single k d
+        d
+    let here = over left y right (y + u 68)
+    box left y (right - one) (y + u 68) (if here then rgb 44 52 66 else if k .&. 1 == 0 then rgb 24 29 37 else rgb 28 34 43) 256
+    let (said, value) = words_of_deed d k
+    if right - left > u 40 then clipped (sx left >> 8) 0 (sx (right - u 3) >> 8) (screen_h ()) (\() ->
+      write said (left + u 5) (y + u 20) (u 13) 100 moss
+      write (show_instruction d.instr d.deed_pc) (left + u 5) (y + u 39) (u 11) 100 faint
+      write value (left + u 5) (y + u 57) (u 12) 100 bone)
+    if here then
+      paint_note (str_concat [said, "\n", show_instruction d.instr d.deed_pc, "   ", value, "\nclick to ask about it"]) (input.mx + 14) (input.my + 20)
+      if click_in left y right (y + u 68) then ask_step a k
+
+words_of_deed : Deed -> Int -> (String, String)
+words_of_deed (d : Deed) k =
+  let op = d.instr >>> 27
+  let said = match source_of d.deed_pc with
+    | Some (g, sp) when span_len sp > 0 -> one_line (text_of_span g sp) 60
+    | Some (g, _) -> str_concat ["(", called_in_words g, ")"]
+    | None -> "(a routine)"
+  let value = if op == o_st then str_concat [show_word d.gave k, " → ", str_hex d.stored_at] else if op == o_bz || op == o_bnz || op >= o_halt || field d.instr 23 == 0 then "" else "= " ^ show_word d.gave k
+  (said, value)
+
+-- why this instruction? And back to the moment afterwards.
+ask_step : Anatomy -> Int -> Unit
+ask_step a k = ask_about_step k (\() -> show_cut a)
+
+-- Ask about one step of the recorded moment, with a way back to where we were.
+ask_about_step : Int -> (Unit -> Unit) -> Unit
+ask_about_step k back =
+  let q = inquiry
+  q.stage <- 3
+  q.point_x <- 0 - 1000
+  q.point_y <- 0 - 1000
+  q.scenes <- [scene_at k]
+  q.telling <- False
+  q.as_story <- False
+  q.back_from <- Some back
+  curtain := Some paint_inquiry
+  keep_moving 100
+
+paint_chosen : Anatomy -> Int -> Unit
+paint_chosen (a : Anatomy) x = match a.chosen_strip with
+  | None -> if px (screen_w ()) > u 900 then write "Click a bar to come closer. The wheel goes in and out, dragging goes along." x (u 76) (u 13) 100 faint
+  | Some (s : Strip) ->
+    let words = str_concat [name_of_strip s, ", in the chapter on ", s.s_home, ": ", with_commas (s.s_upto - s.s_from), " instructions"]
+    write words x (u 80) (u 15) 110 bone
+    let at = x + text_width words (u 15) + u 18
+    if s.s_from > 0 && button "why was it called?" at (u 64) then ask_step a (s.s_from - 1)
+    match s.s_whose with
+      | Some (g : Global) ->
+        if button "go to the source" (at + u 132) (u 64) then
+          the_cut := None
+          curtain := None
+          fly_to_stone g.gname
+        if button "its code" (at + u 258) (u 64) then
+          the_cut := None
+          show_code_of g (\() -> show_cut a)
+      | None -> ()
+
+-- how much each chapter did itself
+paint_shares : Anatomy -> Int -> Int -> Int -> Unit
+paint_shares (a : Anatomy) x y long =
+  write "what each chapter did itself" x (y - u 6) (u 11) 100 faint
+  let on = ref ""
+  let go xs at = match xs with
+    | [] -> ()
+    | (home, n) :: r ->
+      let wide = mulq long (ratio_of_large n a.steps_in_all)
+      let here = over at y (at + wide) (y + u 30)
+      if here then on := home
+      box at y (at + wide - one) (y + u 30) (tint_of_home home) 256
+      if wide > u 30 then clipped (sx at >> 8) 0 (sx (at + wide - u 2) >> 8) (screen_h ()) (\() ->
+        write home (at + u 5) (y + u 13) (u 11) 110 bone
+        write (str_int ((mulq 1000 (ratio_of_large n a.steps_in_all) + 5) / 10)) (at + u 5) (y + u 25) (u 10) 100 bone)
+      if here then paint_note (str_concat ["the chapter on ", home, "\n", with_commas n, " instructions of its own, ", hundredths n a.steps_in_all]) (input.mx + 10) (input.my - 60)
+      go r (at + wide)
+  go a.shares x
+  if not (str_eq a.lit_home !on) then
+    a.lit_home <- !on
+    keep_moving 1
+
+-- for a page
+moment_button : Widget
+moment_button = { wide = u 200, high = u 26, live = \x y -> if button "take this moment apart" x y then dissect_now () }

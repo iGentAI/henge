@@ -1,0 +1,404 @@
+-- The compiler: from the text of definitions to running code.
+--
+-- The same functions serve two situations. Building a whole world compiles many
+-- chapters as one batch. Editing compiles one definition into the running
+-- system: its new code goes into fresh memory, and the first instruction of the
+-- old code becomes a jump to the new, so every caller sees the change.
+
+code_top_cell = 22
+globals_top_cell = 27
+-- A world that has taken over from another has a second place for code: where the code of that
+-- one was. It lies between these two (both 0 if there is none).
+code_low_cell = 57
+code_low_end_cell = 58
+init_cell = 30
+
+-- Where the memory begins that code is laid into. Mostly that is the one we are in, which begins at
+-- 0. But a world can lay out the memory of another one in an array of its own (see Raising).
+memory_at = ref 0
+
+put_there : Int -> Int -> Unit
+put_there a v = poke (!memory_at + a) v
+
+word_there : Int -> Int
+word_there a = peek (!memory_at + a)
+
+-- ---------------------------------------------------------------- setting up
+
+new_global (w : World) name home =
+  let g = { no_global with gname = name, gid = w.ids.count, home = home }
+  push w.ids g
+  tbl_set w.globals name g
+  g
+
+arrows : Ty -> Int
+arrows t = match t with
+  | TFun _ b -> 1 + arrows b
+  | _ -> 0
+
+-- tell the world about the operations the compiler provides itself
+add_builtins : World -> Unit
+add_builtins w =
+  let add (name, text) =
+    let g = new_global w name ""
+    match parse_decl (str_concat ["x : ", text]) with
+      | DSig _ t ->
+        let (u, n) = scheme_of [] t
+        g.gty <- u
+        g.gens <- n
+        g.arity <- arrows u
+        g.sig <- Some t
+      | _ -> ()
+  iter add primitives
+  iter add routines
+
+-- ---------------------------------------------------------------- one definition
+
+-- lower and generate code for a definition whose types are settled
+generate : World -> Global -> Asm
+generate (w : World) (g : Global) = match g.fn with
+  | None -> fail "generate: nothing to compile"
+  | Some f ->
+    current_def := g
+    error_span := 0
+    analyse f
+    let lo = { lworld = w, code = new_code (TGlobal g.gname), jobs = [], pos = 0, depth = 0 }
+    let a = new_asm ()
+    f.kind <- k_lifted
+    emit_unit a g.gid g.kin (low_unit lo (Job (TGlobal g.gname) f None []))
+    let rest () = match lo.jobs with
+      | [] -> ()
+      | j :: r ->
+        lo.jobs <- r
+        emit_unit a g.gid g.kin (low_unit lo j)
+        rest ()
+    rest ()
+    emit_texts a
+    a
+
+-- write a linked block into memory and record where everything is
+store : Global -> Asm -> Int -> Unit
+store (g : Global) (a : Asm) base =
+  let n = a.out.count
+  for i = 0 to n - 1 do put_there (base + i) (vec_get a.out i)
+  let spans = words n
+  for i = 0 to n - 1 do spans.[i] <- vec_get a.amarks i
+  g.spans <- spans
+  g.code_size <- n
+  g.places <- map (\(Place v t w x y) -> Place v t w (base + x) (base + y)) a.aplaces
+
+-- ---------------------------------------------------------------- batches
+
+-- A parsed definition with its text and chapter.
+type Item = Item String String Decl
+
+parse_item : String -> String -> Item
+parse_item home s =
+  current_def := { no_global with gname = first_word s, home = home, source = s }
+  Item home s (parse_decl s)
+
+first_word s =
+  let go i = if i < str_len s && is_ident (str_at s i) then go (i + 1) else i
+  str_sub s 0 (go 0)
+
+-- a definition without the remarks before it
+skip_remarks : String -> String
+skip_remarks t =
+  if starts_with "--" t then
+    let e = str_index t '\n' 0 + 1
+    if e >= str_len t then "" else skip_remarks (str_sub t e (str_len t - e))
+  else t
+
+-- f = \x -> e  is the same as  f x = e
+flatten (f : Fn) = match (f.params, f.body) with
+  | ([], EFn _ g) -> g
+  | _ -> f
+
+-- enter definitions into the world; returns those that need compiling
+register : World -> List Item -> List Global
+register w items =
+  -- aliases first, so that other declarations can use them
+  iter (\(Item home text d) -> match d with
+    | DAlias _ _ _ -> declare w home text d
+    | _ -> ()) items
+  iter (\(Item home text d) -> match d with
+    | DData _ _ _ _ -> declare w home text d
+    | DRec _ _ _ -> declare w home text d
+    | _ -> ()) items
+  let sigs = tbl ()
+  let sig_texts = tbl ()
+  iter (\(Item _ text d) -> match d with
+    | DSig n t ->
+      tbl_set sigs n (expand w t)
+      tbl_set sig_texts n (text ^ "\n")
+    | _ -> ()) items
+  let one (Item home text d) = match d with
+    | DDef sp n f ->
+      (match tbl_get w.globals n with
+        | Some (old : Global) ->
+          current_def := { no_global with gname = n, home = home, source = text }
+          complain sp (str_concat [n, " is already defined in chapter ", old.home])
+        | None -> ())
+      let g = new_global w n home
+      let f2 = flatten f
+      let above = match tbl_get sig_texts n with
+        | Some t -> t
+        | None -> ""
+      g.source <- above ^ text
+      g.skip <- str_len above
+      g.fn <- Some f2
+      g.arity <- length f2.params
+      if g.arity > max_args then complain sp "a function can take at most nine arguments"
+      g.sig <- tbl_get sigs n
+      g.deps <- mentions f2
+      Some g
+    | _ -> None
+  filter_map one items
+
+-- Space for a block of code. It is never given back, since nobody knows who may still
+-- call it; so there is an end to it, where the heap begins.
+claim_code : Int -> Int
+claim_code n =
+  let low = word_there code_low_cell
+  if low + n <= word_there code_low_end_cell then
+    put_there code_low_cell (low + n)
+    low
+  else claim_above n
+
+claim_above : Int -> Int
+claim_above n =
+  let base = word_there code_top_cell
+  if base + n > end_of_code then fail "there is no more room for code; keep this world, open the copy, and go on there"
+  put_there code_top_cell (base + n)
+  base
+
+end_of_code = 0x100000
+
+claim_slot : Unit -> Int
+claim_slot () =
+  let s = word_there globals_top_cell
+  put_there globals_top_cell (s + 1)
+  s
+
+-- Compile definitions together. They are taken in groups, each after those it uses,
+-- and a group is forgotten as a tree as soon as it is code, so that many chapters
+-- fit in memory. Values are handed to `start` in the same order, so each can be
+-- computed from those before it.
+compile_batch : World -> List Global -> (Global -> Unit) -> Unit
+compile_batch w gs start =
+  let order = groups gs
+  -- blocks that call the runtime before it is there are linked at the end
+  let waiting = ref []
+  let settle (g, a, base) = if w.is_laid then
+      link w a base
+      store g a base
+    else
+      -- Nobody will run this code, or look into it: only its size is wanted, and the fingerprint. (A
+      -- world that has been about for long has no room to spare for the rest.)
+      (g : Global).code_size <- a.out.count
+      g.source <- ""
+  iter (\group ->
+    iter reread group
+    note_kin group
+    infer_group w group
+    iter (prepare_group_member w) group
+    let placed = map (\(g : Global) ->
+      let a = generate w g
+      let base = if w.is_laid then claim_code a.out.count else routine_base
+      g.entry <- base + a.main
+      g.hash <- fingerprint a
+      (g, a, base)) group
+    iter (\(g : Global, a, base) ->
+      g.fn <- None
+      if not w.is_laid || can_link w a then settle (g, a, base) else waiting := (g, a, base) :: !waiting) placed) order
+  iter settle !waiting
+  iter (iter (\(g : Global) -> if g.arity == 0 then start g)) order
+
+-- The tree of a definition is made from its text when its turn comes, unless it is there.
+reread : Global -> Unit
+reread (g : Global) = if is_none g.fn then
+    current_def := g
+    match parse_decl (str_sub g.source g.skip (str_len g.source - g.skip)) with
+      | DDef _ _ f -> g.fn <- Some (flatten f)
+      | _ -> fail "this is no definition any more"
+
+note_kin group =
+  let names = map (\(g : Global) -> g.gname) group
+  iter (\(g : Global) -> g.kin <- names) group
+
+-- what others may copy of a definition, and where its value will be
+prepare_group_member : World -> Global -> Unit
+prepare_group_member (w : World) (g : Global) =
+  g.inline <- inline_of g
+  if g.arity == 0 then g.slot <- if w.is_laid then claim_slot () else 0x100
+
+-- Small functions are copied into those that call them, and a number is used directly
+-- wherever its name appears.
+inline_of : Global -> Maybe Fn
+inline_of (g : Global) = match g.fn with
+  | None -> None
+  | Some f ->
+    if g.arity > 0 then inline_form f g.gname
+    else match f.body with
+      | EInt _ _ -> Some f
+      | _ -> None
+
+-- Compile chapters into a new world.
+compile_world : List (String, String) -> (Global -> Unit) -> World
+compile_world parts start = compile_into (new_world ()) parts start
+
+-- the same for a world in which there is nothing yet
+compile_into : World -> List (String, String) -> (Global -> Unit) -> World
+compile_into (w : World) parts start =
+  add_builtins w
+  -- texts travel with the chapters but are not code
+  let chapters = filter (\(n, _) -> not (ends_with ".txt" n)) parts
+  iter (\(n, _) -> push w.chapters n) chapters
+  let pieces = map (\(n, text) -> (n, split_definitions text)) chapters
+  let is_type s =
+    let t = skip_remarks s
+    starts_with "type " t || starts_with "alias " t
+  -- Types first, so that all the others can speak of them. The trees of the others are
+  -- looked at for names only: all of them together would fill the heap.
+  ignore (register w (concat_map (\(n, ss) -> map (parse_item n) (filter is_type ss)) pieces))
+  let gs = concat_map (\(n, ss) ->
+    let gs = register w (map (parse_item n) (filter (\s -> not (is_type s)) ss))
+    iter (\(g : Global) -> g.fn <- None) gs
+    gs) pieces
+  compile_batch w gs start
+  w
+
+-- line and column of an offset
+position : String -> Int -> (Int, Int)
+position s at =
+  let go i line start = if i >= at || i >= str_len s then (line, i - start + 1) else if str_at s i == '\n' then go (i + 1) (line + 1) (i + 1) else go (i + 1) line start
+  go 0 1 0
+
+-- describe an error in the definition being compiled, or while its value was computed
+explain : String -> String
+explain msg = if !error_span == 0 then str_concat [(!current_def).home, ", ", (!current_def).gname, ": ", msg] else
+  let g = !current_def
+  let (line, col) = position g.source (g.skip + span_start !error_span)
+  str_concat [g.home, ", ", g.gname, ", line ", str_int line, " column ", str_int col, ": ", msg]
+
+-- ---------------------------------------------------------------- the first world
+
+-- If this names any chapters, an image computes only the top-level values of those, and
+-- whatever they and the main function can ever ask for. (That is for tests, which would
+-- otherwise wait for all theorems.)
+only_needed : Ref (List String)
+only_needed = ref []
+
+-- what a function mentions, what that mentions, and so on
+needed_by : World -> String -> Tbl Bool
+needed_by (w : World) main =
+  let seen = tbl ()
+  let visit name = if not (tbl_has seen name) then match tbl_get w.globals name with
+      | Some (g : Global) ->
+        tbl_set seen name True
+        iter visit g.deps
+      | None -> ()
+  visit main
+  iter (\(g : Global) -> if mem_str g.home !only_needed then visit g.gname) (vec_list w.ids)
+  seen
+
+
+-- Lay out a fresh memory: routines, then the world's code, then the list of
+-- values to compute on starting. Used when no machine exists yet.
+build_image : List (String, String) -> String -> World
+build_image chapters main =
+  put_there globals_top_cell 0x100
+  put_there c_stack 0xCFFFF0
+  put_there c_limit 0xC80400
+  let a = assemble_routines ()
+  put_there code_top_cell (routine_base + a.out.count)
+  let values = vec no_global
+  let w = compile_world chapters (push values)
+  let needed = if !only_needed == [] then tbl () else needed_by w main
+  let inits = vec 0
+  iter (\(g : Global) -> if !only_needed == [] || tbl_has needed g.gname then
+      push inits g.entry
+      push inits g.slot) (vec_list values)
+  link w a routine_base
+  for i = 0 to a.out.count - 1 do put_there (routine_base + i) (vec_get a.out i)
+  for k = 1 to max_args - 1 do
+    match tbl_get routine_table ("held" ^ str_int k) with
+      | Some e -> put_there (0x3ff0 + k) e
+      | None -> ()
+  let table = claim_code (inits.count + 1)
+  put_there table inits.count
+  for i = 0 to inits.count - 1 do put_there (table + 1 + i) (vec_get inits i)
+  put_there init_cell table
+  (match tbl_get w.globals main with
+    | Some (g : Global) -> put_there c_main g.entry
+    | None -> fail ("no function called " ^ main))
+  (match tbl_get routine_table "boot" with
+    | Some e -> put_there 0 (form2 o_jal 0 (e - 1))
+    | None -> ())
+  w
+
+-- ---------------------------------------------------------------- growing
+
+sources_cell = 31
+
+-- write a block that will never be collected; returns a pointer to it
+static_block : Int -> List Int -> Int
+static_block head fields =
+  let p = claim_code (1 + length fields)
+  put_there p head
+  iteri (\i x -> put_there (p + 1 + i) x) fields
+  p .|. pointer_bit
+
+static_text : String -> Int
+static_text s =
+  let n = str_len s
+  let size = (n + 3) >> 2
+  let p = claim_code (size + 1)
+  let byte i = if i < n then str_at s i else 0
+  put_there p (header size tag_text .|. ((size * 4 - n) << 8))
+  for i = 0 to size - 1 do put_there (p + 1 + i) (byte (4 * i) .|. (byte (4 * i + 1) << 8) .|. (byte (4 * i + 2) << 16) .|. (byte (4 * i + 3) << 24))
+  p .|. pointer_bit
+
+-- leave the chapters in the image, so that it can compile itself
+embed_sources : List (String, String) -> Unit
+embed_sources chapters =
+  let pair (n, t) =
+    let a = static_text n
+    static_block (header 2 0) [a, static_text t]
+  let ps = map pair chapters
+  put_there sources_cell (foldr (\p r -> static_block (header 2 1) [p, r]) ps 0)
+
+stored_sources : Unit -> List (String, String)
+stored_sources () = cast (peek sources_cell)
+
+-- compile chapters into this machine, beside the code that is running
+compile_here : List (String, String) -> World
+compile_here chapters = compile_world chapters (\(g : Global) ->
+  -- (if it cannot be computed, one should know what)
+  current_def := g
+  error_span := 0
+  poke c_beginning g.entry
+  poke g.slot (call_code g.entry))
+
+-- one line per definition: its name and the fingerprint of its code
+fingerprints : World -> String
+fingerprints (w : World) = str_concat (concat_map (\(g : Global) -> if g.code_size == 0 then [] else [g.gname, " ", str_hex g.hash, "\n"]) (vec_list w.ids))
+
+-- Compile the stored sources; report fingerprints; then hand over to the same
+-- function of the world just made, so that each generation is compiled by the last.
+generation : Int -> Unit
+generation u =
+  let w = compile_here (stored_sources ())
+  poke 64 (addr (fingerprints w))
+  halt ()
+  match tbl_get w.globals "generation" with
+    | Some (g : Global) -> ignore (call_code g.entry)
+    | None -> ()
+
+generation_main : Int -> Unit
+generation_main u =
+  begin_world ()
+  try generation 0 with
+    | Fail m ->
+      poke 64 (addr ("ERROR " ^ explain m))
+      halt ()

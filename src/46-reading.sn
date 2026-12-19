@@ -1,0 +1,927 @@
+-- Reading: what the stones do, found by following the light.
+--
+-- Walking has laws for any circuit. Here one circuit is read: the henge on this plain. Each
+-- of its stones gets a name, all its wires become one statement, and then light is followed
+-- from place to place, as one would explore a machine whose plans are lost. For every part
+-- this gives a theorem: from here to there, light does this to the bits, whatever they are.
+--
+-- What must be right here is the statement of the wires: that it is taken from the plan, and
+-- that no two stones go by the same name. All the rest the kernel checks.
+
+-- ---------------------------------------------------------------- terms
+
+-- a constant of which there is only one kind
+con : String -> Term
+con c = match tbl_get con_types (now_called c) with
+  | Some ty -> Const (now_called c) ty
+  | None -> fail ("there is no constant " ^ c)
+
+applied : Term -> List Term -> Term
+applied f xs = fold App f xs
+
+-- Numbers are made once, so that equal numbers are one thing with one address.
+numerals : Vec Term
+numerals =
+  num_shape
+  vec (Const "0" num_ty)
+
+num : Int -> Term
+num k =
+  if numerals.count == 0 then push numerals (Const "0" num_ty)
+  let suc = con "Suc"
+  while numerals.count <= k do push numerals (App suc (vec_get numerals (numerals.count - 1)))
+  vec_get numerals k
+
+truth_term b = if b then tru else fls
+
+-- a list of truth values
+path_term : List Bool -> Term
+path_term bs =
+  let path = list_ty bool_ty
+  let cons = Const "::" (fun_ty bool_ty (fun_ty path path))
+  foldr (\b r -> App (App cons (truth_term b)) r) bs (Const "[]" path)
+
+the_wires : Term
+the_wires =
+  stone_shape
+  side_shape
+  spot_shape
+  Named "w" (hty "Stone → Side → Spot")
+
+the_sizes : Term
+the_sizes =
+  bit_shape
+  num_shape
+  Named "z" (hty "Bit → Num")
+
+-- where the ways out of the circuit lead
+the_exits : Term
+the_exits =
+  num_shape
+  spot_shape
+  Named "o" (hty "Num → Spot")
+
+side_terms : Array Term
+side_terms =
+  side_shape
+  array_of tru (map con ["W", "N", "E", "S"])
+
+-- ---------------------------------------------------------------- laws made ready
+
+-- A law with its premises assumed, and what these are, in order. To use it, theorems are put
+-- in their place.
+type Ready = { law_name : String, opened : Thm, wants : List Term, speaks_of : List Term }
+
+ready : String -> Thm -> Ready
+ready name th =
+  let go t = match t with
+    | App (App (Const "⇒" _) p) q -> p :: go q
+    | _ -> []
+  { law_name = name, opened = open_law th, wants = go (said th), speaks_of = frees (said th) [] }
+
+-- what may be assumed in the end: only the wires, and what answers for the outside
+foundation : Term -> Bool
+foundation t = match in_words t with
+  | ("henge", _) -> True
+  | ("beyond", _) -> True
+  | _ -> False
+
+-- The law for these theorems. They tell what its variables are; `more` tells the rest.
+by_ready : Ready -> List (String, Term) -> List Thm -> Thm
+by_ready (r : Ready) more ths =
+  let th = by_ready_given r more ths
+  if not (every foundation (assumed th)) then fail (str_concat [r.law_name, ": these things do not fit together: ", show_thm th])
+  th
+
+-- the same where more than the foundation may be given
+by_ready_given : Ready -> List (String, Term) -> List Thm -> Thm
+by_ready_given (r : Ready) more ths =
+  let is_told s v = exists (\(w, _) -> same_term v w) s
+  let tell s (p, th) = match term_match [] p (said th) with
+    | Some (_, new) -> filter (\(v, _) -> not (is_told s v)) new ++ s
+    | None -> fail (str_concat [r.law_name, ": ", show_term (said th), "   is not of the form   ", show_term p])
+  let named = filter_map (\v -> match v with
+    | Named x _ -> (match assoc x more with
+      | Some t -> Some (v, t)
+      | None -> None)
+    | _ -> None) r.speaks_of
+  if length ths != length r.wants then fail (r.law_name ^ ": the number of premises")
+  fold (\th p -> cut_hyp p th) (inst (fold tell named (zip r.wants ths)) r.opened) ths
+
+r_ask = ready "chain_ask" chain_ask
+r_meet = ready "chain_meet" chain_meet
+r_turn = ready "chain_turn" chain_turn
+r_chain_done = ready "chain_done" chain_done
+r_flip = ready "flip_does" flip_does
+r_asks = ready "asks_from" asks_from
+r_meets = ready "meets_from" meets_from
+r_there_last = ready "there_last" there_last
+r_there_down = ready "there_down" there_down
+r_single = ready "single_from" single_from
+r_double = ready "double_from" double_from
+r_still = ready "still_does" still_does
+r_then = ready "then_does" then_does
+r_if = ready "if_does" if_does
+r_first = ready "call_first" call_first
+r_second = ready "call_second" call_second
+r_above = ready "does_above" does_above
+r_round = ready "round_does" round_does
+r_strand_end = ready "strand_end" strand_end
+r_strand_more = ready "strand_more" strand_more
+r_cell = ready "cell_passes" cell_passes
+r_pair = ready "pair_passes" pair_passes
+r_pair_sky = ready "pair_passes_sky" pair_passes_sky
+r_tap = ready "tap_passes" tap_passes
+r_hoop_end = ready "hoop_end" hoop_end
+r_hoop_on = ready "hoop_on" hoop_on
+r_column_end = ready "column_end" column_end
+r_column_on = ready "column_on" column_on
+r_rolls = ready "circle_rolls" circle_rolls
+r_fork = ready "fork_reads" fork_reads
+r_lane = ready "lane_splits" lane_splits
+r_leaves_still = ready "leaves_still" leaves_still
+r_leaves_flip = ready "leaves_flip" leaves_flip
+r_leaves_then = ready "leaves_then" leaves_then
+r_leaves_either = ready "leaves_either" leaves_either
+r_leaves_iter = ready "leaves_iter" leaves_iter
+
+-- from G x and x = y, G y
+put_last : Thm -> Thm -> Thm
+put_last th e = match said th with
+  | App g _ -> eq_mp (ap_term g e) th
+  | _ -> fail "put_last"
+
+-- an equation between two forms of what light does, for these values
+form_of : Thm -> List (String, Term) -> Thm
+form_of th vals = inst (filter_map (\v -> match v with
+  | Named x _ -> (match assoc x vals with
+    | Some t -> Some (v, t)
+    | None -> None)
+  | _ -> None) (frees (said th) [])) th
+
+-- ---------------------------------------------------------------- the plan
+
+-- the elements (see Circuits): the statement that stones are wired like one, its text, and
+-- its ways out in order
+turn_kind = 0
+ask_kind = 1
+meet_kind = 2
+cell_kind = 3
+pair_kind = 4
+gate_kind = 5
+
+element_kinds : Array (String, String, String)
+element_kinds = array_of ("", "", "") [("is_turn", element_turn, "v"), ("is_ask", element_ask, "abv"), ("is_meet", element_meet, "ov"), ("is_cell", element_cell, "ab"), ("is_pair", element_two_faced, "abcd"), ("is_gate", element_gate, "qbd")]
+
+-- A bit kept in many copies, which light goes through one after another: the first stones of
+-- the copies, where it comes in and goes out, and how many stones there are.
+type Chain = { kept : Term, links : List Int, chain_in : Int, chain_out : Int, stones_of : Int }
+
+-- a necklace: its stones, and its level and first number
+type Loop = { beads : Array Int, mut loop_level : Int, mut loop_number : Int }
+
+-- A part of the mechanism with a name of its own: where light comes in, and where it is when
+-- the part is done.
+type Section = { section_name : String, comes_in : Int, follows : Int }
+
+-- what was found about a part: from where to where light does what it is named for (at the
+-- lowest level possible), and what that is, made of smaller things
+type Feat = { found_name : String, found_level : Int, found_does : Thm, found_means : Thm }
+
+type Reader = {
+  henge_read : Henge,
+  lead : Array Int,
+  -- for each stone the first stone of its element, and for each of those its kind
+  base_of : Array Int,
+  kind_of : Array Int,
+  -- for each stone what it is called: its name and its number among those of that name
+  called : Array Term,
+  numbered : Array Int,
+  stone_terms : Array Term,
+  spots : Array Term,
+  chains : Array Chain,
+  chain_of : Array Int,
+  -- circles by the stone at which their hand is asked to turn, loops by their first stone
+  wheels : ITbl (Circle, Term),
+  loops : ITbl Loop,
+  gate_level : Array Int,
+  gate_number : Array Int,
+  sections : ITbl (List Section),
+  mut in_progress : List String,
+  -- what is given: the element at each stone, and the number of stones of each bit
+  wired : Array Thm,
+  sized : Array Thm,
+  theres : Array (Array Thm),
+  mut lanes_beyond : List (Int, Int, Thm),
+  mut word_beyond : List (Int, Int, Thm),
+  -- what was found already
+  chain_laws : Array (List Thm),
+  insides : ITbl Thm,
+  left_alone : Tbl Thm,
+  mut found : List Feat
+}
+
+-- the port that two signs of an element's text stand for
+port_at base p i = 4 * (base + str_at p i - '0') + str_index "WNES" (str_at p (i + 1)) 0
+
+wires_in text = filter (\p -> str_at p 2 == '>') (split_at_spaces text)
+
+has_two text = exists (\p -> str_at p 0 == '1') (wires_in text)
+
+-- of which kind is the element of so many stones that begins at this one?
+kind_at : Array Int -> Int -> Int -> Int
+kind_at lead base stones =
+  let fits (_, text, _) = (if has_two text then 2 else 1) == stones && every (\p -> str_len p < 5 || lead.[port_at base p 0] == port_at base p 3) (wires_in text)
+  let go k = if k >= len element_kinds then fail ("no known element at stone " ^ str_int base) else if fits element_kinds.[k] then k else go (k + 1)
+  go 0
+
+-- For each kind of element the ports where light comes in or leaves, by the names that its text
+-- gives them, counted from its first stone.
+way_table : Array (Array Int)
+way_table = array_of (words 0) (map (\(_, text, _) ->
+  let ways = array 128 (0 - 1)
+  iter (\p -> if str_at p 1 == '=' then ways.[str_at p 0] <- port_at 0 p 2 else if str_len p == 4 then ways.[str_at p 3] <- port_at 0 p 0) (split_at_spaces text)
+  ways) (array_list element_kinds))
+
+-- the port by which light comes into the element at stone b, or leaves it, by this way
+way_of : Reader -> Int -> Int -> Int
+way_of (r : Reader) b name = 4 * b + way_table.[r.kind_of.[b]].[name]
+
+-- ---------------------------------------------------------------- names
+
+circle_names : List (String, String)
+circle_names = [("P", "rP"), ("I", "rI"), ("A", "rA"), ("B", "rB"), ("X", "rX"), ("K", "rK"), ("G1", "rG1"), ("G2", "rG2"), ("G3", "rG3"), ("R hand", "rR"), ("M hand", "rM")]
+
+lone_names : List (String, String)
+lone_names = [("busy", "fBusy"), ("carry of immediates", "fC1"), ("carry", "fC2"), ("carry of P", "fC3"), ("immediate bit", "fY"), ("not zero", "fT"), ("sign", "fS")]
+
+number_in : String -> Int
+number_in s = match parse_int s with
+  | Some n -> n
+  | None -> fail (s ^ " is not a number")
+
+-- what follows a certain beginning
+after_sign : String -> Int -> String
+after_sign s i = str_sub s i (str_len s - i)
+
+-- the way to word or fork number n at depth d: the highest bit first
+path_of : Int -> Int -> List Bool
+path_of d n = map (\i -> (n >> (d - 1 - i)) .&. 1 == 1) (range 0 (d - 1))
+
+ring_term : String -> Int -> Term
+ring_term c i = applied (con "Ring") [con c, num i]
+
+-- the bit of this name in the plan
+bit_called : String -> Term
+bit_called name =
+  let dot = str_search name "·" 0
+  let circle c = match assoc c circle_names with
+    | Some r -> r
+    | None -> fail ("a bit without a place: " ^ name)
+  if dot > 0 then applied (con "Tap") [con (circle (str_sub name 0 dot)), num (number_in (after_sign name (dot + 1)))]
+  else if starts_with "R fork " name then
+    let i = str_index name '.' 0
+    applied (con "Fork") [con "rR", path_term (path_of (number_in (str_sub name 7 (i - 7))) (number_in (after_sign name (i + 1))))]
+  else match assoc name lone_names with
+    | Some f -> App (con "Lone") (con f)
+    | None -> ring_term (circle name) 0
+
+-- the parts that get a name in the logic: those that do something worth a name
+section_names : Net -> List Shared
+section_names (n : Net) =
+  let is_bit s = exists (\(b : Bit) -> str_eq b.bit_name s) n.all_bits
+  let is_turn s = exists (\(c : Circle) -> str_eq ("turn " ^ c.circle_name) s) n.all_circles
+  let steers s = is_digit (str_at s (str_len s - 1)) && exists (\p -> starts_with p s) ["a ", "b ", "d ", "fetch address ", "data address ", "lane ", "memory lane "]
+  let has_name (s : Shared) =
+    let x = s.shared_name
+    x != "" && s.callers != [] && not (is_bit x || is_turn x || steers x || str_search x " to " 0 > 0)
+  filter has_name n.all_shared
+
+read_plan : Henge -> Reader
+read_plan (h : Henge) =
+  let w = h.works
+  let n = w.net
+  let stones = n.size_of_net
+  let base_of = words stones
+  let kind_of = words stones
+  let called = array stones tru
+  let numbered = words stones
+  let bases = array_of 0 (vec_list n.elements ++ [stones])
+  for i = 0 to len bases - 2 do
+    let b = bases.[i]
+    for s = b to bases.[i + 1] - 1 do base_of.[s] <- b
+    kind_of.[b] <- kind_at w.leads b (bases.[i + 1] - b)
+  -- bits in many copies
+  let kept_by = con "Kept"
+  let chain (b : Bit) =
+    let name = App kept_by (bit_called b.bit_name)
+    let mut k = 0
+    iter (\(u, _, many) -> for s = u >> 2 to (u >> 2) + many - 1 do
+        called.[s] <- name
+        numbered.[s] <- k
+        k <- k + 1) b.copies
+    let (first, _, _) = head b.copies
+    let (_, out, _) = last b.copies
+    { kept = bit_called b.bit_name, links = map (\(u, _, _) -> u >> 2) b.copies, chain_in = first, chain_out = out, stones_of = k }
+  let chains = array_of { kept = tru, links = [], chain_in = 0, chain_out = 0, stones_of = 0 } (map chain n.all_bits)
+  let chain_of = array stones (0 - 1)
+  for i = 0 to len chains - 1 do iter (\s -> chain_of.[s] <- i) chains.[i].links
+  -- bits in single cells, and loops
+  let loops = itbl ()
+  iter (\(name, faces, cells) ->
+    let put_bit f = iteri (\i s -> for j = 0 to faces - 1 do
+        called.[s + j] <- App kept_by (f i)
+        numbered.[s + j] <- j) cells
+    if str_eq name "necklace" then itbl_set loops (head cells) { beads = array_of 0 cells, loop_level = 0 - 1, loop_number = 0 }
+    else if str_eq name "month" then put_bit (\i -> ring_term "rMonth" (31 - i))
+    else if starts_with "R " name then
+      let path = path_term (path_of 4 (number_in (after_sign name 2)))
+      put_bit (\i -> applied (con "Cell") [con "rR", path, num (31 - i)])
+    else match assoc name circle_names with
+      | Some c -> put_bit (\i -> ring_term c (31 - i))
+      | None -> fail ("a row without a name: " ^ name)) n.rows
+  let wheels = itbl ()
+  iter (\(c : Circle) -> match assoc c.circle_name circle_names with
+    | Some t -> itbl_set wheels (target n c.turn.way_in >> 2) (c, con t)
+    | None -> ()) n.all_circles
+  let sections = itbl ()
+  iter (\(s : Shared) ->
+    let p = target n s.way_in
+    let x = { section_name = s.shared_name, comes_in = p, follows = w.leads.[source n s.way_out] }
+    itbl_set sections p (x :: (match itbl_get sections p with
+      | Some l -> l
+      | None -> []))) (section_names n)
+  { henge_read = h, lead = w.leads, base_of = base_of, kind_of = kind_of, called = called, numbered = numbered, stone_terms = array stones tru, spots = array (4 * stones) tru, chains = chains, chain_of = chain_of, wheels = wheels, loops = loops, gate_level = array stones (0 - 1), gate_number = words stones, sections = sections, in_progress = [], wired = array stones truth, sized = array stones truth, theres = array (len chains) (array 0 truth), lanes_beyond = [], word_beyond = [], chain_laws = array (len chains) [], insides = itbl (), left_alone = tbl (), found = [] }
+
+-- ---------------------------------------------------------------- levels
+--
+-- While light is inside a part, the gate by which it came in is not quiet, nor is a necklace
+-- while its body is done. So what is inside must not need them: every gate and necklace has
+-- a level above all those that light can meet inside.
+
+-- where light is when what begins at port p is done; below 0 it is at a way out
+afterwards : Reader -> Int -> Int
+afterwards (r : Reader) p =
+  if p < 0 then (match find (\(e, _, _) -> e == p) (lanes_of r) with
+    | Some (_, back, _) -> back
+    | None -> fail "light is gone")
+  else
+    let s = p >> 2
+    let b = r.base_of.[s]
+    let k = r.kind_of.[b]
+    if k == gate_kind then r.lead.[way_of r b (if p == way_of r b 'a' then 'b' else 'd')]
+    else if k == ask_kind && p == way_of r b 'i' then (match itbl_get r.wheels b with
+      | Some ((c : Circle), _) -> r.lead.[source r.henge_read.works.net c.turn.way_out]
+      | None -> r.lead.[way_of r (meeting_of r b) 'o'])
+    else if k <= meet_kind then r.lead.[r.chains.[r.chain_of.[b]].chain_out]
+    else match itbl_get r.loops s with
+      | Some (o : Loop) -> r.lead.[way_of r o.beads.[len o.beads - 1] 'b']
+      | None -> fail ("light in the middle of a row, at stone " ^ str_int s)
+
+-- the lanes of the memory outside: from a way out to a way in
+lanes_of : Reader -> List (Int, Int, Int)
+lanes_of (r : Reader) =
+  let h = r.henge_read
+  mapi (\j (e, back) -> (e, h.works.ray_to.[0 - 1 - back], j)) (zip (array_list h.lane_out) (array_list h.lane_back))
+
+-- No way within the henge is as long as this. (But whoever changes an element may make it a
+-- maze; then light would be followed for ever.)
+longest_way = 20000
+
+in_a_maze : Int -> Unit
+in_a_maze steps = if steps > longest_way then fail "light goes round for ever"
+
+-- the place where the two ways that part at b meet again
+meeting_of : Reader -> Int -> Int
+meeting_of (r : Reader) b =
+  let go p n =
+    in_a_maze n
+    let m = if p < 0 then 0 - 1 else r.base_of.[p >> 2]
+    if m >= 0 && r.kind_of.[m] == meet_kind && p == way_of r m 'a' && r.chain_of.[m] == r.chain_of.[b] then m else go (afterwards r p) (n + 1)
+  go r.lead.[way_of r b 'a'] 0
+
+-- The level that is needed to go from p until `stop`: one more than that of any gate or loop
+-- on the way. Whatever light might meet is looked at.
+level_between : Reader -> Int -> Int -> Int
+level_between (r : Reader) p stop =
+  let seen = itbl ()
+  let h = r.henge_read
+  let go p most = if p == stop || not (is_none (itbl_get seen p)) then most
+    else
+      itbl_set seen p ()
+      if p == h.word_out0 || p == h.word_out1 then go h.works.ray_to.[0 - 1 - h.word_back1] (go h.works.ray_to.[0 - 1 - h.word_back0] most)
+      else if p < 0 then (match find (\(e, _, _) -> e == p) (lanes_of r) with
+        | Some (_, back, _) -> go back most
+        | None -> most)
+      else
+        let s = p >> 2
+        let b = r.base_of.[s]
+        let k = r.kind_of.[b]
+        if k == gate_kind then go (afterwards r p) (max most (1 + level_of_gate r b))
+        else if k == ask_kind && p == way_of r b 'i' then go r.lead.[way_of r b 'b'] (go r.lead.[way_of r b 'a'] most)
+        else if k == meet_kind && (p == way_of r b 'a' || p == way_of r b 'b') then go r.lead.[way_of r b 'o'] most
+        else if k <= meet_kind then go (afterwards r p) most
+        else if k == pair_kind then
+          -- two ways lead through such a cell: the worker's, and the sky's
+          if p == way_of r b 'r' || p == way_of r b 's' then go r.lead.[way_of r b 'd'] (go r.lead.[way_of r b 'c'] most)
+          else go r.lead.[way_of r b 'b'] (go r.lead.[way_of r b 'a'] most)
+        else match itbl_get r.loops s with
+          | Some o -> go (afterwards r p) (max most (1 + level_of_loop r o))
+          | None -> go r.lead.[way_of r b 'b'] (go r.lead.[way_of r b 'a'] most)
+  go p 0
+
+level_of_gate : Reader -> Int -> Int
+level_of_gate (r : Reader) b =
+  if r.gate_level.[b] < 0 then r.gate_level.[b] <- level_between r r.lead.[way_of r b 'q'] (way_of r b 'r')
+  r.gate_level.[b]
+
+level_of_loop : Reader -> Loop -> Int
+level_of_loop (r : Reader) (o : Loop) =
+  if o.loop_level < 0 then o.loop_level <- level_between r r.lead.[way_of r o.beads.[len o.beads - 1] 'a'] (way_of r o.beads.[0] 'p')
+  o.loop_level
+
+-- Give the quiet stones their names: a level, and a number that nobody else has there.
+name_quiet : Reader -> Unit
+name_quiet (r : Reader) =
+  let next = words 64
+  let quiet = con "Quiet"
+  let take_numbers l k =
+    let n = next.[l]
+    next.[l] <- n + k
+    n
+  for b = 0 to len r.kind_of - 1 do
+    if r.base_of.[b] == b && r.kind_of.[b] == gate_kind then
+      let l = level_of_gate r b
+      let n = take_numbers l 2
+      r.gate_number.[b] <- n
+      r.called.[b] <- applied quiet [num l, num n]
+      r.called.[b + 1] <- applied quiet [num l, num (n + 1)]
+  itbl_iter (\_ (o : Loop) ->
+    let l = level_of_loop r o
+    o.loop_number <- take_numbers l (len o.beads)
+    for i = 0 to len o.beads - 1 do r.called.[o.beads.[i]] <- applied quiet [num l, num (o.loop_number + i)]) r.loops
+
+-- ---------------------------------------------------------------- all the wires as one statement
+
+-- the place at port p, or where a way out leads
+spot_at : Reader -> Int -> Term
+spot_at (r : Reader) p = if p >= 0 then r.spots.[p] else App the_exits (num (0 - 1 - p))
+
+-- every stone has a name, and no two have the same
+name_places : Reader -> Unit
+name_places (r : Reader) =
+  let st = con "St"
+  let into = con "Into"
+  let seen = tbl ()
+  for s = 0 to len r.called - 1 do
+    if same_term r.called.[s] tru then fail (str_concat ["stone ", str_int s, " has no name"])
+    let t = applied st [r.called.[s], num r.numbered.[s]]
+    let words_for = show_term t
+    if tbl_has seen words_for then fail ("two stones go by the name " ^ words_for)
+    tbl_set seen words_for ()
+    r.stone_terms.[s] <- t
+    for side = 0 to 3 do r.spots.[4 * s + side] <- applied into [t, side_terms.[side]]
+
+-- how the element at b is wired, by the plan
+wiring_at : Reader -> Int -> Term
+wiring_at (r : Reader) b =
+  let (name, text, outs) = element_kinds.[r.kind_of.[b]]
+  let goal i = match find (\p -> str_len p == 4 && str_at p 3 == str_at outs i) (wires_in text) with
+    | Some p -> spot_at r r.lead.[port_at b p 0]
+    | None -> fail name
+  applied (con name) (the_wires :: r.stone_terms.[b] :: (if has_two text then [r.stone_terms.[b + 1]] else []) ++ map goal (range 0 (str_len outs - 1)))
+
+-- many statements as one, put together as a tree, so that each is found in a few steps
+all_of : Array Term -> Int -> Int -> Term
+all_of ts a b = if a == b then ts.[a]
+  else
+    let m = (a + b) / 2
+    both (all_of ts a m) (all_of ts (m + 1) b)
+
+each_of : Thm -> Int -> Int -> (Int -> Thm -> Unit) -> Unit
+each_of th a b f = if a == b then f a th
+  else
+    let m = (a + b) / 2
+    each_of (conj_left th) a m f
+    each_of (conj_right th) (m + 1) b f
+
+-- A statement about w, z and o gets a name; given that it holds, so does each of its parts.
+give_all : String -> List (Term, Thm -> Unit) -> Thm
+give_all name parts =
+  let ts = array_of tru (map fst parts)
+  let fs = array_of (\th -> ()) (map snd parts)
+  let closed = foldr (\v t -> match v with
+    | Named x ty -> close_over x ty t
+    | _ -> t) [the_wires, the_sizes, the_exits] (all_of ts 0 (len ts - 1))
+  let def = equation_of (name_for name closed) 3
+  each_of (eq_mp def (assume (left_of def))) 0 (len ts - 1) (\i th -> fs.[i] th)
+  def
+
+-- for all numbers l
+for_every_level : (Term -> Term) -> Term
+for_every_level f =
+  let l = Named "l" num_ty
+  App (Const "∀" (fun_ty (fun_ty num_ty bool_ty) bool_ty)) (close_over "l" num_ty (f l))
+
+given_wires : Reader -> Unit
+given_wires (r : Reader) =
+  let parts = ref []
+  let say t f = parts := (t, f) :: !parts
+  let size b n f = say (eq_term (App the_sizes b) (num n)) f
+  for b = 0 to len r.kind_of - 1 do
+    if r.base_of.[b] == b then say (wiring_at r b) (\th -> r.wired.[b] <- th)
+    if r.base_of.[b] == b && (r.kind_of.[b] == cell_kind || r.kind_of.[b] == pair_kind) then match r.called.[b] with
+      | App (Const "Kept" _) bit -> size bit (if r.kind_of.[b] == cell_kind then 1 else 2) (\th -> r.sized.[b] <- by_ready (if r.kind_of.[b] == cell_kind then r_single else r_double) [] [th])
+      | _ -> ()
+  for i = 0 to len r.chains - 1 do
+    let c = r.chains.[i]
+    size c.kept c.stones_of (\th ->
+      r.chain_laws.[i] <- [th]
+      let there = array c.stones_of truth
+      for k = c.stones_of - 1 downto 0 do there.[k] <- if k == c.stones_of - 1 then by_ready r_there_last [] [th] else by_ready r_there_down [] [there.[k + 1]]
+      r.theres.[i] <- there)
+  ignore (give_all "henge" (rev !parts))
+
+-- What is asked of the memory outside: that its lanes turn its forks and its words are read
+-- as in any memory made of stones. (The registers are one: see below.)
+given_beyond : Reader -> Unit
+given_beyond (r : Reader) =
+  let h = r.henge_read
+  let rm = con "rM"
+  let nowhere_yet = path_term []
+  let lane (e, back, j) = (for_every_level (\l -> applied (con "does") [the_wires, the_sizes, l, spot_at r e, spot_at r back, applied (con "lane") [num j, rm, nowhere_yet]]),
+    \th -> r.lanes_beyond <- (e, back, th) :: r.lanes_beyond)
+  let back0 = h.works.ray_to.[0 - 1 - h.word_back0]
+  let back1 = h.works.ray_to.[0 - 1 - h.word_back1]
+  let word = (for_every_level (\l -> applied (con "passes") [the_wires, the_sizes, l, spot_at r h.word_out0, spot_at r h.word_out1, spot_at r back0, spot_at r back1, applied (con "reads") [num memory_bits, rm, nowhere_yet]]),
+    \th -> r.word_beyond <- [(back0, back1, th)])
+  ignore (give_all "beyond" (word :: map lane (lanes_of r)))
+
+-- ---------------------------------------------------------------- what is left alone
+
+-- is it plain that two bits are different?
+apart_conv : Conv
+apart_conv = simplify (laws free_laws)
+
+different : Term -> Term -> Thm
+different a b =
+  let t = negation (eq_term a b)
+  match apart_conv t with
+    | Some th when same_term (right_of th) tru -> from_true th
+    | _ -> fail (str_concat [show_term a, " may be ", show_term b])
+
+alone_laws : List Thm
+alone_laws = [wheel_leaves, draw_leaves, lane_spares]
+
+-- That f does not change bit b, by what f is made of.
+leaves_alone : Reader -> Term -> Term -> Thm
+leaves_alone (r : Reader) f b = match in_words f with
+  | ("still", _) -> by_ready r_leaves_still [("b", b)] []
+  | ("flip", [c]) -> by_ready r_leaves_flip [] [different c b]
+  | ("∘", [g, f]) -> by_ready r_leaves_then [] [leaves_alone r f b, leaves_alone r g b]
+  | ("either", [c, f, g]) -> by_ready r_leaves_either [("c", c)] [leaves_alone r f b, leaves_alone r g b]
+  | ("copy", [a, c]) ->
+    -- as what it stands for
+    let e = form_of copy_is [("a", a), ("b", c)]
+    put_first e (leaves_alone r (left_of e) b)
+  | ("iter", [k, f]) -> by_ready r_leaves_iter [("k", k)] [leaves_alone r f b]
+  | (c, []) when c != "" ->
+    let key = str_concat [c, " leaves ", show_term b]
+    (match tbl_get r.left_alone key with
+      | Some th -> th
+      | None -> (match find (\(x : Feat) -> str_eq x.found_name c) r.found with
+        | None -> fail (key ^ "?")
+        | Some x ->
+          let th = put_first (sym x.found_means) (leaves_alone r (right_of x.found_means) b)
+          tbl_set r.left_alone key th
+          th))
+  | _ ->
+    let t = applied (con "leaves") [f, b]
+    (match simplify (laws (alone_laws ++ free_laws)) t with
+      | Some th when same_term (right_of th) tru -> from_true th
+      | _ -> fail ("not plain: " ^ show_term t))
+
+-- from x = y and G x b, G y b
+put_first : Thm -> Thm -> Thm
+put_first e th = match said th with
+  | App (App g _) b -> eq_mp (ap_thm (ap_term g e) b) th
+  | _ -> fail "put_first"
+
+-- ---------------------------------------------------------------- following the light
+
+wzl l = [("w", the_wires), ("z", the_sizes), ("l", num l)]
+
+-- the function in  does w z l p q f
+done_in : Thm -> Term
+done_in th = match said th with
+  | App _ f -> f
+  | _ -> fail "done_in"
+
+-- the same at a higher level
+raised : Thm -> Int -> Int -> Thm
+raised th from to_ = if from > to_ then fail "a level too low" else if from == to_ then th else raised (by_ready r_above [] [th]) (from + 1) to_
+
+-- the asking of a bit at b, and the meeting at m
+asks_at : Reader -> Int -> Thm
+asks_at (r : Reader) b =
+  let t = r.theres.[r.chain_of.[b]]
+  by_ready r_asks [] [r.wired.[b], t.[r.numbered.[b]], t.[r.numbered.[b] + 1]]
+
+meets_at : Reader -> Int -> Thm
+meets_at (r : Reader) m =
+  let t = r.theres.[r.chain_of.[m]]
+  by_ready r_meets [] [r.wired.[m], t.[r.numbered.[m]], t.[r.numbered.[m] + 1]]
+
+-- Through all the copies of a bit, beginning with the last. (What is kept of a chain is first
+-- the number of its stones and then, when it has been gone through, what that does.)
+flip_chain : Reader -> Int -> Int -> Thm
+flip_chain (r : Reader) i l =
+  let c = r.chains.[i]
+  let there = r.theres.[i]
+  let law = match r.chain_laws.[i] with
+    | [size] ->
+      let done = by_ready r_chain_done [("w", the_wires), ("q", spot_at r r.lead.[c.chain_out])] [size]
+      let go links = match links with
+        | [] -> done
+        | s :: rest ->
+          let more = go rest
+          let k = r.numbered.[s]
+          if r.kind_of.[s] == turn_kind then by_ready r_turn [] [r.wired.[s], there.[k], more]
+          else by_ready (if r.kind_of.[s] == ask_kind then r_ask else r_meet) [] [r.wired.[s], there.[k], there.[k + 1], more]
+      let all = go c.links
+      r.chain_laws.[i] <- [size, all]
+      all
+    | _ :: all :: _ -> all
+    | [] -> fail "a chain without a size"
+  let th = by_ready r_flip [("l", num l)] [law]
+  match c.kept with
+    | App (App (Const "Fork" _) m) p -> put_last th (form_of lane_zero [("r", m), ("p", p)])
+    | _ -> th
+
+-- What light does from port p on, up to the next place where one can say something about it:
+-- the theorem, and that place.
+step_on : Reader -> Int -> Int -> (Thm, Int)
+step_on (r : Reader) p l =
+  if p < 0 then (match find (\(e, _, _) -> e == p) r.lanes_beyond with
+    | Some (_, back, th) -> (spec (num l) th, back)
+    | None -> fail "light is gone")
+  else
+    let s = p >> 2
+    let b = r.base_of.[s]
+    let k = r.kind_of.[b]
+    if k == gate_kind then
+      let g = r.gate_level.[b]
+      let th = by_ready (if p == way_of r b 'a' then r_first else r_second) [] [r.wired.[b], inside_gate r b]
+      (raised th (g + 1) l, afterwards r p)
+    else if k == ask_kind && p == way_of r b 'i' then (match itbl_get r.wheels b with
+      | Some (c, t) -> turn_wheel r c t b l
+      | None -> asked_at r b l)
+    else if k <= meet_kind then
+      let i = r.chain_of.[b]
+      if p != r.chains.[i].chain_in then fail ("light comes into the middle of a chain, at stone " ^ str_int s)
+      (flip_chain r i l, r.lead.[r.chains.[i].chain_out])
+    else match itbl_get r.loops s with
+      | Some (o : Loop) when p == way_of r s 'q' -> (raised (go_round r o) (o.loop_level + 1) l, afterwards r p)
+      | _ -> fail ("light in the middle of a row, at stone " ^ str_int s)
+
+-- what the part behind a gate does
+inside_gate : Reader -> Int -> Thm
+inside_gate (r : Reader) b = match itbl_get r.insides b with
+  | Some th -> th
+  | None ->
+    let th = walk_from r r.lead.[way_of r b 'q'] (way_of r b 'r') r.gate_level.[b]
+    itbl_set r.insides b th
+    th
+
+-- Follow light from p until it comes to `stop`, through whatever parts have a name.
+walk_from : Reader -> Int -> Int -> Int -> Thm
+walk_from (r : Reader) p stop l =
+  if p == stop then by_ready r_still (("p", spot_at r p) :: wzl l) []
+  else
+    let here = match itbl_get r.sections p with
+      | Some l -> filter (\(s : Section) -> not (mem_str s.section_name r.in_progress)) l
+      | None -> []
+    let (th, q) = match outermost r p stop here with
+      | Some (s : Section) -> (section_done r s l, s.follows)
+      | None -> step_on r p l
+    if q == stop then th else by_ready r_then [] [th, walk_from r q stop l]
+
+-- of several parts that begin at the same place, the one that ends last, but not after `stop`
+outermost : Reader -> Int -> Int -> List Section -> Maybe Section
+outermost (r : Reader) p stop here = if here == [] then None
+  else
+    let steps_to e =
+      let go q k =
+        in_a_maze k
+        if q == e then k else go (afterwards r q) (k + 1)
+      go (afterwards r p) 1
+    let ends (s : Section) =
+      let go q k =
+        in_a_maze k
+        q == s.follows || (q != stop && go (afterwards r q) (k + 1))
+      go (afterwards r p) 1
+    fold (\best (s : Section) -> match best with
+      | None -> Some s
+      | Some (b : Section) -> if steps_to s.follows > steps_to b.follows then Some s else best) None (filter ends here)
+
+in_quotes s = str_concat ["“", s, "”"]
+
+found_already : Reader -> String -> Maybe Feat
+found_already (r : Reader) name = find (\(x : Feat) -> str_eq x.found_name (in_quotes name)) r.found
+
+-- A part with a name: what it does gets that name, and is kept. It is read only once.
+section_done : Reader -> Section -> Int -> Thm
+section_done (r : Reader) (s : Section) l = match found_already r s.section_name with
+  | Some x -> raised x.found_does x.found_level l
+  | None ->
+    let mine = level_between r s.comes_in s.follows
+    let save = r.in_progress
+    r.in_progress <- s.section_name :: save
+    let th = walk_from r s.comes_in s.follows mine
+    r.in_progress <- save
+    let name = in_quotes s.section_name
+    let def = name_for name (done_in th)
+    let named = put_last th (sym def)
+    r.found <- { found_name = name, found_level = mine, found_does = named, found_means = def } :: r.found
+    raised named mine l
+
+-- a bit is asked at b
+asked_at : Reader -> Int -> Int -> (Thm, Int)
+asked_at (r : Reader) b l =
+  let m = meeting_of r b
+  let no = walk_from r r.lead.[way_of r b 'a'] (way_of r m 'a') l
+  let yes = walk_from r r.lead.[way_of r b 'b'] (way_of r m 'b') l
+  let bit = r.chains.[r.chain_of.[b]].kept
+  let th = match bit with
+    | App (App (Const "Fork" _) _) p -> by_ready r_lane [] [longer p fls, longer p tru, asks_at r b, meets_at r m, no, yes]
+    | _ ->
+      let th = by_ready r_if [] [asks_at r b, meets_at r m, no, yes, leaves_alone r (done_in no) bit, leaves_alone r (done_in yes) bit]
+      match (in_words (done_in yes), in_words (done_in no)) with
+        | (("flip", [c]), ("still", _)) -> put_last th (form_of copy_is [("a", bit), ("b", c)])
+        | _ -> th
+  (th, r.lead.[way_of r m 'o'])
+
+-- p ++ [x], worked out
+longer : Term -> Term -> Thm
+longer p x =
+  let path = list_ty bool_ty
+  let t = applied (Const (now_called "append") (fun_ty path (fun_ty path path))) [p, applied (Const "::" (fun_ty bool_ty (fun_ty path path))) [x, Const "[]" path]]
+  match simplify (laws append_defs) t with
+    | Some th -> th
+    | None -> refl t
+
+-- a necklace and what is done between its stones
+go_round : Reader -> Loop -> Thm
+go_round (r : Reader) (o : Loop) =
+  let k = len o.beads
+  let final = o.beads.[k - 1]
+  let a = r.lead.[way_of r final 'a']
+  let strand i = if i == k then by_ready r_strand_end [("w", the_wires), ("l", num o.loop_level), ("i", num (o.loop_number + k)), ("a", spot_at r a), ("b", spot_at r r.lead.[way_of r final 'b'])] []
+    else by_ready r_strand_more [] [r.wired.[o.beads.[i]], strand (i + 1)]
+  by_ready r_round [] [strand 0, walk_from r a (way_of r o.beads.[0] 'p') o.loop_level]
+
+-- ---------------------------------------------------------------- rails
+
+-- The rails of a cell: the two ways in and the two ways out, without a bit and with one. A
+-- cell of two stones has the worker's and the sky's.
+rails_of : Reader -> Bool -> Int -> (Int, Int, Int, Int)
+rails_of (r : Reader) sky s =
+  let way = way_of r s
+  if sky && r.kind_of.[s] != cell_kind then (way 'r', way 's', way 'c', way 'd') else (way 'p', way 'q', way 'a', way 'b')
+
+-- what a cell does to what comes by its rails
+cell_alone : Reader -> Bool -> Int -> Int -> Thm
+cell_alone (r : Reader) sky s l = by_ready (if r.kind_of.[s] == cell_kind then r_cell else if sky then r_pair_sky else r_pair) [("l", num l)] [r.wired.[s], r.sized.[s]]
+
+-- Light on rails comes to p0 or p1. Through one cell: the theorem, and where the rails are.
+through_cell : Reader -> Bool -> Int -> Int -> Maybe Term -> Int -> Int -> (Thm, Int, Int)
+through_cell (r : Reader) sky s l tap p0 p1 =
+  let th = cell_alone r sky s l
+  let (in0, in1, out0, out1) = rails_of r sky s
+  let q0 = r.lead.[out0]
+  let q1 = r.lead.[out1]
+  if p0 != in0 then fail ("the rail without a bit misses stone " ^ str_int s)
+  match tap with
+    | None ->
+      if p1 != in1 then fail ("the rail with a bit misses stone " ^ str_int s)
+      (th, q0, q1)
+    | Some t ->
+      let (t1, e) = step_on r p1 l
+      if e != in1 then fail ("a copy stands elsewhere, at stone " ^ str_int s)
+      let (t2, q2) = step_on r q1 l
+      (by_ready r_tap [] [th, t1, t2, different t (bit_in r s)], q0, q2)
+
+bit_in (r : Reader) s = match r.called.[s] with
+  | App _ b -> b
+  | _ -> fail "a cell without a bit"
+
+-- what stands beside a place of a circle: its copy, or else it is the place itself
+tap_at : Circle -> Term -> Int -> Maybe Term
+tap_at (c : Circle) name place = if same c.taps.[place] c.hand then None else Some (applied (con "Tap") [name, num place])
+
+what_is_beside : Term -> Int -> Thm
+what_is_beside name place = match simplify (laws (beside_def :: tapped_defs ++ less_laws ++ [zero_less, suc_less_suc] ++ free_laws)) (applied (con "beside") [name, num place]) with
+  | Some e -> e
+  | None -> fail "beside"
+
+-- all the cells of a circle, from the top
+through_hoop : Reader -> Bool -> Circle -> Term -> Int -> Int -> Int -> Int -> (Thm, Int, Int)
+through_hoop (r : Reader) sky (c : Circle) name l i p0 p1 =
+  let k = len c.cells
+  if i == k then (by_ready r_hoop_end ([("c", name), ("p0", spot_at r p0), ("p1", spot_at r p1)] ++ wzl l) [], p0, p1)
+  else
+    let place = k - i
+    let (th, q0, q1) = through_cell r sky c.cells.[i] l (tap_at c name place) p0 p1
+    let same_place = what_is_beside name place
+    let (more, e0, e1) = through_hoop r sky c name l (i + 1) q0 q1
+    let there = match said th with
+      | App passes (App snap _) -> eq_mp (ap_term passes (ap_term snap (sym same_place))) th
+      | _ -> fail "through_hoop"
+    (by_ready r_hoop_on [] [there, more], e0, e1)
+
+-- the cells of a word, from bit i - 1 down, that begin at stone s
+through_word : Reader -> Term -> Int -> Int -> Int -> Int -> Int -> (Thm, Int, Int)
+through_word (r : Reader) path l i s p0 p1 =
+  if i == 0 then (by_ready r_column_end ([("r", con "rR"), ("a", path), ("p0", spot_at r p0), ("p1", spot_at r p1)] ++ wzl l) [], p0, p1)
+  else
+    let (th, q0, q1) = through_cell r False s l None p0 p1
+    let (more, e0, e1) = through_word r path l (i - 1) (q0 >> 2) q0 q1
+    (by_ready r_column_on [] [th, more], e0, e1)
+
+-- the part of the registers that lies behind a path: `deep` more forks, and then words
+through_tree : Reader -> Int -> Int -> Term -> Int -> Int -> (Thm, Int, Int)
+through_tree (r : Reader) l deep path p0 p1 =
+  if deep == 0 then
+    let (th, q0, q1) = through_word r path l 32 (p0 >> 2) p0 p1
+    (put_last th (form_of reads_zero [("r", con "rR"), ("p", path)]), q0, q1)
+  else
+    let a0 = p0 >> 2
+    let a1 = p1 >> 2
+    let e0 = longer path fls
+    let e1 = longer path tru
+    let (no, m, n) = through_tree r l (deep - 1) (right_of e0) r.lead.[way_of r a0 'a'] r.lead.[way_of r a1 'a']
+    let (yes, m2, n2) = through_tree r l (deep - 1) (right_of e1) r.lead.[way_of r a0 'b'] r.lead.[way_of r a1 'b']
+    if m >> 2 != m2 >> 2 || n >> 2 != n2 >> 2 then fail "the ways do not meet"
+    (by_ready r_fork [] [e0, e1, asks_at r a0, asks_at r a1, no, yes, meets_at r (m >> 2), meets_at r (n >> 2)], r.lead.[way_of r (m >> 2) 'o'], r.lead.[way_of r (n >> 2) 'o'])
+
+-- a circle turns by one place, or a word of a memory turns against its hand
+turn_wheel : Reader -> Circle -> Term -> Int -> Int -> (Thm, Int)
+turn_wheel (r : Reader) (c : Circle) name b l =
+  let (lift, p1) = step_on r r.lead.[way_of r b 'b'] l
+  let p0 = r.lead.[way_of r b 'a']
+  let word = len c.cells == 0
+  let outside = p0 == r.henge_read.word_out0
+  let (rails, q0, q1) = if not word then through_hoop r False c name l 0 p0 p1
+    else if outside then (match r.word_beyond with
+      | [(b0, b1, th)] -> (spec (num l) th, b0, b1)
+      | _ -> fail "nothing is known of the memory outside")
+    else through_tree r l 4 (path_term []) p0 p1
+  let m = q0 >> 2
+  let (set_down, e) = step_on r q1 l
+  if e != way_of r m 'b' then fail "the hand does not get back what it gave"
+  let free_hand = form_of (if word then hand_spared_by_word else hand_spared) ([("c", name), ("r", name), ("i", num 31), ("p", path_term [])] ++ [("k", num (if outside then memory_bits else 4))])
+  let th = by_ready r_rolls [] [asks_at r b, lift, rails, set_down, meets_at r m, free_hand]
+  let e = if word then form_of draw_is [("r", name), ("k", num (if outside then memory_bits else 4))] else form_of wheel_is [("c", name)]
+  (put_last th e, r.lead.[way_of r m 'o'])
+
+-- ---------------------------------------------------------------- the whole
+
+-- read all parts of the henge that have a name
+read_henge : Henge -> Reader
+read_henge (h : Henge) =
+  let r = read_plan h
+  name_quiet r
+  name_places r
+  given_wires r
+  given_beyond r
+  r
+
+-- read a part, if it has not been read
+read_section : Reader -> String -> Feat
+read_section (r : Reader) name =
+  let all = ref []
+  itbl_iter (\_ l -> all := l ++ !all) r.sections
+  match find (\(s : Section) -> str_eq s.section_name name) !all with
+    | None -> fail ("there is no part called " ^ name)
+    | Some s ->
+      ignore (section_done r s (level_between r s.comes_in s.follows))
+      match found_already r name with
+        | Some x -> x
+        | None -> fail name
+
+-- The henge that stands on this plain, read. This takes much room, so it is put away when the
+-- proofs are done (see Henge), and made again when somebody asks for it.
+reading : Unit -> Reader
+reading () = match !the_reader with
+  | Some r -> r
+  | None ->
+    let r = read_henge the_plan
+    the_reader := Some r
+    r
+
+the_reader : Ref (Maybe Reader)
+the_reader = ref None
+
+-- what a part is made of, as the stones say
+means : String -> Thm
+means name = (read_section (reading ()) name).found_means

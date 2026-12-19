@@ -1,0 +1,378 @@
+-- Small: programs for light, laid with a handful of stones.
+--
+-- The great circle is made from a program for light of some two hundred lines (see Mechanism).
+-- Here are programs of one line, and they go the same way: Circuits makes elements of them, the
+-- surveyor gives each its place and lays the roads, and then light goes through.
+
+-- ---------------------------------------------------------------- from a program to stones
+
+-- A program: what is to be done, given its bits. Every photon does all of it.
+alias Program = List Bit -> List Act
+
+-- the net of a program, its bits by these names, and the code of its way in
+small_net : List String -> Program -> (Works, List Bit, Int)
+small_net names program =
+  let n = new_net the_kit
+  own n "road"
+  let bits = map (new_bit n) names
+  let way_in = new_ray n "in"
+  let last = lay_acts n way_in (program bits)
+  if last == nowhere then fail "Light does not come out of this again."
+  join_ends n last (new_exit n "out")
+  (finish n, bits, way_in)
+
+-- What Days and Stones want to know of a henge. This one has no registers, no memory beyond the
+-- edge and no dawn; a day is one photon.
+as_henge : Works -> Int -> Bit -> Henge
+as_henge w ray hand =
+  let none = array 1 unset
+  let c = { circle_name = "", hand = hand, cells = words 0, faces = 1, taps = array 1 hand, turn = hand.turn_all }
+  { works = w, p_circle = c, i_circle = c, a_circle = c, b_circle = c, x_circle = c, carry = hand, busy = hand, heel = ray, sky = nowhere, lane_out = none, lane_back = none, word_out0 = unset, word_out1 = unset, word_back0 = unset, word_back1 = unset, reg_leaves = words 16, dawn = [] }
+
+-- ---------------------------------------------------------------- what it does
+
+-- One photon goes through, unseen. False if it does not come out where it should.
+go_through : Works -> Int -> Bool
+go_through (w : Works) ray =
+  let go x n = if x < 0 then x == 0 - 2
+    else if n == 0 then False
+    else
+      let s = x >> 2
+      let b = w.lean.[s]
+      w.lean.[s] <- 1 - b
+      go w.leads.[way_out x b] (n - 1)
+  go w.ray_to.[0 - 1 - ray] 200000
+
+stones_of : Bit -> List Int
+stones_of (b : Bit) = concat_map (\(way, _, k) -> range (way >> 2) ((way >> 2) + k - 1)) b.copies
+
+-- the bits as one number, the first the lowest
+bits_now : Works -> List Bit -> Int
+bits_now w bits = foldr (\b v -> 2 * v + bit_value w b) bits 0
+
+set_bits : Works -> List Bit -> Int -> Unit
+set_bits w bits v = iteri (\i b -> set_bit w b ((v >>> i) .&. 1)) bits
+
+-- For all the bits may be, what one photon makes of them. Fails if light is lost anywhere, or
+-- leaves something behind in a stone that is not a bit.
+what_it_does : Works -> List Bit -> Int -> List (Int, Int)
+what_it_does (w : Works) bits ray =
+  let lean = w.lean
+  let is_bit = words (len lean)
+  iter (\b -> iter (\s -> is_bit.[s] <- 1) (stones_of b)) bits
+  let told v = join ", " (mapi (\i (b : Bit) -> str_concat [b.bit_name, " = ", str_int ((v >>> i) .&. 1)]) bits)
+  let one v =
+    set_bits w bits v
+    let out = go_through w ray
+    let in_order = every (\b -> every (\s -> lean.[s] == bit_value w b) (stones_of b)) bits
+    let quiet = every (\s -> is_bit.[s] == 1 || lean.[s] == 0) (range 0 (len lean - 1))
+    if not (out && in_order && quiet) then fail (str_concat ["With ", told v, " light loses its way. (A bit that is asked has to be the same again where the two ways meet.)"])
+    (v, bits_now w bits)
+  let all = map one (range 0 ((1 << length bits) - 1))
+  set_bits w bits 0
+  all
+
+-- ---------------------------------------------------------------- laying it
+
+-- Every element gets its place, so many side by side, as far from the next as told and from the
+-- edge, and the roads are laid. Returns the ground and the corners of the part that is used. The
+-- grid is still open afterwards.
+survey_rows : Works -> Int -> Int -> Int -> Int -> (Ground, (Int, Int, Int, Int))
+survey_rows (w : Works) across apart down edge =
+  let g = blank_ground w 6000
+  chance_state := 1
+  let (free, tile_of, link_from, links) = tiles_and_links w (\s -> True)
+  let nt = length free
+  let rows = (nt + across - 1) / across
+  let sites = range 0 (across * rows - 1)
+  let left = middle - across * apart / 2
+  let m = { tiles = array_of 0 free, at_site = words nt, site_x = array_of 0 (map (\i -> left + apart / 2 + i % across * apart) sites), site_y = array_of 0 (map (\i -> edge + i / across * down) sites), holder = array (across * rows) (0 - 1), link_from = link_from, links = links, tile_of = tile_of }
+  for i = 0 to nt - 1 do put_tile m g i i
+  anneal m g 500 200
+  for pass = 1 to 2 do settle_turns g w tile_of m
+  choose_doorsteps g w
+  let (x0, y0, x1, y1) = (left - 6, 0, left + across * apart + 6, 2 * edge + (rows - 1) * down)
+  -- Light comes from the right and leaves to the left: if there is only one way, near the stone it
+  -- is for; otherwise the ways are spread over the height in the order of those stones.
+  let spread x items put =
+    let k = length items
+    iteri (\i (y, what) ->
+      let row = if k == 1 then clamp 3 (y1 - 3) y else (2 * i + 1) * y1 / (2 * k)
+      put what ((row * side_of_ground + x) << 2)) (sort (\(a, _) (b, _) -> a - b) items)
+  let height_of_port p = g.py_of.[max 0 (p >> 2)]
+  let rays = filter (\k -> w.ray_to.[k] != nowhere) (range 1 (len w.ray_to - 1))
+  spread x1 (map (\k -> (height_of_port w.ray_to.[k], k)) rays) (\k at -> g.ray_spot.[k] <- at)
+  let left_by p to_ = if to_ < nowhere then Some (height_of_port p, 0 - 1 - to_) else None
+  spread x0 (filter_map (\p -> left_by p w.leads.[p]) (range 0 (len w.leads - 1)) ++ filter_map (\k -> left_by 0 w.ray_to.[k]) rays) (\e at -> g.exit_spot.[e] <- at)
+  open_rows (y1 + 2)
+  lay_wires_within (x0, y0, x1, y1) 60000 g w (\s -> ())
+  (g, (x0, y0, x1, y1))
+
+-- the first of these measures with which it can be done
+lay_within : List (Int, Int, Int) -> Works -> Int -> (Ground, (Int, Int, Int, Int))
+lay_within tries w across = match tries with
+  | [] -> fail "The roads of this cannot be laid on so small a ground."
+  | (apart, down, edge) :: more -> (match try_to (\() -> survey_rows w across apart down edge) with
+    | Got r -> r
+    | Got_not _ -> lay_within more w across)
+
+-- closely if that can be, otherwise with more room; nearly twice as wide as it is high
+lay_small : Works -> (Ground, (Int, Int, Int, Int))
+lay_small (w : Works) = lay_within [(18, 16, 15), (22, 18, 15), (28, 22, 15), (36, 28, 15)] w (clamp 2 10 ((isqrt (6 * w.net.elements.count) + 1) / 2))
+
+-- one element by itself
+lay_alone : Works -> (Ground, (Int, Int, Int, Int))
+lay_alone w = lay_within [(18, 0, 13), (24, 0, 15), (32, 0, 18)] w 1
+
+-- ---------------------------------------------------------------- one of them
+
+type Small = {
+  mut sm_show : Maybe Show,
+  mut sm_bits : List Bit,
+  mut sm_area : (Int, Int, Int, Int),
+  mut sm_does : List (Int, Int),
+  mut sm_wrong : String,
+  -- how many photons are still to be sent in; -1: again and again
+  mut sm_send : Int,
+  -- the law or the elements have become others since it was laid
+  mut sm_stale : Bool,
+  sm_number : Int
+}
+
+small_ones : Ref (List Small)
+small_ones = ref []
+
+new_small : Unit -> Small
+new_small () =
+  let t = { sm_show = None, sm_bits = [], sm_area = (0, 0, 1, 1), sm_does = [], sm_wrong = "", sm_send = 0, sm_stale = False, sm_number = length !small_ones }
+  small_ones := !small_ones ++ [t]
+  t
+
+-- All of them have to be laid again; that is done when somebody looks at them.
+small_ones_again : Unit -> Unit
+small_ones_again () = iter (\(t : Small) -> t.sm_stale <- True) !small_ones
+
+-- the names between the first brackets of a program
+names_in : String -> List String
+names_in s =
+  let a = str_index s '[' 0
+  let b = str_index s ']' a
+  let go i = if i >= b then []
+    else if is_ident (str_at s i) then
+      let stop j = if j < b && is_ident (str_at s j) then stop (j + 1) else j
+      str_sub s i (stop i - i) :: go (stop i)
+    else go (i + 1)
+  go a
+
+-- Make a small henge of a program; fails with the reason if there is something wrong with it.
+lay_program : Small -> String -> Unit
+lay_program (t : Small) text = match ask_for text with
+  | Refused m -> fail m
+  | Reply ty v ->
+    if not (str_eq (show_ty ty) "List Bit -> List Act") then fail (str_concat ["A program is something like  \\[a] -> [Flip a],  but this is of type  ", show_ty ty])
+    let names = names_in text
+    if names == [] || length names > 6 then fail "Give it one to six bits, by their names in brackets."
+    let (w, bits, ray) = small_net names (cast v)
+    if w.net.elements.count > 70 then fail "That is more than this small ground can hold."
+    let does = what_it_does w bits ray
+    let (g, (x0, _, x1, _)) = lay_small w
+    let s = new_show (new_sky_with (as_henge w ray (head bits)) (words_outside (words 1)) 4096) g
+    close_ground ()
+    -- rows in which there is nothing are not shown
+    let highest = fold (\m a -> min m (a .&. 0xffff)) 9999 (array_list s.box_low)
+    let lowest = fold (\m a -> max m (a .&. 0xffff)) 0 (array_list s.box_high)
+    s.errand <- Some { finished = \() -> True, outcome = \() -> "" }
+    s.pace <- 8 << 16
+    s.link <- str_concat ["small:", str_int t.sm_number, "."]
+    t.sm_show <- Some s
+    t.sm_bits <- bits
+    t.sm_area <- (x0, max 0 (highest - 4), x1, lowest + 4)
+    t.sm_does <- does
+    t.sm_send <- 0
+
+-- ---------------------------------------------------------------- painting
+
+-- Paint as if another plain were here: its point from_x, from_y lies at x, y, and all of it is k
+-- times as large (with 16 fractional bits).
+in_another : Int -> Int -> Int -> Int -> Int -> (Unit -> a) -> Unit
+in_another x y from_x from_y k f =
+  let (vx, vy, z) = (view.vx, view.vy, view.zoom)
+  let left = sx x
+  let top = sy y
+  let zoom = max 1 (mulq z k)
+  let back () =
+    view.vx <- vx
+    view.vy <- vy
+    view.zoom <- z
+  view.zoom <- zoom
+  view.vx <- from_x - ratio left zoom
+  view.vy <- from_y - ratio top zoom
+  (try ignore (f ()) with
+    | e ->
+      back ()
+      raise e)
+  back ()
+
+-- how high a small henge is that is so wide
+high_for : Small -> Int -> Int
+high_for (t : Small) wide =
+  let (x0, y0, x1, y1) = t.sm_area
+  wide / (x1 - x0) * (y1 - y0)
+
+paint_small : Small -> Show -> Int -> Int -> Int -> Unit
+paint_small (t : Small) (s : Show) x y wide =
+  let g = s.plan
+  let name_at (b : Bit) (way, _, _) =
+    let nx = on_plain g.px_of.[way >> 2] - 3 * cell_size
+    let ny = on_plain g.py_of.[way >> 2] - cell_size
+    let size = 2 * cell_size
+    box (nx - cell_size / 4) (ny - size * 3 / 4) (nx + text_width b.bit_name size + cell_size / 4) (ny + cell_size / 4) turf 220
+    write_part b.bit_name 0 (str_len b.bit_name) nx ny size 110 gold 256
+  paint_ground s t.sm_area x y wide (\() -> iter (\b -> iter (name_at b) (b : Bit).copies) t.sm_bits)
+
+-- A part of a ground, so wide on the plain, with stones, roads and light; and whatever else there is
+-- to be painted on it.
+paint_ground : Show -> (Int, Int, Int, Int) -> Int -> Int -> Int -> (Unit -> a) -> Unit
+paint_ground (s : Show) (x0, y0, x1, y1) x y wide more =
+  let high = wide / (x1 - x0) * (y1 - y0)
+  rounded x y (x + wide) (y + high) (u 6) turf 256
+  clipped (sx x >> 8) (sy y >> 8) (sx (x + wide) >> 8) (sy (y + high) >> 8) (\() ->
+    in_another x y (on_plain x0) (on_plain y0) (ratio wide ((x1 - x0) * cell_size)) (\() ->
+      paint_works s
+      ignore (more ())))
+
+-- light goes on for a frame, and the next photon is sent in when the last is gone
+run_small : Small -> Show -> Unit
+run_small (t : Small) (s : Show) =
+  let ms = now ()
+  if not !stillness then
+    if s.on_wire < 0 && not s.backwards && t.sm_send != 0 then
+      if t.sm_send > 0 then t.sm_send <- t.sm_send - 1
+      begin_day s
+    if s.on_wire >= 0 && s.going then
+      light_works s (cells_due s (clamp 0 50 (ms - s.last_ms)))
+      keep_moving 100
+  s.last_ms <- ms
+
+-- what can be done with it, what its bits are, and what it does with them
+paint_small_board : Small -> Show -> Int -> Int -> Int -> Unit
+paint_small_board (t : Small) (s : Show) x y wide =
+  let sky = s.sky_of
+  let w = s.plan.works_of
+  let mut at = x
+  let press name f =
+    if button name at y then f ()
+    at <- at + text_width name (u 13) + u 22
+  let onward () =
+    if s.backwards then turn_round s
+    s.going <- True
+    s.remark <- ""
+  press "send light in" (\() ->
+    -- (if light waits at the entrance, that is the one)
+    let waits = s.on_wire >= 0 && not s.going
+    if not waits && t.sm_send >= 0 then t.sm_send <- t.sm_send + 1
+    onward ())
+  press (if t.sm_send < 0 then "stop" else "again and again") (\() ->
+    t.sm_send <- if t.sm_send < 0 then 0 else 0 - 1
+    onward ())
+  if way_home >= 0 then press (if s.backwards then "let it go on" else "send it back") (\() ->
+    t.sm_send <- 0
+    if s.on_wire >= 0 || sky.sent > 0 then turn_round s)
+  let name = "pace " ^ s.link
+  s.pace <- (4 << 16) + slider name (at + u 12) (y + u 11) (u 120) (ratio (s.pace - (4 << 16)) (16 << 16)) * 16
+  write (str_concat [with_commas (cells_a_second s), " cells a second"]) (at + u 146) (y + u 16) (u 12) 100 faint
+  -- the bits; while no light is inside they can be turned by hand
+  let free = s.on_wire < 0
+  let k = length t.sm_bits
+  iteri (\i (b : Bit) ->
+    let bx = x + u (8 + i * 42)
+    let one = bit_value w b == 1
+    let here = free && over (bx - u 8) (y + u 30) (bx + u 30) (y + u 84)
+    if here then rounded (bx - u 8) (y + u 30) (bx + u 30) (y + u 84) (u 5) (rgb 40 46 58) 256
+    write b.bit_name bx (y + u 48) (u 14) 100 faint
+    write (if one then "1" else "0") bx (y + u 76) (u 26) 110 (if one then gold else bone)
+    if here && click_in (bx - u 8) (y + u 30) (bx + u 30) (y + u 84) then
+      set_bit w b (if one then 0 else 1)
+      -- (what was before this cannot be had back by light)
+      sky.sent <- 0
+      sky.most_sent <- 0
+      sky.day <- 0) t.sm_bits
+  let words_x = x + u (20 + k * 42)
+  write (str_concat [plural sky.day "photon has" "photons have", " gone through"]) words_x (y + u 56) (u 14) 100 bone
+  write (str_concat [str_int (len s.struck), " stones, ", str_int (len s.lit), " roads"]) words_x (y + u 76) (u 12) 100 faint
+  -- what every photon makes of the bits, if that is not too much to write down
+  if k <= 3 then
+    let digits v = str_concat (map (\i -> str_int ((v >>> i) .&. 1)) (range 0 (k - 1)))
+    let step = u (16 + 9 * k)
+    let from = x + wide - step * (1 << k)
+    write "of" (from - u 34) (y + u 52) (u 12) 100 faint
+    write "it makes" (from - u 58) (y + u 74) (u 12) 100 faint
+    let now_is = if free then bits_now w t.sm_bits else 0 - 1
+    iteri (\i (v, r) ->
+      let colour = if v == now_is then gold else faint
+      write (digits v) (from + i * step) (y + u 52) (u 13) 100 colour
+      write (digits r) (from + i * step) (y + u 74) (u 13) 100 (if v == now_is then gold else bone)) t.sm_does
+
+-- For a page: a program for light that can be changed, and the stones that carry it out.
+little_henge : String -> Widget
+little_henge text =
+  let e = new_editor text False
+  let wide = u 812
+  let t = new_small ()
+  let lay_it () =
+    t.sm_stale <- False
+    (try
+      lay_program t e.body_text
+      t.sm_wrong <- ""
+    with
+      | Fail m ->
+        close_ground ()
+        t.sm_wrong <- m)
+  lay_it ()
+  let high () = editor_height e + u 16 + (if t.sm_wrong == "" then 0 else u 26) + (match t.sm_show with
+    | Some _ -> high_for t wide + u 106
+    | None -> 0)
+  let self = ref None
+  let live x y =
+    let tall = editor_height e
+    rounded x y (x + wide) (y + tall + u 6) (u 6) (if focused e then rgb 30 36 46 else rgb 18 22 28) 256
+    if run_editor e (x + u 16) (y + u 3) (wide - u 100) || button "lay it" (x + wide - u 60) (y + u 6) || t.sm_stale then lay_it ()
+    let mut top = y + tall + u 16
+    if t.sm_wrong != "" then
+      write t.sm_wrong (x + u 16) (top + u 8) (u 14) 100 rust
+      top <- top + u 26
+    (match t.sm_show with
+      | Some s ->
+        run_small t s
+        paint_small t s x top wide
+        paint_small_board t s x (top + high_for t wide + u 12) wide
+      | None -> ())
+    match !self with
+      | Some (w : Widget) -> w.high <- high ()
+      | None -> ()
+  let w = { wide = wide, high = high (), live = live }
+  self := Some w
+  w
+
+-- what to say of a stone of a small henge: its number and that of the henge, with a dot between
+about_small : String -> String
+about_small target =
+  let dot = str_index target '.' 0
+  let part a b = if a >= b then 0 - 1 else match parse_int (str_sub target a (b - a)) with
+    | Some n -> n
+    | None -> 0 - 1
+  let which = part 0 dot
+  let i = part (dot + 1) (str_len target)
+  match find (\(t : Small) -> t.sm_number == which) !small_ones with
+    | Some (t : Small) when i >= 0 -> (match t.sm_show with
+      | Some (s : Show) when i < len s.struck ->
+        let owner = owner_of s i
+        let what = match find (\b -> mem_int i (stones_of b)) t.sm_bits with
+          | Some (b : Bit) -> str_concat ["a copy of ", b.bit_name, if length b.copies > 1 then ", for one of the places that speak of it" else ""]
+          | None -> if str_eq owner "gates" then "part of a gate: it remembers which of two ways light came" else if starts_with "necklace" owner then "part of a " ^ owner ^ ": the 1 in it moves on by one stone each time round" else "part of: " ^ owner
+        join "\n" [what, leaning_words (lean_seen s i)]
+      | _ -> "")
+    | _ -> ""
+
+set_up_small : Unit -> Unit
+set_up_small () = link_kinds := { kind_name = "small", go_there = \n -> (), about = about_small } :: !link_kinds

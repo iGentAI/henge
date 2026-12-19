@@ -1,0 +1,782 @@
+-- Runtime: what the compiler takes for granted.
+--
+-- Memory, in words:
+--   0x000000  first instruction, shared cells, the Door
+--   0x000100  values of top-level constants
+--   0x004000  code
+--   0x100000  the heap of small blocks
+--   0x700000  the heap of large blocks
+--   0xC00000  which blocks may stay (see `let_stay`), one bit per word
+--   0xC58000  stacks
+--   0xD00000  one mark bit per word, and the collector's work list
+--   0xE00000  the picture
+--
+-- A block is a header word followed by `size` words. The header holds
+-- size << 10 | padding << 8 | tag. Tags from 251 up hold raw data. Only texts have padding;
+-- in other headers 256 says that the block can be changed after it was made.
+--
+-- The collector marks what can be reached and then reuses the gaps. It never
+-- moves anything: an address means the same thing for as long as it is in use,
+-- which is what lets the machine explain its own past.
+--
+-- Nothing in this chapter up to `array` may allocate.
+
+heap_low = 0x100000
+heap_high = 0x700000
+large_low = 0x700000
+large_high = 0xC00000
+marks_base = 0xD00000
+work_base = 0xD80000
+work_end = 0xE00000
+smallest_hole = 16
+largest_hole = 8192
+large_size = 512
+middling_size = 64
+
+-- shared cells
+cell_hole = 16
+cell_hole_end = 17
+cell_handler = 18
+cell_stack = 19
+cell_other_stack = 20
+cell_other_base = 21
+cell_code_top = 22
+cell_sweep = 24
+cell_collections = 25
+cell_live = 26
+cell_globals_top = 27
+cell_ticks = 28
+cell_budget = 36
+cell_tidy = 37
+-- below this the stack must not grow; each of the two stacks has its own
+cell_limit = 44
+-- how many words have been handed out so far: the measure of work
+cell_work = 45
+-- what was left of a hole when something larger was wanted, and how far the search for
+-- middling blocks has come
+cell_kept = 46
+cell_kept_end = 47
+cell_middling = 48
+-- how far places among the large blocks have been lent, and whether to begin again from
+-- the bottom when the top is reached
+cell_lent = 49
+cell_lend_again = 50
+-- the code of the top-level value that is being computed, while a world begins
+cell_beginning = 51
+-- the smallest hole that is worth handing out just now, and how much the sweep has handed out
+-- since the last collection
+cell_least = 52
+cell_given = 53
+-- what is allowed to stay (see `let_stay`): a list of those blocks that can be changed, and how
+-- many they are
+cell_settled = 54
+cell_settled_count = 55
+
+ptr a = a .|. 0x80000000
+
+-- (the machine shifts by the five low bits, so the rest of a does no harm; and like this the
+-- function is small enough to be copied into those that use it)
+is_marked a = (peek (marks_base + (a >>> 5)) >>> a) .&. 1 == 1
+
+-- Integers are not told apart from pointers, so any word may look like one. A
+-- block begins at a only if what is there can be a header: small blocks have
+-- fewer than 512 words, and large ones begin at multiples of 512. A number that
+-- passes by accident can only keep a little garbage alive.
+may_be_block a = if a < heap_high then a >= heap_low && ult (peek a) 0x80000 else a < large_high && a .&. 511 == 0
+
+-- mark the block that may begin at a, which has no mark, and put it on the work list;
+-- returns the new end of the list
+mark_block : Int -> Int -> Int
+mark_block a top =
+  if may_be_block a then
+    set_mark a
+    if top < work_end then poke top a
+    top + 1
+  else top
+
+-- Mark what the words from a + k down to a + 1 may point to. (From the last to the first, so
+-- that the first is followed first. Most words are no pointers, or point to what is marked
+-- already; those are passed over here, without calling anything.)
+mark_fields : Int -> Int -> Int -> Int
+mark_fields a k top =
+  if k == 0 then top
+  else
+    let w = peek (a + k)
+    if w >= 0 then mark_fields a (k - 1) top
+    else
+      let b = w .&. 0x7fffffff
+      if not (ult (b - heap_low) (large_high - heap_low)) || is_marked b then mark_fields a (k - 1) top
+      else mark_fields a (k - 1) (mark_block b top)
+
+-- the same for the words from a up to b
+mark_range : Int -> Int -> Int -> Int
+mark_range a b top = if a >= b then top else mark_fields (a - 1) (b - a) top
+
+-- follow everything on the work list; returns False if the list overflowed
+drain : Int -> Bool -> Bool
+drain top ok =
+  if top <= work_base then ok
+  else if top > work_end then drain work_end False
+  else
+    let a = peek (top - 1)
+    let h = peek a
+    let size = min (h >>> 10) (large_high - a - 1)
+    if h .&. 255 >= 251 then drain (top - 1) ok else drain (mark_fields a size (top - 1)) ok
+
+-- after an overflow: push the fields of every marked block again
+rescan : Int -> Int -> Bool -> Bool
+rescan a end ok =
+  if a >= end then ok
+  else
+    let h = peek a
+    let next = a + (h >>> 10) + 1
+    if is_marked a && h .&. 255 < 251 then rescan next end (drain (mark_fields a (h >>> 10) work_base) ok)
+    else rescan next end ok
+
+mark_again : Unit -> Unit
+mark_again () =
+  let a = rescan heap_low heap_high True
+  let b = rescan large_low large_high a
+  if not b then mark_again ()
+
+-- join neighbouring gaps and fill them with zeros
+tidy_range : Int -> Int -> Unit
+tidy_range a end = if a < end then
+    if is_marked a then tidy_range (a + (peek a >>> 10) + 1) end
+    else
+      let b = run_end a end
+      clear_words a b
+      free_block a b
+      tidy_range b end
+
+-- Collect, and leave all unused memory zero. Done before the machine is
+-- photographed, so that pictures of memory are small.
+tidy : Unit -> Unit
+tidy () =
+  poke cell_tidy 1
+  collect_now ()
+
+-- The main stack lies from here up to 0xD00000; below it is the background's, down to
+-- the marks of what may stay. Both keep some room for telling that there is no more. (The
+-- longest proofs go some fifteen thousand words deep.)
+other_stack_low = 0xC80000
+main_limit = 0xC80400
+other_limit = 0xC58400
+
+clear_words : Int -> Int -> Unit
+clear_words a b = if a < b then
+    poke a 0
+    clear_words (a + 1) b
+
+-- turn what is left of the current hole back into a free block
+close_hole : Unit -> Unit
+close_hole () =
+  free_block (peek cell_hole .&. 0x7fffffff) (peek cell_hole_end .&. 0x7fffffff)
+  poke cell_hole 0
+  poke cell_hole_end 0
+
+-- the marks of all blocks fill so many words from here on; and those of what may stay as many
+-- from the end of the heap on
+first_marks = 0xD08000
+marks_words = 0x58000
+settled_marks = 0xC00000
+
+-- Most of what is alive in a finished world lives as long as the world: its definitions, its
+-- letters, its proofs. To mark all that again at every collection would take ten times as
+-- long as to mark the rest, and one would see the world hesitate. So when a world is ready,
+-- all that is alive is allowed to stay (see `let_stay`), and from then on counts as marked.
+-- What is older cannot refer to what is newer, unless it was changed since. So of these
+-- blocks only those are followed that can be changed: arrays, references, and records with
+-- mutable parts. The compiler says so in their headers (see Lowering).
+begin_marks : Unit -> Bool
+begin_marks () =
+  let list = peek cell_settled .&. 0x7fffffff
+  if list == 0 then
+    clear_words first_marks (first_marks + marks_words)
+    True
+  else
+    move_up settled_marks first_marks marks_words
+    mark_changeable (list + 1) (list + 1 + peek cell_settled_count) True
+
+mark_changeable : Int -> Int -> Bool -> Bool
+mark_changeable p end ok = if p == end then ok
+  else
+    let a = peek p
+    mark_changeable (p + 1) end (drain (mark_fields a (peek a >>> 10) work_base) ok)
+
+-- mark everything reachable from the stacks, the constants and the cells
+collect_marks : Int -> Unit
+collect_marks sp =
+  close_hole ()
+  let begun = begin_marks ()
+  let other = peek cell_other_stack
+  let t1 = mark_range sp (peek cell_stack) work_base
+  let t2 = if other == 0 then t1 else mark_range other (peek cell_other_base) t1
+  let t3 = mark_range 16 0x4000 t2
+  if not (drain t3 begun) then mark_again ()
+  poke cell_sweep heap_low
+  poke cell_middling heap_low
+  poke cell_lent lend_low
+  poke cell_lend_again 1
+  poke cell_kept 0
+  poke cell_kept_end 0
+  poke cell_collections (peek cell_collections + 1)
+
+-- end of the run of unmarked blocks starting at a
+run_end : Int -> Int -> Int
+run_end a limit = if a >= limit || is_marked a then a else run_end (a + (peek a >>> 10) + 1) limit
+
+-- find the next hole of at least n words, sweeping on from where we stopped;
+-- holes are kept small so that sweeping is spread out and make_room is called
+-- at a steady rate
+find_hole : Int -> Int -> Bool
+find_hole n a =
+  if a >= heap_high then
+    poke cell_sweep a
+    False
+  else if is_marked a then find_hole n (a + (peek a >>> 10) + 1)
+  else
+    let b = run_end a (min heap_high (a + largest_hole))
+    if b - a >= max n (peek cell_least) then
+      -- cut a long free block in two
+      let c = if b - a > 2 * largest_hole then a + largest_hole else b
+      free_block c b
+      poke cell_sweep c
+      poke cell_given (peek cell_given + c - a)
+      hand_out a c
+    else
+      free_block a b
+      find_hole n b
+
+-- Small holes are not worth the trouble as long as there are others. But things that last,
+-- made among many that do not, can leave gaps everywhere and none of them large: then the
+-- sweep would find nothing, and all would have to be marked again for every few words. So
+-- when a sweep has found little, the next is content with smaller holes, at last with any that
+-- can hold something; and when it has found much, it can afford to be choosy again.
+choose_least : Unit -> Unit
+choose_least () =
+  let given = peek cell_given
+  let least = peek cell_least
+  if given < (heap_high - heap_low) >> 3 then poke cell_least (max 2 (least >> 1))
+  else if given > (heap_high - heap_low) >> 1 && least < smallest_hole then poke cell_least (least << 1)
+  poke cell_given 0
+
+-- make words a .. b-1 the present hole
+hand_out : Int -> Int -> Bool
+hand_out a b =
+  poke cell_hole (ptr a)
+  poke cell_hole_end (ptr b)
+  poke cell_work (peek cell_work + b - a)
+  True
+
+-- A middling block needs a longer gap than most are. If the sweep went on until it found
+-- one, all the small gaps on the way would lie idle until the next collection. So such
+-- blocks are looked for separately, ahead of the sweep, and marked as soon as they are
+-- made: the sweep passes over them.
+find_middling : Int -> Int -> Bool
+find_middling n a =
+  if a >= heap_high then
+    poke cell_middling a
+    False
+  else if is_marked a then find_middling n (a + (peek a >>> 10) + 1)
+  else
+    let b = run_end a (min heap_high (a + largest_hole))
+    if b - a >= n then
+      free_block (a + n) b
+      set_mark a
+      poke cell_middling (a + n)
+      hand_out a (a + n)
+    else
+      free_block a b
+      find_middling n b
+
+set_mark a = poke (marks_base + (a >>> 5)) (peek (marks_base + (a >>> 5)) .|. (1 << (a .&. 31)))
+
+-- Go on with the other stack; returns when it switches back. The state of the
+-- collector passes through the cells, so either side may have allocated.
+switch_stacks : Unit -> Unit
+switch_stacks () =
+  let base = peek cell_stack
+  poke cell_stack (peek cell_other_base)
+  poke cell_other_base base
+  let limit = peek cell_limit
+  poke cell_limit (if limit == main_limit then other_limit else main_limit)
+  swap_stack cell_other_stack
+
+-- Called by generated code when the current hole cannot hold n more words. It is
+-- also where background work pauses: the budget says at how many words handed out.
+make_room : Int -> Int -> Unit
+make_room n sp =
+  poke cell_ticks (peek cell_ticks + 1)
+  let budget = peek cell_budget
+  if budget != 0 && peek cell_work - budget >= 0 then
+    poke cell_budget 0
+    switch_stacks ()
+  let rest = peek cell_hole .&. 0x7fffffff
+  let rest_end = peek cell_hole_end .&. 0x7fffffff
+  close_hole ()
+  if n > middling_size then
+    -- what is left of the hole will do for small things
+    if rest_end - rest > peek cell_kept_end - peek cell_kept then
+      poke cell_kept rest
+      poke cell_kept_end rest_end
+    if not (find_middling n (max (peek cell_middling) (peek cell_sweep)) || lend n) then
+      collect_marks sp
+      if not (find_middling n heap_low || lend n) then last_resort n sp
+  else if peek cell_kept_end - peek cell_kept >= n then
+    ignore (hand_out (peek cell_kept) (peek cell_kept_end))
+    poke cell_kept 0
+    poke cell_kept_end 0
+  else if not (find_hole n (peek cell_sweep)) then
+    choose_least ()
+    collect_marks sp
+    if not (find_hole n heap_low) then
+      -- nothing was made since the marks, so the gaps can be gone through again, for any size
+      poke cell_least 2
+      if not (find_hole n heap_low) then
+        poke cell_sweep heap_low
+        if not (lend n) then last_resort n sp
+
+-- There is no room even after a collection. If some things were allowed to stay, it is time to
+-- see whether they are still needed.
+last_resort : Int -> Int -> Unit
+last_resort n sp =
+  if peek cell_settled == 0 then no_room ()
+  else
+    poke cell_settled 0
+    make_room n sp
+
+-- nothing is left at all: a small reserve lets the error be reported
+no_room : Unit -> Unit
+no_room () =
+  poke cell_hole (ptr (heap_low - 1024))
+  poke cell_hole_end (ptr heap_low)
+  out_of_memory ()
+
+-- As nothing is ever moved, the heap of small blocks can have much room and yet only
+-- in small pieces. Then a block is lent a place among the large ones: exactly its size,
+-- beginning at a multiple of 512, where the collector looks for blocks.
+-- Between two collections nothing is given back, so each search goes on where the last one
+-- ended; it begins high up, out of the way of those who look for really large places.
+-- So there are two who go through the large blocks, one from the bottom and one from here. If
+-- the first joined free pieces over the place where the second begins, the second would lay
+-- its blocks into the midst of what the first takes for free. Therefore a block always begins
+-- at `lend_low`, and nothing is ever joined over it.
+lend : Int -> Bool
+lend n =
+  let s = find_large (n - 1) (peek cell_lent)
+  if s != 0 then
+    poke cell_lent (s + n)
+    hand_out s (s + n)
+  else if peek cell_lend_again != 0 then
+    poke cell_lend_again 0
+    poke cell_lent large_low
+    lend n
+  else False
+
+lend_low = 0xB80000
+
+-- made in advance, since nothing can be made when it is needed
+memory_error : Exn
+memory_error = Fail "out of memory"
+
+depth_error : Exn
+depth_error = Fail "this goes too deep: there is no more room to remember what is still to be done"
+
+-- where a function that calls itself goes when the stack is at its end
+too_deep : Unit -> a
+too_deep () = raise depth_error
+
+out_of_memory : Unit -> a
+out_of_memory () = raise memory_error
+
+-- collect at once; reached through the routine collect_now
+collect_all : Int -> Unit
+collect_all sp =
+  collect_marks sp
+  if peek cell_tidy != 0 then
+    poke cell_tidy 0
+    tidy_range heap_low heap_high
+    tidy_range large_low lend_low
+    tidy_range lend_low large_high
+    clear_words (other_stack_low) (min sp (peek cell_stack) - 64)
+  -- (if there is no gap like this, whoever next needs one will look again: see make_room)
+  if not (find_hole smallest_hole heap_low) then poke cell_sweep heap_low
+
+-- make words a .. b-1 free: one block, if its header can tell the size
+free_block a b = if b - a > most_in_block then free_blocks a b else if a < b then poke a (((b - a - 1) << 10) .|. 255)
+
+most_in_block = 0x400000
+
+free_blocks : Int -> Int -> Unit
+free_blocks a b =
+  free_block a (a + most_in_block)
+  if b - a > 2 * most_in_block then free_blocks (a + most_in_block) b else free_block (a + most_in_block) b
+
+-- large blocks: first fit, joining free neighbours on the way (but see `lend`)
+find_large : Int -> Int -> Int
+find_large n a =
+  if a >= large_high then 0
+  else if is_marked a then find_large n (a + (peek a >>> 10) + 1)
+  else
+    let b = run_end a (if a < lend_low then lend_low else large_high)
+    let s = (a + 511) .&. (0 - 512)
+    let e = s + n + 1
+    if e <= b then
+      free_block a s
+      free_block e b
+      set_mark s
+      s
+    else
+      free_block a b
+      find_large n b
+
+-- A large block is marked as soon as it is made, so it stays until the next
+-- collection finds otherwise.
+large_block : Int -> Int
+large_block n =
+  -- more than a header can tell
+  if n >= 0x3fffff then out_of_memory ()
+  poke cell_work (peek cell_work + (n >> 2))
+  let a = find_large n large_low
+  if a != 0 then ptr a
+  else
+    collect_now ()
+    let b = find_large n large_low
+    if b != 0 then ptr b
+    else if peek cell_settled == 0 then out_of_memory ()
+    else
+      -- (as in `last_resort`)
+      poke cell_settled 0
+      large_block n
+
+fail_text : String -> a
+fail_text s = raise (Fail s)
+
+-- an empty heap
+prepare_memory : Unit -> Unit
+prepare_memory () =
+  free_block heap_low heap_high
+  free_block large_low lend_low
+  free_block lend_low large_high
+  poke cell_least smallest_hole
+  poke cell_sweep heap_low
+  poke cell_lent large_low
+
+-- compute every top-level value, in order, on a machine that has just started;
+-- the list of initialisers was left by the compiler
+start_values : Unit -> Unit
+start_values () =
+  let t = peek 30
+  let n = peek t
+  let go i = if i < n then
+      poke cell_beginning (peek (t + i + 1))
+      poke (peek (t + i + 2)) (call_code (peek (t + i + 1)))
+      go (i + 2)
+  go 0
+
+-- the first thing a new machine does
+begin_world : Unit -> Unit
+begin_world () =
+  prepare_memory ()
+  try start_values () with
+    | e -> stop_at_birth e
+
+-- a value could not be computed: tell the world, as in the Door's request 5
+stop_at_birth : Exn -> Unit
+stop_at_birth e =
+  poke 64 5
+  poke 65 (addr (match e with
+    | Fail m -> "while beginning: " ^ m
+    | _ -> "while beginning"))
+  halt ()
+  stop_at_birth e
+
+-- a block of n words filled with x
+fill_block : Int -> Int -> Int -> Unit
+fill_block a b x = if a < b then
+    poke a x
+    fill_block (a + 1) b x
+
+block : Int -> Int -> Int
+block n tag =
+  let p = if n < large_size then alloc (n + 1) else large_block n
+  poke p ((n << 10) .|. tag)
+  p
+
+-- ---------------------------------------------------------------- arrays
+
+-- n copies of x
+array : Int -> a -> Array a
+array n x =
+  if n < 0 then fail_text "array of negative size"
+  let p = block n 250
+  fill_block (p + 1) (p + n + 1) (addr x)
+  cast p
+
+-- an array of n zeros that the collector need not look into
+words : Int -> Array Int
+words n =
+  if n < 0 then fail_text "array of negative size"
+  let p = block n 251
+  fill_block (p + 1) (p + n + 1) 0
+  cast p
+
+len : Array a -> Int
+len a = peek (addr a) >>> 10
+
+ref : a -> Ref a
+ref x =
+  let p = alloc 2
+  poke p (1024 + 256)
+  poke (p + 1) (addr x)
+  cast p
+
+move_up a b n = if n > 0 then
+    poke b (peek a)
+    move_up (a + 1) (b + 1) (n - 1)
+
+move_down a b n = if n > 0 then
+    poke (b + n - 1) (peek (a + n - 1))
+    move_down a b (n - 1)
+
+-- copy n elements of a from i to position j of b
+blit : Array a -> Int -> Array a -> Int -> Int -> Unit
+blit a i b j n =
+  if n < 0 || i < 0 || j < 0 || i + n > len a || j + n > len b then fail_text "blit outside an array"
+  let p = addr a + 1 + i
+  let q = addr b + 1 + j
+  if ult q p then move_up p q n else move_down p q n
+
+index_error : Int -> Int -> Unit
+index_error i n = fail_text (str_concat ["index ", str_int i, " is outside an array of ", str_int n])
+
+match_error : Int -> a
+match_error x = fail_text "no case of this match fits the value"
+
+-- ---------------------------------------------------------------- what stays
+
+can_change h = h .&. 255 == 250 || (h .&. 255 < 250 && h .&. 256 != 0)
+
+-- count the marked blocks from a on that can be changed
+count_changeable : Int -> Int -> Int -> Int
+count_changeable a end n = if a >= end then n
+  else
+    let h = peek a
+    count_changeable (a + (h >>> 10) + 1) end (if is_marked a && can_change h then n + 1 else n)
+
+-- write their addresses from p on, as long as there is room
+note_changeable : Int -> Int -> Int -> Int -> Int
+note_changeable a end p room = if a >= end then p
+  else
+    let h = peek a
+    if is_marked a && can_change h && p < room then
+      poke p a
+      note_changeable (a + (h >>> 10) + 1) end (p + 1) room
+    else note_changeable (a + (h >>> 10) + 1) end p room
+
+-- Everything that is alive now may stay (see `begin_marks`). If there is no room to write down
+-- what that is, nothing does.
+let_stay : Unit -> Unit
+let_stay () =
+  poke cell_settled 0
+  try write_down_settled () with
+    | _ -> ()
+
+write_down_settled : Unit -> Unit
+write_down_settled () =
+  collect_now ()
+  let list = words (count_changeable large_low large_high (count_changeable heap_low heap_high 0) + 4096)
+  collect_now ()
+  -- from here on nothing may be made until all is written down
+  let first = (addr list .&. 0x7fffffff) + 1
+  let room = first + len list
+  let end = note_changeable large_low large_high (note_changeable heap_low heap_high first room) room
+  if end < room then
+    move_up first_marks settled_marks marks_words
+    poke cell_settled_count (end - first)
+    poke cell_settled (addr list)
+
+-- ---------------------------------------------------------------- numbers
+
+-- division rounds down, so that x % n always lies in 0 .. n-1 for positive n
+idiv : Int -> Int -> Int
+idiv a b =
+  if a >= 0 && b > 0 then udiv a b
+  else if b == 0 then fail_text "division by zero"
+  else if b < 0 then (if b == 0x80000000 then (if a == b then 1 else if a > 0 then 0 - 1 else 0) else idiv (0 - a) (0 - b))
+  else 0 - udiv (0 - a + b - 1) b
+
+imod : Int -> Int -> Int
+imod a b = if a >= 0 && b > 0 then urem a b else a - b * idiv a b
+
+-- ---------------------------------------------------------------- strings
+
+-- Four characters to a word; the header's padding bits say how many of the last
+-- word's bytes are not part of the string.
+
+str_len : String -> Int
+str_len s =
+  let h = peek (addr s)
+  ((h >>> 10) << 2) - ((h >>> 8) .&. 3)
+
+byte_at p i = (peek (p + 1 + (i >> 2)) >>> ((i .&. 3) << 3)) .&. 255
+
+str_at : String -> Int -> Int
+str_at s i = if ult i (str_len s) then byte_at (addr s) i else text_index_error i (str_len s)
+
+text_index_error : Int -> Int -> Int
+text_index_error i n = fail_text (str_concat ["character ", str_int i, " of a string of ", str_int n])
+
+-- room for a string of n characters, last word cleared
+new_text : Int -> Int
+new_text n =
+  let size = (n + 3) >> 2
+  let p = block size 252
+  poke p ((size << 10) .|. ((size * 4 - n) << 8) .|. 252)
+  if size > 0 then poke (p + size) 0
+  p
+
+set_byte p i c =
+  let a = p + 1 + (i >> 2)
+  let sh = (i .&. 3) << 3
+  poke a ((peek a .&. (0 - 1 - (255 << sh))) .|. ((c .&. 255) << sh))
+
+copy_bytes p i q j n = if n > 0 then
+    set_byte q j (byte_at p i)
+    copy_bytes p (i + 1) q (j + 1) (n - 1)
+
+-- copy characters, whole words at a time when both ends are aligned
+copy_text : Int -> Int -> Int -> Int -> Int -> Unit
+copy_text p i q j n =
+  if i .&. 3 == 0 && j .&. 3 == 0 && n >= 4 then
+    let w = n >> 2
+    move_up (p + 1 + (i >> 2)) (q + 1 + (j >> 2)) w
+    copy_bytes p (i + w * 4) q (j + w * 4) (n .&. 3)
+  else if j .&. 3 == 0 && n >= 4 then
+    -- gather one aligned word from two
+    let sh = (i .&. 3) << 3
+    let a = p + 1 + (i >> 2)
+    poke (q + 1 + (j >> 2)) ((peek a >>> sh) .|. (peek (a + 1) << (32 - sh)))
+    copy_text p (i + 4) q (j + 4) (n - 4)
+  else if n > 0 then
+    set_byte q j (byte_at p i)
+    copy_text p (i + 1) q (j + 1) (n - 1)
+
+str_sub : String -> Int -> Int -> String
+str_sub s i n =
+  if i < 0 || n < 0 || i + n > str_len s then fail_text "part of a string outside it"
+  let p = new_text n
+  copy_text (addr s) i p 0 n
+  cast p
+
+str_cat : String -> String -> String
+str_cat a b =
+  let n = str_len a
+  let m = str_len b
+  let p = new_text (n + m)
+  copy_text (addr a) 0 p 0 n
+  copy_text (addr b) 0 p n m
+  cast p
+
+total_length : List String -> Int -> Int
+total_length xs n = match xs with
+  | [] -> n
+  | x :: r -> total_length r (n + str_len x)
+
+copy_all : List String -> Int -> Int -> Unit
+copy_all xs p i = match xs with
+  | [] -> ()
+  | x :: r ->
+    copy_text (addr x) 0 p i (str_len x)
+    copy_all r p (i + str_len x)
+
+str_concat : List String -> String
+str_concat xs =
+  let p = new_text (total_length xs 0)
+  copy_all xs p 0
+  cast p
+
+same_words p q n = n == 0 || (peek p == peek q && same_words (p + 1) (q + 1) (n - 1))
+
+str_eq : String -> String -> Bool
+str_eq a b = same a b || (peek (addr a) == peek (addr b) && same_words (addr a + 1) (addr b + 1) (peek (addr a) >>> 10))
+
+-- negative, zero or positive as a comes before, equals or comes after b
+str_cmp : String -> String -> Int
+str_cmp a b =
+  let n = str_len a
+  let m = str_len b
+  let go i = if i == n || i == m then n - m
+    else
+      let d = byte_at (addr a) i - byte_at (addr b) i
+      if d != 0 then d else go (i + 1)
+  let d = go 0
+  if d < 0 then 0 - 1 else if d > 0 then 1 else 0
+
+-- the string of one character
+chr : Int -> String
+chr c =
+  let p = new_text 1
+  poke (p + 1) (c .&. 255)
+  cast p
+
+-- n characters of an array, from position i
+str_pack : Array Int -> Int -> Int -> String
+str_pack a i n =
+  if i < 0 || n < 0 || i + n > len a then fail_text "str_pack outside an array"
+  let p = new_text n
+  let go k = if k < n then
+      set_byte p k (peek (addr a + 1 + i + k))
+      go (k + 1)
+  go 0
+  cast p
+
+-- ---------------------------------------------------------------- everything else
+
+append : List a -> List a -> List a
+append xs ys = match xs with
+  | [] -> ys
+  | x :: r -> x :: append r ys
+
+is_pointer w = w < 0 && (w .&. 0x7fffffff) < large_high && (w .&. 0x7fffffff) >= 0x4000
+
+-- equality of structures: same shape, same contents
+equal : a -> a -> Bool
+equal a b = equal_words (addr a) (addr b)
+
+equal_words : Int -> Int -> Bool
+equal_words p q =
+  if p == q then True
+  else if not (is_pointer p && is_pointer q) then False
+  else
+    let h = peek p
+    let n = h >>> 10
+    if h != peek q then False
+    else if h .&. 255 >= 251 then same_words (p + 1) (q + 1) n
+    else if h .&. 255 == 240 || n == 0 then False
+    else
+      let go k = k == n || (equal_words (peek (p + k)) (peek (q + k)) && go (k + 1))
+      go 1 && equal_words (peek (p + n)) (peek (q + n))
+
+-- Call closure f with n arguments at address p, where f wants some other
+-- number. Too few: remember them in a new closure. Too many: give f what it
+-- wants and its result the rest.
+apply_any : Int -> Int -> Int -> Int
+apply_any f n p =
+  let want = peek (f + 2)
+  if want == n then call_mem f n p
+  else if want < n then apply_any (call_mem f want p) (n - want) (p + want)
+  else
+    let c = alloc (5 + n)
+    poke c (((4 + n) << 10) .|. 240)
+    poke (c + 1) (held_entry (want - n))
+    poke (c + 2) (want - n)
+    poke (c + 3) f
+    poke (c + 4) n
+    move_up p (c + 5) n
+    c
+
+-- address of the machine code for partial applications wanting k arguments
+held_entry : Int -> Int
+held_entry k = peek (0x3ff0 + k)

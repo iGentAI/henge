@@ -1,0 +1,494 @@
+-- Wiring: the ways light takes between stones.
+--
+-- Wires are laid one after another, shortest first. A wire may push others aside
+-- if its own way is otherwise much longer; those go to the end of the queue, and
+-- cost more to push the next time. So contested ground goes to whoever needs it.
+-- At the end the wires are forgotten: only stones remain, and light is sent along
+-- every one of them, following nothing but the law, to see where it arrives.
+
+-- ---------------------------------------------------------------- the grid
+
+-- While surveying, the ground is one word for each cell:
+--   bit 0   a line runs east-west here     bits 3..16   which wire it belongs to
+--   bit 1   a line runs north-south        bits 17..30  which wire it belongs to
+--   bit 2   a stone stands here
+--   bit 31  a corner beside a stone: each line here belongs for good to the wire
+--           that starts or ends along it, and no light may bend
+ground_cells : Ref (Array Int)
+ground_cells = ref (words 0)
+
+-- Cells are known by their address. The grid's own address never changes while it
+-- is in use, so it is kept in a cell of low memory.
+grid_cell = 42
+
+cell x y = peek grid_cell + y * side_of_ground + x
+
+-- does a heading run east-west (0) or north-south (1)?
+run_of h = h .&. 1
+
+take_line c k who = poke c ((peek c .&. (0 - 1 - ((1 << k) .|. (0x3fff << (3 + 14 * k))))) .|. (1 << k) .|. (who << (3 + 14 * k)))
+
+free_line c k = poke c (peek c .&. (0 - 1 - ((1 << k) .|. (0x3fff << (3 + 14 * k)))))
+
+line_taken v k = (v >>> k) .&. 1 != 0
+
+line_owner v k = (v >>> (3 + 14 * k)) .&. 0x3fff
+
+heading_offset h = step_x.[h] + step_y.[h] * side_of_ground
+
+-- What a search needs: a queue of entries (node and heading before, cost so far,
+-- next), the first entry for each total cost, and for every cell sixteen bits: which
+-- headings it was reached in, and the headings before. Those notes are kept in the
+-- picture's memory while no picture is drawn, or, for a small ground, in an array of
+-- their own. `price` is what it costs to push a wire aside; it grows each time that
+-- happens to it. `first_turn` and `last_turn` are the cells near its ends where each
+-- wire can always bend, because no other may use them.
+type Seeker = { nodes : Array Int, costs : Array Int, nexts : Array Int, heads : Array Int, offsets : Array Int, price : Array Int, mut filled : Int, mut me : Int, mut goal_x : Int, mut goal_y : Int, mut goal_h : Int, mut floor : Int, mut weight : Int, mut left : Int, mut right : Int, mut top : Int, mut bottom : Int, first_turn : Array Int, last_turn : Array Int }
+
+-- where the notes are: the address in this cell of low memory
+seen_cell = 43
+
+seen_notes : Ref (Array Int)
+seen_notes = ref (words 0)
+
+new_seeker wires room = { nodes = words room, costs = words room, nexts = words room, heads = words 16000, offsets = array_of 0 (map heading_offset (range 0 3)), price = array wires 30, filled = 0, me = 0, goal_x = 0, goal_y = 0, goal_h = 0, floor = 0, weight = 9, left = 0, right = 0, top = 0, bottom = 0, first_turn = words wires, last_turn = words wires }
+
+bend_cost = 12
+
+-- How many bends light needs, at least, to go from here in heading h to a place
+-- (dx, dy) away and arrive there in heading k. A search that knows this walks
+-- straight to its goal where the ground is open.
+bends_needed : Int -> Int -> Int -> Int -> Int
+bends_needed dx dy h k =
+  let ahead = step_x.[h] * dx + step_y.[h] * dy
+  let aside = if h .&. 1 == 0 then dy else dx
+  if h == k then (if aside == 0 && ahead >= 0 then 0 else if ahead > 0 then 2 else 4)
+  else if (h + 2) .&. 3 == k then (if aside != 0 then 2 else 4)
+  else if ahead >= 0 && step_x.[k] * dx + step_y.[k] * dy > 0 then 1
+  else 3
+
+distance c goal =
+  let a = c - peek grid_cell
+  let b = goal - peek grid_cell
+  abs (a / side_of_ground - b / side_of_ground) + abs (a % side_of_ground - b % side_of_ground)
+
+seen_bits (q : Seeker) c =
+  let i = c - peek grid_cell
+  (peek (peek seen_cell + (i >> 1)) >>> ((i .&. 1) << 4)) .&. 0xffff
+
+see (q : Seeker) c bits =
+  let i = c - peek grid_cell
+  let a = peek seen_cell + (i >> 1)
+  poke a (peek a .|. (bits << ((i .&. 1) << 4)))
+
+-- remember to look at node (cell, heading), reached from `before` at cost g
+enqueue : Seeker -> Int -> Int -> Int -> Int -> Unit
+enqueue (q : Seeker) c h before g =
+  let at = c - peek grid_cell
+  let x = urem at side_of_ground
+  let y = udiv at side_of_ground
+  let dx = q.goal_x - x
+  let dy = q.goal_y - y
+  let rest = (if dx < 0 then 0 - dx else dx) + (if dy < 0 then 0 - dy else dy) + bend_cost * bends_needed dx dy h q.goal_h
+  -- leaning a little towards the goal finds a good way sooner than the best
+  -- (as that can make a step look like a gain, nothing is filed behind the place
+  -- in the queue we have come to)
+  let f = max q.floor (g + (rest * q.weight >> 3))
+  let i = q.filled
+  if i < len q.nodes && f < len q.heads && x >= q.left && x <= q.right && y >= q.top && y <= q.bottom then
+    q.nodes.[i] <- ((c - peek grid_cell) << 4) .|. (before << 2) .|. h
+    q.costs.[i] <- g
+    q.nexts.[i] <- q.heads.[f]
+    q.heads.[f] <- i + 1
+    q.filled <- i + 1
+
+-- What it costs wire `me` to use line k of a cell holding v, coming from a cell
+-- holding u: the owner's price, but only once for a stretch of the same wire.
+-- Corners beside stones are not for sale, nor the cells where a wire must be able
+-- to bend.
+toll (q : Seeker) u v k c =
+  if not (line_taken v k) then (if v < 0 then closed else 0)
+  else
+    let o = line_owner v k
+    if o == q.me then 0
+    else if v < 0 || q.first_turn.[o] == c || q.last_turn.[o] == c then closed
+    else if line_taken u k && line_owner u k == o then 0
+    else q.price.[o]
+
+closed = 1000000
+
+-- Search from a cell leaving in a heading to a cell entered in a heading; the
+-- notes in `seen` then tell the way. Returns True if the goal was reached.
+seek : Seeker -> Int -> Int -> Int -> Int -> Bool
+seek (q : Seeker) start h0 goal h1 =
+  let a = start - peek grid_cell
+  let b = goal - peek grid_cell
+  let ax = urem a side_of_ground
+  let ay = udiv a side_of_ground
+  let bx = urem b side_of_ground
+  let by = udiv b side_of_ground
+  -- look near the wire first; further away, and leaning harder, only if need be
+  let attempt margin weight =
+    forget_search q
+    q.weight <- weight
+    q.left <- min ax bx - margin
+    q.right <- max ax bx + margin
+    q.top <- min ay by - margin
+    q.bottom <- max ay by + margin
+    seek_once q start h0 goal h1
+  attempt 24 9 || attempt 80 10 || attempt 300 12 || attempt side_of_ground 16
+
+seek_once : Seeker -> Int -> Int -> Int -> Int -> Bool
+seek_once (q : Seeker) start h0 goal h1 =
+  q.filled <- 0
+  let first = start + q.offsets.[h0]
+  let at = goal - peek grid_cell
+  q.goal_x <- urem at side_of_ground
+  q.goal_y <- udiv at side_of_ground
+  q.goal_h <- h1
+  q.floor <- 0
+  enqueue q first h0 h0 1
+  let go f =
+    if f >= len q.heads then False
+    else
+      let i = q.heads.[f]
+      if i == 0 then go (f + 1)
+      else
+        q.heads.[f] <- q.nexts.[i - 1]
+        q.floor <- f
+        let node = q.nodes.[i - 1]
+        let c = (node >>> 4) + peek grid_cell
+        let h = node .&. 3
+        if seen_bits q c .&. (1 << h) != 0 then go f
+        else
+          see q c ((1 << h) .|. (((node >>> 2) .&. 3) << (4 + 2 * h)))
+          if c == goal then (if h == h1 then True else go f)
+          else
+            let g = q.costs.[i - 1] + 1
+            let w = peek c
+            let try_way k extra =
+              let n = c + q.offsets.[k]
+              let v = peek n
+              let t = toll q (if k == h then w else 0) v (run_of k) n
+              if v .&. 4 == 0 then (if t < closed then enqueue q n k h (g + extra + t))
+              else if n == goal && k == h1 then enqueue q n k h (g + extra)
+            try_way h 0
+            if w >= 0 then
+              let turning = bend_cost + toll q 0 w (1 - run_of h) c
+              try_way (sunwise h) turning
+              try_way (widdershins h) turning
+            go f
+  let found = go 0
+  for f = 0 to len q.heads - 1 do q.heads.[f] <- 0
+  found
+
+-- wipe the search's notes
+forget_search (q : Seeker) = for i = 0 to q.filled - 1 do poke (peek seen_cell + ((q.nodes.[i] >>> 4) >> 1)) 0
+
+-- Follow the notes back from the goal. Calls `use` with each cell and each line of
+-- it that the way needs; returns the bends in order, as cell << 2 | way.
+trace_back : Seeker -> Int -> Int -> Int -> (Int -> Int -> Unit) -> List Int
+trace_back (q : Seeker) start goal h1 use =
+  let go c h acc =
+    let before = (seen_bits q c >>> (4 + 2 * h)) .&. 3
+    let p = c - q.offsets.[h]
+    if p == start then acc
+    else
+      use p (run_of before)
+      if before == h then go p h acc
+      else
+        use p (run_of h)
+        go p before ((((p - peek grid_cell) << 2) .|. (if sunwise before == h then 1 else 2)) :: acc)
+  go goal h1 []
+
+-- ---------------------------------------------------------------- the ends of wires
+
+-- the first cell and heading of wire i, and the last
+start_of : Ground -> Int -> (Int, Int)
+start_of (g : Ground) i = end_spot g g.wire_from.[i] g.ray_spot leaving
+
+end_of : Ground -> Int -> (Int, Int)
+end_of (g : Ground) i = end_spot g g.wire_to.[i] g.exit_spot arriving
+
+end_spot (g : Ground) code spots f = if code >= 0 then f g code
+  else
+    let s = spots.[0 - 1 - code]
+    ((s >> 2) + peek grid_cell, s .&. 3)
+
+-- Rays come from the east, where the sun rises, and leave for the west. The lanes
+-- of memory go north and come back from there.
+choose_spots : Ground -> Works -> Unit
+choose_spots (g : Ground) (w : Works) =
+  let n = w.net
+  let is_memory name = starts_with "memory" name
+  -- give things places along an edge in the order of where they are needed
+  let spread items put =
+    let k = length items
+    iteri (\i (_, what) -> put what (middle + (2 * i - k + 1) * 9)) (sort (\(a, _) (b, _) -> a - b) items)
+  let number x y h = ((y * side_of_ground + x) << 2) .|. h
+  let rays = filter (\k -> w.ray_to.[k] >= 0) (range 1 (n.rays.count - 1))
+  let (from_north, from_east) = partition (\k -> is_memory (vec_get n.ray_names k)) rays
+  spread (map (\k -> (g.py_of.[w.ray_to.[k] >> 2], k)) from_east) (\k at -> g.ray_spot.[k] <- number (side_of_ground - 1) at 0)
+  -- the stone whose light leaves by each exit
+  let leaver = array n.exits.count (0 - 1)
+  for p = 0 to len w.leads - 1 do if w.leads.[p] < nowhere then leaver.[0 - 1 - w.leads.[p]] <- p >> 2
+  let exits = filter (\k -> leaver.[k] >= 0) (range 1 (n.exits.count - 1))
+  let (to_north, to_west) = partition (\k -> is_memory (vec_get n.exits k)) exits
+  spread (map (\k -> (g.py_of.[leaver.[k]], k)) to_west) (\k at -> g.exit_spot.[k] <- number 0 at 0)
+  let coming = map (\k -> (g.px_of.[w.ray_to.[k] >> 2], (True, k))) from_north
+  let going = map (\k -> (g.px_of.[leaver.[k]], (False, k))) to_north
+  spread (coming ++ going) (\(comes, k) at -> if comes then g.ray_spot.[k] <- number at 0 3 else g.exit_spot.[k] <- number at 0 1)
+
+-- ---------------------------------------------------------------- paths
+
+-- the straight parts of a laid wire: calls f with first cell, heading, last cell
+each_stretch : Ground -> Int -> (Int -> Int -> Int -> Unit) -> Unit
+each_stretch (g : Ground) i f =
+  let (c0, h0) = start_of g i
+  let (c1, _) = end_of g i
+  let path = g.path_of.[i]
+  let k = path .&. 255
+  let at = path >> 8
+  let go j c h = if j == k then f c h c1
+    else
+      let b = g.bends.[at + j]
+      let d = (b >> 2) + peek grid_cell
+      f c h d
+      go (j + 1) d (turn_by (b .&. 3) h)
+  go 0 c0 h0
+
+note_path (g : Ground) i bends =
+  let k = length bends
+  if k > 255 then fail "a wire with too many bends"
+  -- an earlier path's room is used again if it is enough
+  let old = g.path_of.[i]
+  let at = if old > 0 && old .&. 255 >= k then old >> 8 else g.bends_used
+  if at == g.bends_used then g.bends_used <- g.bends_used + k
+  g.path_of.[i] <- (at << 8) .|. k
+  iteri (\j b -> g.bends.[at + j] <- b) bends
+
+-- The corner beyond each doorstep, and the cell after it, belong to the wire that
+-- starts or ends there.
+speak_for : Ground -> Int -> Unit
+speak_for (g : Ground) who =
+  let claim (c, h) o = for i = 1 to 2 do
+    let a = c + i * o * heading_offset h
+    if (i == 1 || not (line_taken (peek a) (run_of h))) && peek a .&. 4 == 0 then take_line a (run_of h) who
+  claim (start_of g who) 1
+  claim (end_of g who) (0 - 1)
+
+-- take up everything wire i holds along its path
+take_up : Ground -> Int -> Unit
+take_up (g : Ground) i =
+  let give c k = if line_taken (peek c) k && line_owner (peek c) k == i then free_line c k
+  each_stretch g i (\a h b ->
+    let d = heading_offset h
+    let go c = if c != b then
+        give c (run_of h)
+        go (c + d)
+    go (a + d)
+    if peek b .&. 4 == 0 then
+      give b 0
+      give b 1)
+  g.path_of.[i] <- 0 - 1
+
+-- ---------------------------------------------------------------- laying them all
+
+open_ground : Unit -> Unit
+open_ground () = open_rows side_of_ground
+
+-- A small ground is a strip of a large one: as wide, but only so many rows.
+open_rows : Int -> Unit
+open_rows rows =
+  let size = side_of_ground * rows
+  if len !ground_cells != size then ground_cells := words size
+  poke grid_cell ((addr !ground_cells .&. 0x7fffffff) + 1)
+  fill_row (peek grid_cell) (peek grid_cell + size) 0
+  if rows < side_of_ground then seen_notes := words (size / 2 + 1)
+  poke seen_cell (if rows < side_of_ground then (addr !seen_notes .&. 0x7fffffff) + 1 else 0xE00000)
+  fill_row (peek seen_cell) (peek seen_cell + size / 2 + 1) 0
+
+close_ground : Unit -> Unit
+close_ground () =
+  ground_cells := words 0
+  seen_notes := words 0
+  poke grid_cell 0
+  poke seen_cell 0
+
+lay_wires : Ground -> Works -> (String -> Unit) -> Unit
+lay_wires g w tell =
+  open_ground ()
+  lay_wires_within (0, 0, side_of_ground - 1, side_of_ground - 1) 400000 g w tell
+
+-- The same on that part of an open ground which these corners enclose. `room`: how many places
+-- a search may look at.
+lay_wires_within : (Int, Int, Int, Int) -> Int -> Ground -> Works -> (String -> Unit) -> Unit
+lay_wires_within (x0, y0, x1, y1) room (g : Ground) (w : Works) tell =
+  let count = w.net.size_of_net
+  -- an edge no light may cross while wires are laid
+  for x = x0 to x1 do iter (\y -> poke (cell x y) 4) [y0, y1]
+  for y = y0 to y1 do iter (\x -> poke (cell x y) 4) [x0, x1]
+  for s = 0 to count - 1 do
+    let c = cell g.px_of.[s] g.py_of.[s]
+    if peek c .&. 4 != 0 then fail (str_concat ["two stones in one place: ", str_int s, " at ", str_int g.px_of.[s], ", ", str_int g.py_of.[s]])
+    poke c 4
+    for side = 0 to 3 do
+      let (x, y, _) = doorstep g s side
+      poke (cell x y) 4
+      let corner = c + heading_offset side + heading_offset (sunwise side)
+      poke corner (peek corner .|. 0x80000000)
+  -- every wire there is, shortest first
+  let of_ports = filter_map (\p -> if w.leads.[p] != nowhere then Some (p, w.leads.[p]) else None) (range 0 (4 * count - 1))
+  let of_rays = filter_map (\k -> if w.ray_to.[k] != nowhere then Some (0 - 1 - k, w.ray_to.[k]) else None) (range 1 (w.net.rays.count - 1))
+  let all = of_ports ++ of_rays
+  let total = length all
+  g.wire_from <- array_of 0 (map fst all)
+  g.wire_to <- array_of 0 (map snd all)
+  let span i = distance (fst (start_of g i)) (fst (end_of g i))
+  let order = sort (\(a, _, _) (b, _, _) -> a - b) (mapi (\i (a, b) -> (span i, a, b)) all)
+  iteri (\i (_, a, b) ->
+    g.wire_from.[i] <- a
+    g.wire_to.[i] <- b
+    g.wire_at.[if a >= 0 then a else 4 * count - 1 - a] <- i) order
+  g.path_of <- array total (0 - 1)
+  let q = new_seeker total room
+  let queue = vec 0
+  for i = 0 to total - 1 do
+    speak_for g i
+    push queue i
+    q.price.[i] <- 14
+    let (a, h) = start_of g i
+    let (b, k) = end_of g i
+    q.first_turn.[i] <- a + 2 * heading_offset h
+    q.last_turn.[i] <- b - 2 * heading_offset k
+  let run i =
+    if i % 4000 == 0 then tell (str_concat [str_int i, " laid, ", str_int (queue.count - max i total), " displaced waiting"])
+    if i > total * 3 then fail "the wires cannot agree"
+    if i < queue.count then
+      lay_wire g q queue (vec_get queue i)
+      run (i + 1)
+  run 0
+  g.wire_length <- words total
+  for i = 0 to total - 1 do each_stretch g i (\a h b -> g.wire_length.[i] <- g.wire_length.[i] + distance a b)
+  tell (str_concat [str_int total, " wires, ", str_int g.bends_used, " bends, ", str_int (queue.count - total), " laid again"])
+
+-- find a way for wire i, take it, and queue again whoever was pushed aside
+lay_wire : Ground -> Seeker -> Vec Int -> Int -> Unit
+lay_wire (g : Ground) (q : Seeker) queue i =
+  let (c0, h0) = start_of g i
+  let (c1, h1) = end_of g i
+  q.me <- i
+  if not (seek q c0 h0 c1 h1) then
+    let at c =
+      let a = c - peek grid_cell
+      str_concat [str_int (urem a side_of_ground), " ", str_int (udiv a side_of_ground)]
+    fail (str_concat ["no way at all for wire ", str_int i, ", code ", str_int g.wire_from.[i], " at ", at c0, " heading ", str_int h0, " to ", str_int g.wire_to.[i], " at ", at c1, " heading ", str_int h1, ", steps ", str_int q.filled])
+  let displaced = ref []
+  let use c k =
+    let v = peek c
+    if line_taken v k then
+      let o = line_owner v k
+      if o != i && g.path_of.[o] >= 0 && not (mem_int o !displaced) then displaced := o :: !displaced
+  let bends = trace_back q c0 c1 h1 use
+  iter (take_up g) !displaced
+  ignore (trace_back q c0 c1 h1 (\c k -> take_line c k i))
+  forget_search q
+  note_path g i bends
+  iter (\o ->
+    speak_for g o
+    -- two rivals trade places until one finds a detour cheaper than the toll
+    q.price.[o] <- min 4000 (q.price.[o] * 5 / 4 + 4)
+    push queue o) !displaced
+
+-- ---------------------------------------------------------------- keeping a survey
+--
+-- A survey takes a while and always gives the same result, so whoever builds the
+-- world may keep it: all numbers of a ground in one array, and back.
+
+pack_ground : Ground -> Array Int
+pack_ground (g : Ground) =
+  let bends = words g.bends_used
+  blit g.bends 0 bends 0 g.bends_used
+  let parts = [g.px_of, g.py_of, g.turned, g.steps_of, g.feeds, g.ray_spot, g.exit_spot, g.wire_from, g.wire_to, g.path_of, g.wire_length, g.wire_at, bends, array_of 0 (concat_map (\(_, x, y, r) -> [x, y, r]) g.ring_centres)]
+  let out = words (fold (\n a -> n + len a + 1) 1 parts)
+  out.[0] <- g.bends_used
+  ignore (fold (\at a ->
+    out.[at] <- len a
+    blit a 0 out (at + 1) (len a)
+    at + 1 + len a) 1 parts)
+  out
+
+unpack_ground : Works -> Array Int -> Ground
+unpack_ground (w : Works) kept =
+  let parts = vec (words 0)
+  let go at = if at < len kept then
+      let a = words kept.[at]
+      blit kept (at + 1) a 0 (len a)
+      push parts a
+      go (at + 1 + len a)
+  go 1
+  let part i = vec_get parts i
+  let centres = part 13
+  let circles = mapi (\i (name, _, _) -> (name, centres.[3 * i], centres.[3 * i + 1], centres.[3 * i + 2])) w.net.rows
+  { works_of = w, px_of = part 0, py_of = part 1, turned = part 2, steps_of = part 3, feeds = part 4, ray_spot = part 5, exit_spot = part 6, wire_from = part 7, wire_to = part 8, path_of = part 9, wire_length = part 10, wire_at = part 11, bends = part 12, bends_used = kept.[0], ring_centres = circles }
+
+-- The grounds that this world has brought along: for which machine and by which surveyor, as a
+-- key, and the numbers.
+kept_grounds : Ref (List (String, Array Int))
+kept_grounds = ref []
+
+-- everything about a machine that the surveyor looks at, and the surveyor himself
+ground_key : Works -> String
+ground_key (w : Works) =
+  let n = w.net
+  let mix h x = (h * 31 + x) .^. (h >>> 17)
+  let mix_names h names = fold (\h s -> mix h (str_hash s)) h (vec_list names)
+  let h = fold mix (fold mix (fold mix 7 (array_list w.leads)) (array_list w.ray_to)) (vec_list n.elements)
+  let h = fold (\h (name, faces, cells) -> fold mix (mix (mix h (str_hash name)) faces) cells) (mix_names (mix_names h n.ray_names) n.exits) n.rows
+  let part name = match assoc name (stored_sources ()) with
+    | Some s -> str_hex (str_hash (snd (chapter_as_it_is (name, s))))
+    | None -> ""
+  join "-" ["ground", str_hex h, part "ground", part "wiring"]
+
+-- keep a ground by this key, beside a few others
+remember_ground : String -> Array Int -> Unit
+remember_ground key kept = kept_grounds := (key, kept) :: take 3 (filter (\(k, _) -> not (str_eq k key)) !kept_grounds)
+
+-- what the builder of this world has kept by some name; nothing if there is no such thing, or no
+-- builder any more
+recalled : String -> Array Int
+recalled key =
+  ask ask_recall (addr key) 0 0
+  let size = peek (door + 1)
+  let kept = words (max 0 size)
+  if size > 0 then ask ask_recall (addr key) (addr kept + 1) size
+  kept
+
+-- the ground of a machine, if it is known
+known_ground : Works -> Maybe Ground
+known_ground w =
+  let key = ground_key w
+  let kept = match assoc key !kept_grounds with
+    | Some a -> a
+    | None -> recalled key
+  if len kept == 0 then None else Some (unpack_ground w kept)
+
+-- bring the ground of another machine along, if the builder has it
+bring_ground : Works -> Unit
+bring_ground w =
+  let key = ground_key w
+  if is_none (assoc key !kept_grounds) then
+    let kept = recalled key
+    if len kept > 0 then remember_ground key kept
+
+-- The ground of a machine: as it is known, otherwise surveyed now. (A survey needs more room than
+-- a world full of proofs has left. So whoever builds the world has it made beforehand: see Worlds.)
+ground_for : Works -> (String -> Unit) -> Ground
+ground_for (w : Works) tell = match known_ground w with
+  | Some g -> g
+  | None ->
+    let g = survey w tell
+    let key = ground_key w
+    let kept = pack_ground g
+    ask ask_keep (addr key) (addr kept + 1) (len kept)
+    g

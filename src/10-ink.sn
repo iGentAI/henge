@@ -1,0 +1,461 @@
+-- Ink: every pixel, computed here.
+--
+-- Shapes are closed outlines given as edges in 1/256 pixel. For each edge we
+-- add to a buffer how much area it covers in each pixel it passes; running
+-- sums along a row then give exact coverage, which becomes opacity. One method
+-- draws letters, lines, discs and anything else.
+--
+-- Conventions: positions and sizes on the screen are in 1/256 pixel (24.8),
+-- scales have 16 fractional bits (16.16), colours are words 0xFFBBGGRR.
+
+picture = 0xE00000
+picture_room = 0x200000
+
+-- scratch space borrowed from the collector, usable while nothing is allocated
+scratch = 0xD80000
+scratch_size = 0x7f000
+
+door_width = 70
+door_height = 71
+
+-- the clip rectangle in pixels, kept in cells for speed
+clip_x0 = 32
+clip_y0 = 33
+clip_x1 = 34
+clip_y1 = 35
+
+-- ---------------------------------------------------------------- arithmetic
+
+-- product of two numbers with 16 fractional bits
+mulq a b = (mulh a b << 16) .|. ((a * b) >>> 16)
+
+-- a / b with 16 fractional bits, for |b| < 2^21
+ratio : Int -> Int -> Int
+ratio a b =
+  if b < 0 then ratio (0 - a) (0 - b)
+  else if a < 0 then 0 - ratio (0 - a) b
+  else
+    let q = udiv a b
+    let r = urem a b << 10
+    let r2 = urem r b << 6
+    (q << 16) + (udiv r b << 6) + udiv r2 b
+
+-- integer square root
+isqrt : Int -> Int
+isqrt n =
+  let go bit n r =
+    if bit == 0 then r
+    else if n >= r + bit then go (bit >> 2) (n - r - bit) ((r >> 1) + bit)
+    else go (bit >> 2) n (r >> 1)
+  go 0x40000000 n 0
+
+-- sines of multiples of 1/32 turn from 0 to a quarter, 16 fractional bits
+quarter_sines = array_of 0 [0, 12785, 25080, 36410, 46341, 54491, 60547, 64277, 65536]
+
+-- sine of an angle given in 1/65536 turns, 16 fractional bits
+sine : Int -> Int
+sine a =
+  let t = a .&. 0xffff
+  if t >= 0x8000 then 0 - sine_half (t - 0x8000) else sine_half t
+
+sine_half t = if t > 0x4000 then sine_quarter (0x8000 - t) else sine_quarter t
+
+-- odd polynomial on a quarter turn; error below 1/8000
+sine_quarter t =
+  let x = t << 2
+  let x2 = mulq x x
+  mulq x (102944 + mulq x2 (0 - 42334 + mulq x2 (5222 - mulq x2 296)))
+
+cosine a = sine (a + 0x4000)
+
+-- ---------------------------------------------------------------- plain rectangles
+
+rgb r g b = 0xff000000 .|. (b << 16) .|. (g << 8) .|. r
+
+set_clip x0 y0 x1 y1 =
+  poke clip_x0 (max 0 x0)
+  poke clip_y0 (max 0 y0)
+  poke clip_x1 (min (peek door_width) x1)
+  poke clip_y1 (min (peek door_height) y1)
+
+no_clip () = set_clip 0 0 0x7fff 0x7fff
+
+-- run f drawing only inside a rectangle (and inside the present clip)
+clipped : Int -> Int -> Int -> Int -> (Unit -> a) -> Unit
+clipped x0 y0 x1 y1 f =
+  let a = peek clip_x0
+  let b = peek clip_y0
+  let c = peek clip_x1
+  let d = peek clip_y1
+  set_clip (max a x0) (max b y0) (min c x1) (min d y1)
+  if peek clip_x0 < peek clip_x1 && peek clip_y0 < peek clip_y1 then ignore (f ())
+  set_clip a b c d
+
+-- mix colour c into pixel p with opacity a (0..256)
+blend_pixel p rb g a =
+  let d = peek p
+  let n = 256 - a
+  poke p (0xff000000 .|. ((((d .&. 0xff00ff) * n + rb * a) >>> 8) .&. 0xff00ff) .|. ((((d .&. 0xff00) * n + g * a) >>> 8) .&. 0xff00))
+
+-- words p .. e-1 become c, eight at a time
+fill_row p e c =
+  let mut q = p
+  let stop = e - 7
+  while q < stop do
+    poke q c
+    poke (q + 1) c
+    poke (q + 2) c
+    poke (q + 3) c
+    poke (q + 4) c
+    poke (q + 5) c
+    poke (q + 6) c
+    poke (q + 7) c
+    q <- q + 8
+  while q < e do
+    poke q c
+    q <- q + 1
+
+-- Mix colour c into every `step`-th word from p up to e. The masks are variables only
+-- so that they stay in registers; the two halves of a pixel are mixed two at a time.
+blend_run : Int -> Int -> Int -> Int -> Int -> Unit
+blend_run p e step c a =
+  let n = 256 - a
+  let mut low = 0xff00ff
+  let mut high = 0xff00ff00
+  let rb = (c .&. 0xff00ff) * a
+  let ag = ((c >>> 8) .&. 0xff00ff) * a
+  let mut q = p
+  while q < e do
+    let d = peek q
+    poke q ((((d .&. low) * n + rb >>> 8) .&. low) .|. (((d >>> 8 .&. low) * n + ag) .&. high))
+    q <- q + step
+
+blend_row p e c a = blend_run p e 1 c a
+
+fill_run : Int -> Int -> Int -> Int -> Unit
+fill_run p e step c = if p < e then
+    poke p c
+    fill_run (p + step) e step c
+
+-- a rectangle in whole pixels, with opacity 0..256
+rect : Int -> Int -> Int -> Int -> Int -> Int -> Unit
+rect x0 y0 x1 y1 c a =
+  let x0 = max x0 (peek clip_x0)
+  let y0 = max y0 (peek clip_y0)
+  let x1 = min x1 (peek clip_x1)
+  let y1 = min y1 (peek clip_y1)
+  let w = peek door_width
+  if x0 >= x1 || y0 >= y1 then ()
+  else if x1 - x0 <= 2 then
+    -- a thin upright line is drawn downwards
+    for x = x0 to x1 - 1 do
+      let p = picture + y0 * w + x
+      let e = p + (y1 - y0) * w
+      if a >= 256 then fill_run p e w c else blend_run p e w c a
+  else
+    for y = y0 to y1 - 1 do
+      let p = picture + y * w
+      if a >= 256 then fill_row (p + x0) (p + x1) c else blend_row (p + x0) (p + x1) c a
+
+-- ---------------------------------------------------------------- outlines
+
+-- edges waiting to be filled: x0 y0 x1 y1 in 1/256 pixel
+type Outline = { edges : Array Int, mut used_words : Int }
+
+outline : Outline
+outline = { edges = words 65536, used_words = 0 }
+
+edge : Int -> Int -> Int -> Int -> Unit
+edge x0 y0 x1 y1 =
+  let n = outline.used_words
+  if y0 != y1 && n + 4 <= len outline.edges then
+    let p = addr outline.edges + 1 + n
+    poke p x0
+    poke (p + 1) y0
+    poke (p + 2) x1
+    poke (p + 3) y1
+    outline.used_words <- n + 4
+
+-- integral of the fraction of a slanted line lying left of t, where u = t - start
+-- and inv = 1 / width
+ramp u width inv = if u <= 0 then 0 else if u >= width then u - (width >> 1) else mulq (mulq u inv) u >> 1
+
+-- One edge within one row. It crosses from xa to xb (16.16 pixels) while
+-- descending d/256 of the row. Adds changes of coverage to the row's buffer.
+add_span : Int -> Int -> Int -> Int -> Int -> Unit
+add_span row w xa xb d =
+  let lim = w << 16
+  let x0 = clamp 0 lim (min xa xb)
+  let x1 = clamp 0 lim (max xa xb)
+  let i0 = x0 >> 16
+  if x1 <= (i0 + 1) << 16 then
+    let right = d * ((((x0 + x1) >> 1) - (i0 << 16)) >> 8)
+    let p = row + i0
+    poke p (peek p + (d << 8) - right)
+    poke (p + 1) (peek (p + 1) + right)
+  else
+    let width = x1 - x0
+    let inv = ratio 65536 (width >> 8) >> 8
+    let last_i = (x1 + 65535) >> 16
+    let go i before covered =
+      if i > last_i then ()
+      else
+        let g = ramp (((i + 1) << 16) - x0) width inv
+        let c = d * ((g - before) >> 8)
+        let p = row + i
+        poke p (peek p + c - covered)
+        go (i + 1) g c
+    go i0 0 0
+
+add_edge : Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Unit
+add_edge acc w h x0 y0 x1 y1 dir =
+  let bottom = min y1 (h << 8)
+  let top = max y0 0
+  if top < bottom then
+    let dx = x1 - x0
+    let dy = y1 - y0
+    -- flat edges have slopes too large for 16 fractional bits; they use 8
+    let flat = abs dx >= dy * 64
+    let slope = if flat then (dx << 8) / dy else ratio dx dy
+    let step k = if flat then slope * k else mulq slope (k << 8)
+    let go y x =
+      if y < bottom then
+        let r = y >> 8
+        let y2 = min ((r + 1) << 8) bottom
+        let x2 = x + step (y2 - y)
+        add_span (acc + r * (w + 2)) w x x2 ((y2 - y) * dir)
+        go y2 x2
+    go top ((x0 << 8) + step (top - y0))
+
+-- the first place at or after q whose word is not zero, or e
+skip_zeros : Int -> Int -> Int
+skip_zeros q e =
+  if q + 8 <= e && (peek q .|. peek (q + 1) .|. peek (q + 2) .|. peek (q + 3) .|. peek (q + 4) .|. peek (q + 5) .|. peek (q + 6) .|. peek (q + 7)) == 0 then skip_zeros (q + 8) e
+  else if q >= e || peek q != 0 then q
+  else skip_zeros (q + 1) e
+
+-- Turn a row of coverage changes into pixels. Where nothing changes the coverage
+-- stays the same, so whole stretches are filled at once.
+paint_row : Int -> Int -> Int -> Int -> Int -> Unit
+paint_row p q e c a =
+  let go p q sum =
+    if q < e then
+      let s = sum + peek q
+      let next = skip_zeros (q + 1) e
+      let k = (min 256 (abs s >> 8) * a) >> 8
+      let p2 = p + next - q
+      if k >= 256 then fill_row p p2 c
+      else if k > 0 then blend_row p p2 c k
+      go p2 next s
+  go p q 0
+
+-- fill the outline collected so far with colour c and opacity a, and forget it
+fill_outline : Int -> Int -> Unit
+fill_outline c a =
+  let p = addr outline.edges + 1
+  let e = p + outline.used_words
+  outline.used_words <- 0
+  -- bounds in pixels
+  let bound q x0 y0 x1 y1 = if q >= e then fill_bounded p e (max (peek clip_x0) (x0 >> 8)) (max (peek clip_y0) (y0 >> 8)) (min (peek clip_x1) ((x1 >> 8) + 1)) (min (peek clip_y1) ((y1 >> 8) + 1)) c a
+    else bound (q + 2) (min x0 (peek q)) (min y0 (peek (q + 1))) (max x1 (peek q)) (max y1 (peek (q + 1)))
+  if e > p then bound p 0x3fffffff 0x3fffffff (0 - 0x3fffffff) (0 - 0x3fffffff)
+
+fill_bounded : Int -> Int -> Int -> Int -> Int -> Int -> Int -> Int -> Unit
+fill_bounded p e x0 y0 x1 y1 c a =
+  let w = x1 - x0
+  if w > 0 && y1 > y0 then
+    -- as many rows at a time as the scratch space holds
+    let rows = min (y1 - y0) (scratch_size / (w + 2))
+    cover_edges p e x0 y0 w rows
+    let pw = peek door_width
+    for r = 0 to rows - 1 do
+      let q = scratch + r * (w + 2)
+      paint_row (picture + (y0 + r) * pw + x0) q (q + w) c a
+    fill_bounded p e x0 (y0 + rows) x1 y1 c a
+
+-- coverage changes of all edges for a window of w by h pixels at x0, y0
+cover_edges : Int -> Int -> Int -> Int -> Int -> Int -> Unit
+cover_edges p e x0 y0 w h =
+  fill_row scratch (scratch + h * (w + 2)) 0
+  let ox = x0 << 8
+  let oy = y0 << 8
+  let go q = if q < e then
+      let ax = peek q - ox
+      let ay = peek (q + 1) - oy
+      let bx = peek (q + 2) - ox
+      let by = peek (q + 3) - oy
+      if ay < by then add_edge scratch w h ax ay bx by 1 else add_edge scratch w h bx by ax ay (0 - 1)
+      go (q + 4)
+  go p
+
+-- ---------------------------------------------------------------- shapes
+
+-- corners of a regular 16-gon around each disc
+disc_x = array_of 0 (map (\i -> cosine (i * 4096)) (range 0 16))
+disc_y = array_of 0 (map (\i -> sine (i * 4096)) (range 0 16))
+
+-- add a disc to the outline
+add_disc : Int -> Int -> Int -> Unit
+add_disc x y r =
+  let step = if r < 600 then 2 else 1
+  let go i = if i < 16 then
+      let j = i + step
+      edge (x + mulq r disc_x.[i]) (y + mulq r disc_y.[i]) (x + mulq r disc_x.[j]) (y + mulq r disc_y.[j])
+      go j
+  if r < 8000 then go 0 else add_big_disc x y r 64
+
+add_big_disc x y r n =
+  let at i = (x + mulq r (cosine (i * 65536 / n)), y + mulq r (sine (i * 65536 / n)))
+  for i = 0 to n - 1 do
+    let (a, b) = at i
+    let (c, d) = at (i + 1)
+    edge a b c d
+
+-- add a straight stroke with square ends; half is half its width
+add_stroke : Int -> Int -> Int -> Int -> Int -> Unit
+add_stroke x0 y0 x1 y1 half =
+  let dx = x1 - x0
+  let dy = y1 - y0
+  let s = if abs dx + abs dy > 20000 then 8 else 0
+  let l = isqrt ((dx >> s) * (dx >> s) + (dy >> s) * (dy >> s)) << s
+  if l > 0 then
+    let nx = half * (0 - dy >> s) / (l >> s)
+    let ny = half * (dx >> s) / (l >> s)
+    edge (x0 + nx) (y0 + ny) (x0 - nx) (y0 - ny)
+    edge (x0 - nx) (y0 - ny) (x1 - nx) (y1 - ny)
+    edge (x1 - nx) (y1 - ny) (x1 + nx) (y1 + ny)
+    edge (x1 + nx) (y1 + ny) (x0 + nx) (y0 + ny)
+
+-- add a closed polygon; orientation is the caller's business
+add_polygon : List (Int, Int) -> Unit
+add_polygon ps = match ps with
+  | [] -> ()
+  | (fx, fy) :: _ ->
+    let go ps = match ps with
+      | (ax, ay) :: ((bx, by) :: _ as r) ->
+        edge ax ay bx by
+        go r
+      | [(ax, ay)] -> edge ax ay fx fy
+      | [] -> ()
+    go ps
+
+-- add a rectangle with rounded corners (or sharp ones, if r is 0)
+add_round_rect : Int -> Int -> Int -> Int -> Int -> Unit
+add_round_rect x0 y0 x1 y1 r =
+  let r = min r (min (x1 - x0) (y1 - y0) >> 1)
+  if r <= 0 then
+    edge x1 y0 x1 y1
+    edge x0 y1 x0 y0
+  else
+    let corner cx cy from =
+      for i = 0 to 3 do
+        let a = from + i
+        let b = a + 1
+        edge (cx + mulq r disc_x.[a]) (cy + mulq r disc_y.[a]) (cx + mulq r disc_x.[b]) (cy + mulq r disc_y.[b])
+    corner (x1 - r) (y1 - r) 0
+    corner (x0 + r) (y1 - r) 4
+    corner (x0 + r) (y0 + r) 8
+    corner (x1 - r) (y0 + r) 12
+    edge x1 (y0 + r) x1 (y1 - r)
+    edge x0 (y1 - r) x0 (y0 + r)
+
+disc x y r c a = if r > 51200 && a >= 256 then large_disc x y r c
+  else
+    add_disc x y r
+    fill_outline c a
+
+-- corners enough to make a circle of this radius look round: no side is further from it
+-- than a fifth of a pixel
+sides_for r = if r < 40000 then 64 else if r < 160000 then 128 else if r < 640000 then 256 else 512
+
+-- A large disc is nearly all inside. Only its caps are drawn by an outline; of every row
+-- between them only the ends are looked at, in two halves, and the rest is filled.
+large_disc : Int -> Int -> Int -> Int -> Unit
+large_disc x y r c =
+  let cap = r - (r >> 3)
+  let upper = y - cap >> 8
+  let lower = y + cap >> 8
+  let w = peek door_width
+  let outlined y0 y1 = clipped 0 y0 w y1 (\() ->
+    add_big_disc x y r (sides_for r)
+    fill_outline c 256)
+  outlined (0 - 1) upper
+  outlined lower screen_limit
+  let x0 = peek clip_x0
+  let x1 = peek clip_x1
+  let rb = c .&. 0xff00ff
+  let g = c .&. 0xff00
+  -- half the width at a height, by Pythagoras
+  let chord v =
+    let t = ratio (v - y) r >> 1
+    mulq r (isqrt (max 0 (0x3fffffff - t * t)) << 1)
+  for j = max upper (peek clip_y0) to min lower (peek clip_y1) - 1 do
+    let h1 = chord (j * 256 + 64)
+    let h2 = chord (j * 256 + 192)
+    let wide = max h1 h2
+    let thin = min h1 h2
+    let row = picture + j * w
+    let a = x - wide >> 8
+    let b = (x - thin + 255) >> 8
+    let d = x + thin >> 8
+    let e = (x + wide + 255) >> 8
+    for i = max a x0 to min b x1 - 1 do blend_pixel (row + i) rb g (clamp 0 256 (i * 256 + 256 - x + h1) + clamp 0 256 (i * 256 + 256 - x + h2) >> 1)
+    if max b x0 < min d x1 then fill_row (row + max b x0) (row + min d x1) c
+    for i = max (max b d) x0 to min e x1 - 1 do blend_pixel (row + i) rb g (clamp 0 256 (x + h1 - i * 256) + clamp 0 256 (x + h2 - i * 256) >> 1)
+
+line x0 y0 x1 y1 width c a =
+  add_stroke x0 y0 x1 y1 (width >> 1)
+  fill_outline c a
+
+-- only the bands that hold the corners need an outline; the rest is a plain rectangle
+round_rect x0 y0 x1 y1 r c a =
+  let top = (y0 + r + 255) >> 8
+  let bottom = (y1 - r) >> 8
+  if bottom - top > 8 then
+    let band y y2 = clipped 0 y (screen_limit) y2 (\() ->
+      add_round_rect x0 y0 x1 y1 r
+      fill_outline c a)
+    band 0 top
+    band bottom screen_limit
+    let left = (x0 + 128) >> 8
+    let right = (x1 + 128) >> 8
+    rect left top right bottom c a
+  else
+    add_round_rect x0 y0 x1 y1 r
+    fill_outline c a
+
+screen_limit = 0x7fff
+
+-- A ring of the given width. There is little to it but much within it, so a large one is
+-- painted in short pieces, each in a small box of its own.
+ring : Int -> Int -> Int -> Int -> Int -> Int -> Unit
+ring x y r width c a =
+  let n = sides_for r
+  let inner = r - width
+  let large = r > 10000
+  let x0 = peek clip_x0 << 8
+  let y0 = peek clip_y0 << 8
+  let x1 = peek clip_x1 << 8
+  let y1 = peek clip_y1 << 8
+  -- from corner i, outside at (ax, ay) and inside at (bx, by), to the next
+  let go i ax ay bx by = if i < n then
+      let co = cosine ((i + 1) * 65536 / n)
+      let si = sine ((i + 1) * 65536 / n)
+      let cx = x + mulq r co
+      let cy = y + mulq r si
+      let dx = x + mulq inner co
+      let dy = y + mulq inner si
+      if large then
+        -- (is any of this piece to be seen?)
+        if max ax cx + width >= x0 && min ax cx - width <= x1 && max ay cy + width >= y0 && min ay cy - width <= y1 then
+          edge ax ay cx cy
+          edge cx cy dx dy
+          edge dx dy bx by
+          edge bx by ax ay
+          fill_outline c a
+      else
+        edge ax ay cx cy
+        edge dx dy bx by
+      go (i + 1) cx cy dx dy
+  go 0 (x + r) y (x + inner) y
+  if not large then fill_outline c a

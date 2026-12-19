@@ -1,0 +1,247 @@
+-- Certainty: what is always so of light and stones.
+--
+-- The elements here are read from the same texts the mechanism is laid from, and the
+-- column of the adder is the same program that is turned into stones. So these are
+-- theorems about the henge that stands on this plain.
+
+-- ---------------------------------------------------------------- the law
+
+side_ty = TyOp "Side" []
+
+-- the four sides of a stone
+side_shape = made_by "Side" [] [("W", []), ("N", []), ("E", []), ("S", [])]
+
+side_free =
+  side_shape
+  freeness "Side"
+
+-- the next side one way round, and the other
+after_defs =
+  side_shape
+  recursive "after" "Side → Side" ["after W = N", "after N = E", "after E = S", "after S = W"]
+
+before_defs =
+  side_shape
+  recursive "before" "Side → Side" ["before W = S", "before N = W", "before E = N", "before S = E"]
+
+-- The law: a stone that holds s sends light entering by side x out by side turn s x, and then
+-- holds ¬s. It is not written down here once more. The line by which light goes in this world
+-- (`the_law` in Circuits) is tried, for both ways a stone can lean and for all four sides; and
+-- what it does is what is meant.
+turn_defs =
+  after_defs
+  before_defs
+  let sides = ["W", "N", "E", "S"]
+  let found s name =
+    let ways = map (\x -> the_law s x .&. 3) (range 0 3)
+    if ways == [1, 2, 3, 0] then ("after", [])
+    else if ways == [3, 0, 1, 2] then ("before", [])
+    else (name, recursive name "Side → Side" (map (\(x, y) -> str_concat [name, " ", x, " = ", nth sides y]) (zip sides ways)))
+  let (leaning, defs1) = found 1 "leaning"
+  let (upright, defs0) = found 0 "upright"
+  recursive "turn" "Bool → Side → Side" [str_concat ["turn T x = ", leaning, " x"], str_concat ["turn F x = ", upright, " x"]] ++ defs1 ++ defs0
+
+law_defs = turn_defs ++ after_defs ++ before_defs
+
+law_runs_back = theorem "law_runs_back" "turn (¬s) (turn s x) = x" [all_values, rewrite law_defs, rewrite law_defs, rewrite law_defs, rewrite law_defs, rewrite law_defs, rewrite law_defs, rewrite law_defs, rewrite law_defs]
+
+nothing_is_lost = theorem "nothing_is_lost" "turn s x = turn s y ⇒ x = y" [and_then all_values (rewrite (law_defs ++ side_free))]
+
+-- ---------------------------------------------------------------- light among a few stones
+
+pair_shape = made_by "×" ["a", "b"] [(",", [TyVar "a", TyVar "b"])]
+
+fst_defs =
+  pair_shape
+  recursive "fst" "a × b → a" ["fst (x, y) = x"]
+
+snd_defs =
+  pair_shape
+  recursive "snd" "a × b → b" ["snd (x, y) = y"]
+
+-- where light arrives: at a side of a stone, or outside by a way out
+place_shape =
+  num_shape
+  side_shape
+  made_by "Place" [] [("At", [num_ty, side_ty]), ("Out", [num_ty])]
+
+-- what stone i of two holds, and the two after it was struck
+holds_defs =
+  num_shape
+  fst_defs
+  snd_defs
+  recursive "holds" "Num → Bool × Bool → Bool" ["holds 0 p = fst p", "holds (Suc i) p = snd p"]
+
+struck_defs =
+  num_shape
+  fst_defs
+  snd_defs
+  not_defs
+  recursive "struck" "Num → Bool × Bool → Bool × Bool" ["struck 0 p = (¬fst p, snd p)", "struck (Suc i) p = (fst p, ¬snd p)"]
+
+onward_defs =
+  place_shape
+  holds_defs
+  struck_defs
+  turn_defs
+  recursive "onward" "Place → ((Place → Bool × Bool → Place × (Bool × Bool)) → ((Num → Side → Place) → (Bool × Bool → Place × (Bool × Bool))))" [
+    "onward (At i x) k w p = k (w i (turn (holds i p) x)) (struck i p)",
+    "onward (Out e) k w p = (Out e, p)"]
+
+-- light n w x p: where light that arrives at x, among two stones that hold p and are
+-- joined by the wires w, is after at most n strikes, and what the stones hold then
+light_defs =
+  onward_defs
+  recursive "light" "Num → (Num → Side → Place) → Place → Bool × Bool → Place × (Bool × Bool)" [
+    "light 0 w x p = (x, p)",
+    "light (Suc n) w x p = onward x (light n w) w p"]
+
+light_laws = concat [light_defs, onward_defs, holds_defs, struck_defs, fst_defs, snd_defs, law_defs]
+
+-- The wires of an element, read from its text (see Circuits): a function from a stone
+-- and the side by which light leaves it to the place where it arrives. The ways out are
+-- numbered in the order given.
+wires_of : String -> String -> String -> List Thm
+wires_of name element outs =
+  place_shape
+  let parts = split_at_spaces element
+  let side c = chr c
+  let place p i = str_concat ["At ", chr (str_at p i), " ", side (str_at p (i + 1))]
+  let goal stone s = match find (\p -> str_at p 2 == '>' && str_at p 0 == '0' + stone && str_eq (chr (str_at p 1)) s) (filter (\p -> str_len p > 3) parts) with
+    | Some p -> if str_len p == 4 then "Out " ^ str_int (str_index outs (str_at p 3) 0) else place p 3
+    | None -> "Out 9"
+  let of_stone i =
+    let f = str_concat [name, "_", str_int i]
+    recursive f "Side → Place" (map (\s -> str_concat [f, " ", s, " = ", goal i s]) ["W", "N", "E", "S"])
+  let w0 = of_stone 0
+  let w1 = of_stone 1
+  concat [w0, w1, recursive name "Num → Side → Place" [str_concat [name, " 0 x = ", name, "_0 x"], str_concat [name, " (Suc i) x = ", name, "_1 x"]]]
+
+cell_wires = wires_of "cell" element_cell "ab"
+
+ask_wires = wires_of "ask" element_ask "abv"
+
+meet_wires = wires_of "meet" element_meet "ov"
+
+gate_wires = wires_of "gate" element_gate "qbd"
+
+turn_wires = wires_of "turning" element_turn "v"
+
+by_walking wires = [and_then all_values (rewrite (wires ++ light_laws))]
+
+-- Light that carries b (by the side it comes in) meets a stone that holds s: the light
+-- goes on with s, and the stone holds b.
+cell_exchanges = theorem "cell_exchanges" "light 4 cell (At 0 (if b then S else W)) (s, t) = (Out (if s then 1 else 0), (b, t))" (by_walking cell_wires)
+
+turn_flips = theorem "turn_flips" "light 4 turning (At 0 W) (s, t) = (Out 0, (¬s, t))" (by_walking turn_wires)
+
+-- Light can ask a bit: it leaves by one way or another, and the bit is as it was.
+ask_asks = theorem "ask_asks" "light 8 ask (At 0 W) (s, s) = (Out (if s then 1 else 0), (s, s))" (by_walking ask_wires)
+
+ask_flips = theorem "ask_flips" "light 8 ask (At 0 E) (s, s) = (Out 2, (¬s, ¬s))" (by_walking ask_wires)
+
+-- Two ways can meet again where the same bit is asked: which way light came is not lost,
+-- because the bit still says it.
+meet_meets = theorem "meet_meets" "light 8 meet (At 0 (if s then E else W)) (s, s) = (Out 0, (s, s))" (by_walking meet_wires)
+
+meet_flips = theorem "meet_flips" "light 8 meet (At 0 S) (s, s) = (Out 1, (¬s, ¬s))" (by_walking meet_wires)
+
+-- Two callers share one part: each gets its light back, and the gate forgets them.
+gate_returns_one = theorem "gate_returns_one" "light 8 gate (At 1 W) (snd (light 8 gate (At 0 W) (F, F))) = (Out 1, (F, F)) ∧ fst (light 8 gate (At 0 W) (F, F)) = Out 0" (by_walking gate_wires)
+
+gate_returns_other = theorem "gate_returns_other" "light 8 gate (At 1 W) (snd (light 8 gate (At 0 S) (F, F))) = (Out 2, (F, F)) ∧ fst (light 8 gate (At 0 S) (F, F)) = Out 0" (by_walking gate_wires)
+
+-- ---------------------------------------------------------------- a column of the adder
+
+-- What a program for light does to its bits, as terms: each bit has a name and a term
+-- for what it holds.
+carry_acts : List Act -> List (String, Term) -> List (String, Term)
+carry_acts acts bits =
+  let get (b : Bit) bits = match assoc b.bit_name bits with
+    | Some t -> t
+    | None -> fail ("a bit without a value: " ^ b.bit_name)
+  let put (b : Bit) t bits = map (\(n, u) -> if str_eq n b.bit_name then (n, t) else (n, u)) bits
+  let if_term c a b = App (App (App (Const "if" (hty "Bool → Bool → Bool → Bool")) c) a) b
+  let one bits act = match act with
+    | Flip b -> put b (negation (get b bits)) bits
+    | Copy a b -> put b (make_comb2 "⊕" (get b bits) (get a bits)) bits
+    | If a yes no ->
+      let c = get a bits
+      map (\((n, y), (_, z)) -> (n, if same_term y z then y else if_term c y z)) (zip (carry_acts yes bits) (carry_acts no bits))
+    | _ -> fail "an act whose meaning the logic does not know"
+  fold one bits acts
+
+-- the column of Mechanism, carried out on bits a, b and c, with nothing in g
+column_result : List (String, Term)
+column_result =
+  let n = new_net the_kit
+  let a = new_bit n "a"
+  let b = new_bit n "b"
+  let c = new_bit n "c"
+  let g = new_bit n "g"
+  carry_acts (add_column a b c g) [("a", Named "a" bool_ty), ("b", Named "b" bool_ty), ("c", Named "c" bool_ty), ("g", fls)]
+
+result_of name = match assoc name column_result with
+  | Some t -> t
+  | None -> fail name
+
+of_three t = close_over "a" bool_ty (close_over "b" bool_ty (close_over "c" bool_ty t))
+
+-- what is left in a, and the carry left in c, as the stones do it
+sum_def =
+  xor_defs
+  if_defs
+  equation_of (name_for "sum" (of_three (result_of "a"))) 3
+
+carry_def =
+  xor_defs
+  if_defs
+  equation_of (name_for "carry" (of_three (result_of "c"))) 3
+
+bit_defs =
+  num_shape
+  recursive "bit" "Bool → Num" ["bit T = 1", "bit F = 0"]
+
+column_adds =
+  sum_def
+  carry_def
+  theorem "column_adds" "bit (sum a b c) + (bit (carry a b c) + bit (carry a b c)) = bit a + bit b + bit c" [and_then all_values (rewrite (sum_def :: carry_def :: bit_defs ++ add_defs))]
+
+-- The column leaves something behind: in g is the carry as it was before. This is the
+-- trace that the light of dawn has to take away.
+trace_def =
+  xor_defs
+  if_defs
+  equation_of (name_for "trace" (of_three (result_of "g"))) 3
+
+column_leaves_trace = theorem "column_leaves_trace" "trace a b c ⇔ c" [and_then all_values (rewrite [trace_def])]
+
+-- ---------------------------------------------------------------- adding
+
+-- the number that bits stand for, lowest first
+value_defs =
+  bit_defs
+  add_defs
+  list_shape
+  recursive "value" "List Bool → Num" ["value [] = 0", "value (b :: bs) = bit b + (value bs + value bs)"]
+
+-- two words side by side, added column by column; the last carry is the highest bit
+added_defs =
+  sum_def
+  carry_def
+  fst_defs
+  snd_defs
+  list_shape
+  recursive "added" "List (Bool × Bool) → Bool → List Bool" [
+    "added [] c = [c]",
+    "added (p :: ps) c = sum (fst p) (snd p) c :: added ps (carry (fst p) (snd p) c)"]
+
+adding_laws = concat [[sum_def, carry_def], added_defs, value_defs, bit_defs, map_defs, fst_defs, snd_defs]
+
+stones_add = theorem "stones_add" "∀c. value (added ps c) = value (map fst ps) + value (map snd ps) + bit c" [
+  induction "ps",
+  rewrite (adding_laws ++ add_defs ++ [add_zero]),
+  intro,
+  using (concat [added_defs, value_defs, map_defs]),
+  induction "p",
+  and_then all_values (and_then (rewrite adding_laws) (rewrite (adding_laws ++ sum_laws)))]

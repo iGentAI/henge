@@ -1,0 +1,321 @@
+-- Proving: finding out why, by hand.
+--
+-- To prove something is to take it apart until what is left is plain. Here one does that by
+-- pressing buttons: the world offers the moves that would change anything, one makes one
+-- of them, and sees what is still to be shown. In the end the kernel puts the theorem
+-- together, or says what is wrong. It need not trust anybody.
+
+-- what words mean: for each constant, how it is written and the equations that define it
+meanings : Unit -> List (String, (String, List Thm))
+meanings () = [
+  ("append", ("++", append_defs)), ("length", ("length", length_defs)), ("rev", ("rev", rev_defs)), ("rev_onto", ("rev_onto", rev_onto_defs)),
+  ("map", ("map", map_defs)), ("filter", ("filter", filter_defs)), ("every", ("every", every_defs)), ("exists", ("exists", exists_defs)),
+  ("fold", ("fold", fold_defs)), ("foldr", ("foldr", foldr_defs)), ("∘", ("∘", [compose_def])), ("+", ("+", add_defs)), ("*", ("*", mul_defs)),
+  ("turn", ("turn", law_defs)), ("after", ("after", after_defs)), ("before", ("before", before_defs)), ("bit", ("bit", bit_defs)), ("value", ("value", value_defs))]
+
+-- a move: what it says on its button, and the tactic
+type Move = { move_says : String, tactic : Tactic }
+
+-- where a proof stands: the goals that are open, and how their theorems make the whole
+type Standing = { open_now : List Goal, whole_from : List Thm -> Thm, made_so_far : List Move }
+
+type Bench = {
+  mut to_show : Term,
+  mut said_so : String,
+  -- the present standing first, then those before it
+  mut standings : List Standing,
+  mut offers : List Move,
+  mut outcome : String,
+  mut went_well : Bool,
+  mut done_by : Maybe Thm,
+  statement_line : Editor,
+  -- which of the puzzles it is, or -1
+  mut puzzle_at : Int
+}
+
+-- statements to try, the later ones harder; some need what was shown before
+to_try : List String
+to_try = [
+  "p ∧ q ⇒ q ∧ p",
+  "xs ++ [] = xs",
+  "n + 0 = n",
+  "(xs ++ ys) ++ zs = xs ++ (ys ++ zs)",
+  "length (xs ++ ys) = length xs + length ys",
+  "map f (xs ++ ys) = map f xs ++ map f ys",
+  "m + n = n + m",
+  "every p (xs ++ ys) ⇔ every p xs ∧ every p ys",
+  "length (rev xs) = length xs",
+  "turn (¬s) (turn s x) = x",
+  "rev (xs ++ ys) = rev ys ++ rev xs",
+  "rev (rev xs) = xs"]
+
+solved : Array Int
+solved = words (length to_try)
+
+-- signs that no keyboard has, written with those that all have
+with_signs : String -> String
+with_signs s =
+  let put_for s (a, b) =
+    let i = str_search s a 0
+    if i < 0 then s else put_for (str_concat [str_sub s 0 i, b, str_sub s (i + str_len a) (str_len s - i - str_len a)]) (a, b)
+  fold put_for s [("<=>", "⇔"), ("=>", "⇒"), ("/\\", "∧"), ("\\/", "∨"), ("!=", "≠"), ("~", "¬"), ("forall ", "∀"), ("exists ", "∃")]
+
+-- ---------------------------------------------------------------- moves
+
+constants_in : Term -> List String -> List String
+constants_in t seen = match t with
+  | Const c _ -> if mem_str c seen then seen else c :: seen
+  | App f x -> constants_in x (constants_in f seen)
+  | Lam _ _ b -> constants_in b seen
+  | _ -> seen
+
+same_goal : Goal -> Goal -> Bool
+same_goal (Goal g1 a) (Goal g2 b) = same_term a b && length g1 == length g2
+
+-- something given is against something else that is given
+clash : Tactic
+clash (Goal given t) =
+  let says p = find (\th -> same_term (said th) p) given
+  let against th = match said th with
+    | Const "F" _ -> Some (absurd t th)
+    | App (Const "¬" _) p -> (match says p with
+      | Some yes -> Some (absurd t (not_elim th yes))
+      | None -> None)
+    | _ -> None
+  match find_map against given with
+    | Some th -> ([], \ths -> th)
+    | None -> fail "nothing given is against anything else that is given"
+
+-- p ∧ q is given: then both are
+take_given_apart : Tactic
+take_given_apart (Goal given t) =
+  let is_both th = match said th with
+    | App (App (Const "∧" _) _) _ -> True
+    | _ -> False
+  match find is_both given with
+    | None -> fail "nothing to take apart"
+    | Some th ->
+      let rest = filter (\o -> not (same o th)) given
+      ([Goal (rest ++ [conj_left th, conj_right th]) t], head)
+
+-- the theorems that may be used: of those that stand in the chapters on numbers, programs and
+-- the law, all but those from which the statement itself was made, or it would be no puzzle; and
+-- those that were proved by hand
+laws_for : Term -> List Lintel
+laws_for t =
+  let go (ls : List Lintel) = match ls with
+    | [] -> []
+    | l :: r -> if same_statement (said l.lintel_thm) t then [] else l :: go r
+  let plain (l : Lintel) = match get_global l.lintel_name with
+    | Some (g : Global) -> mem_str g.home ["theorems", "certainty"]
+    | None -> False
+  let standing = filter (\(l : Lintel) -> still_stands l) !lintels
+  go (filter plain standing) ++ filter (\(l : Lintel) -> l.lintel_born == 0 && not (same_statement (said l.lintel_thm) t)) standing
+
+-- the same but for the names of variables
+same_statement : Term -> Term -> Bool
+same_statement a b = not (is_none (term_match [] a b)) && not (is_none (term_match [] b a))
+
+-- The moves that would change anything, in the order in which one might think of them.
+-- Whatever a move leaves is tidied, as T ∧ p to p; a move must do more than that.
+moves_for : Term -> Goal -> List Move
+moves_for whole (Goal given t as g) =
+  let tidied = rewrite []
+  let move says tac = { move_says = says, tactic = and_then tac tidied }
+  let (plain, _) = tidied g
+  let same_goals gs os = length gs == length os && every (\(a, b) -> same_goal a b) (zip gs os)
+  let useful (m : Move) = try not (same_goals (fst (m.tactic g)) plain) with
+    | _ -> False
+  let name v = match v with
+    | Named x _ -> x
+    | _ -> ""
+  let has_parts v = match type_of v with
+    | TyOp n _ -> tbl_has shapes n
+    | _ -> False
+  let vars = filter has_parts (rev (frees t []))
+  let flat v = type_of v == bool_ty
+  let here = fold (\s th -> constants_in (said th) s) (constants_in t []) given
+  let apart = match t with
+    | App (Const "∀" _) _ -> [move "take any one" intro]
+    | App (App (Const "⇒" _) _) _ -> [move "suppose the first part" intro]
+    | App (Const "¬" _) _ -> [move "suppose it were so" intro]
+    | App (App (Const "∧" _) _) _ -> [move "show both parts" split_goal]
+    | App (App (Const "=" ty) _) _ when says_bool ty -> [move "show both directions" split_goal]
+    | _ -> []
+  let by_given = if given == [] then [] else [move "use what is given" (using []), move "take what is given apart" take_given_apart, move "this cannot all be so" clash]
+  let by_reason = [move "it follows by logic alone" by_logic]
+  let meant = filter (\(c, _) -> mem_str (now_called c) here) (meanings ())
+  let by_meanings = if length meant < 2 then [] else [move "what all of this means" (rewrite (concat_map (\(_, (_, defs)) -> defs) meant))]
+  let by_meaning = map (\(_, (sign, defs)) -> move (str_concat ["what ", sign, " means"]) (rewrite defs)) meant
+  let by_kinds = filter_map (\v -> if flat v then None else Some (move ("go through all kinds of " ^ name v) (induction (name v)))) vars
+  let by_values = if exists flat vars then [move "try all values" all_values] else []
+  let by_cases = map (\c -> move (str_concat ["is ", show_term c, " so, or not?"]) (split_on (show_term c))) (take 3 (filter (\c -> frees c [] != []) (conditions_of t [])))
+  let by_law = filter_map (\(l : Lintel) -> match said l.lintel_thm with
+    | App (App (Const "=" _) a) _ when not (mem_str (head_name a) here) -> None
+    | _ -> Some (move (show_term (said l.lintel_thm)) (rewrite [l.lintel_thm]))) (laws_for whole)
+  (if same_goals plain [g] then [] else [move "this is plain" tidied])
+    ++ filter useful (concat [by_reason, apart, by_given, by_meanings, by_meaning, by_kinds, by_values, by_cases]) ++ take 14 (filter useful by_law)
+
+-- ---------------------------------------------------------------- the bench
+
+begin_proof : Bench -> String -> Unit
+begin_proof (b : Bench) s =
+  b.said_so <- s
+  b.outcome <- ""
+  b.done_by <- None
+  let start () =
+    let t = statement (with_signs s)
+    b.to_show <- t
+    b.standings <- [{ open_now = [Goal [] t], whole_from = head, made_so_far = [] }]
+    look_for_moves b
+  (try start () with
+    | Fail m ->
+      b.standings <- []
+      b.offers <- []
+      b.went_well <- False
+      b.outcome <- m)
+
+look_for_moves : Bench -> Unit
+look_for_moves (b : Bench) = b.offers <- (match b.standings with
+  | (s : Standing) :: _ -> (match s.open_now with
+    | g :: _ -> moves_for b.to_show g
+    | [] -> [])
+  | [] -> [])
+
+make_move : Bench -> Move -> Unit
+make_move (b : Bench) (m : Move) = match b.standings with
+  | [] -> ()
+  | (s : Standing) :: _ ->
+    let go () = match s.open_now with
+      | [] -> ()
+      | g :: others ->
+        let (gs, just) = m.tactic g
+        let n = length gs
+        let after = { open_now = gs ++ others, whole_from = \ths -> s.whole_from (just (take n ths) :: drop n ths), made_so_far = m :: s.made_so_far }
+        -- if that was the end of one goal, it may be the end of the next ones as well
+        let go_on (s : Standing) k = match s.open_now with
+          | g :: r when n == 0 -> (match (try Some (m.tactic g) with
+              | Fail _ -> None) with
+            | Some ([], just) -> go_on { open_now = r, whole_from = \ths -> s.whole_from (just [] :: ths), made_so_far = m :: s.made_so_far } (k + 1)
+            | _ -> (s, k))
+          | _ -> (s, k)
+        let (last, more) = go_on after 0
+        b.standings <- last :: b.standings
+        b.went_well <- True
+        b.outcome <- if more == 0 then "" else str_concat ["In the same way, ", str_int more, " more."]
+        if (last : Standing).open_now == [] then finish_proof b
+        look_for_moves b
+    (try go () with
+      | Fail w ->
+        b.went_well <- False
+        b.outcome <- w)
+
+-- Nothing is open any more. The kernel makes the theorem, this time with all its reasons.
+finish_proof : Bench -> Unit
+finish_proof (b : Bench) =
+  let s = head b.standings
+  let tactics = map (\(m : Move) -> m.tactic) (rev (s : Standing).made_so_far)
+  let th = with_reasons (\() -> carry_out tactics (Goal [] b.to_show))
+  if not (same_term (said th) b.to_show) || assumed th != [] then fail ("something else was proved: " ^ show_thm th)
+  b.done_by <- Some th
+  b.went_well <- True
+  b.outcome <- str_concat ["Proved. The kernel needed ", with_commas (count_steps th), " steps."]
+  if b.puzzle_at >= 0 then solved.[b.puzzle_at] <- 1
+
+theorems_made = ref 0
+
+-- put what was proved up with the others, where it can be used and asked about
+set_up_stone : Bench -> Unit
+set_up_stone (b : Bench) = match b.done_by with
+  | None -> ()
+  | Some th ->
+    theorems_made := !theorems_made + 1
+    let tactics = map (\(m : Move) -> m.tactic) (rev (head b.standings : Standing).made_so_far)
+    lintels := !lintels ++ [new_lintel ("shown " ^ str_int !theorems_made) (with_signs b.said_so) th tactics (count_steps th) 0]
+
+is_set_up : Bench -> Bool
+is_set_up (b : Bench) = exists (\(l : Lintel) -> still_stands l && same_statement (said l.lintel_thm) b.to_show) !lintels
+
+-- For a page: prove a statement by hand.
+proving : Widget
+proving =
+  let width = u 800
+  let b = { to_show = tru, said_so = "", standings = [], offers = [], outcome = "", went_well = True, done_by = None, statement_line = new_editor (nth to_try 1) True, puzzle_at = 1 }
+  begin_proof b (nth to_try 1)
+  let self = ref None
+  let live x y =
+    -- the puzzles
+    let mut at = x
+    iteri (\i s ->
+      let chosen = i == b.puzzle_at
+      let here = over at y (at + u 34) (y + u 26)
+      rounded at y (at + u 34) (y + u 26) (u 5) (if chosen then rgb 78 66 34 else if here then rgb 70 80 96 else panel_edge) 256
+      write_centred (if solved.[i] == 1 then "✓" else str_int (i + 1)) (at + u 17) (y + u 18) (u 13) 110 (if solved.[i] == 1 then moss else bone)
+      if here && size_of (u 13) > 1200 then paint_note s (input.mx + 12) (input.my + 18)
+      if click_in at y (at + u 34) (y + u 26) then
+        b.puzzle_at <- i
+        set_body b.statement_line s (str_len s)
+        begin_proof b s
+      at <- at + u 40) to_try
+    -- the statement
+    let mut top = y + u 38
+    let line = b.statement_line
+    rounded x top (x + width) (top + u 30) (u 6) (if focused line then rgb 30 36 46 else rgb 18 22 28) 256
+    let accept = run_editor line (x + u 14) (top + u 2) (width - u 150)
+    if accept || (button "show this" (x + width - u 76) (top + u 4)) then
+      let s = line.body_text
+      b.puzzle_at <- (fold (\(i, k) t -> (i + 1, if str_eq t s then i else k)) (0, 0 - 1) to_try |> snd)
+      begin_proof b s
+    top <- top + u 44
+    (match b.standings with
+      | [] -> ()
+      | (s : Standing) :: before ->
+        -- what is still to be shown
+        iteri (\i (Goal given t) ->
+          let first = i == 0
+          let words = (if given == [] then [] else [("given", 4), (join ",   " (map (\th -> show_term (said th)) given), 2)]) ++ [(if given == [] then "show" else "  show", 4), (show_term t, if first then 1 else 0)]
+          let parts = concat_map (\(t, look) -> mapi (\i w -> Word w look "" True) (filter (\w -> w != "") (split_at_spaces t))) words
+          let (ps, last) = set_words parts (x + u 14) (x + width - u 14) (top + u 22) (u (if first then 18 else 14)) (u (if first then 26 else 20)) bone []
+          let high = last + u 12 - top
+          rounded x top (x + width) (top + high) (u 6) (if first then rgb 34 41 52 else rgb 20 24 30) 256
+          ignore (paint_pieces (rev ps) 0 0)
+          top <- top + high + u 6) (take 6 s.open_now)
+        -- what can be done
+        at <- x
+        top <- top + u 6
+        let mut laws_begun = False
+        let offers = b.offers
+        iter (\(m : Move) ->
+          let wide = text_width m.move_says (u 13) + u 22
+          if at + wide > x + width && at > x then
+            at <- x
+            top <- top + u 28
+          if same b.offers offers && button m.move_says at top then make_move b m
+          at <- at + wide) offers
+        if offers != [] then top <- top + u 34
+        else if s.open_now != [] then
+          write "No move that is known here changes anything. Go back a step, or show something else first." (x + u 2) (top + u 14) (u 14) 100 rust
+          top <- top + u 30
+        -- how it went
+        if b.outcome != "" then
+          write b.outcome (x + u 2) (top + u 14) (u 16) 110 (if b.went_well then moss else rust)
+          top <- top + u 30
+        at <- x
+        if before != [] && button "one step back" at top then
+          b.standings <- before
+          b.outcome <- ""
+          b.done_by <- None
+          look_for_moves b
+        if not (is_none b.done_by) then (if is_set_up b then write "It stands among the trilithons." (at + u 112) (top + u 16) (u 13) 100 faint
+          else if button "set it up as a stone" (at + u 112) top then set_up_stone b)
+        else if s.made_so_far != [] then write (one_line (join ";  " (rev (map (\(m : Move) -> m.move_says) s.made_so_far))) 110) (at + u 112) (top + u 16) (u 12) 100 faint
+        top <- top + u 30)
+    if b.standings == [] && b.outcome != "" then
+      write b.outcome (x + u 14) (top + u 10) (u 14) 100 rust
+      top <- top + u 30
+    match !self with
+      | Some (w : Widget) -> w.high <- max (u 300) (top - y)
+      | None -> ()
+  let w = { wide = width, high = u 300, live = live }
+  self := Some w
+  w

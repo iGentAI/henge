@@ -1,0 +1,378 @@
+-- The avenue: the whole proof, standing on the plain.
+--
+-- From the henge in Wiltshire an avenue leads towards the place where the sun rises at
+-- midsummer. Here it is lined with theorems, with all that this world has proved. Far out
+-- stand those about numbers and lists; then come the law, the elements, words, days; and at
+-- the entrance, where the heel stone stands, the one that all the others carry: that these
+-- stones do what the instruction set says, whatever the program. And in the middle of the henge
+-- lies the altar stone: what one program does, from the law of light up to Euclid. Go near one
+-- to read it; rest on it to see what it stands on, and what stands on it; click it to see why it
+-- is so.
+
+-- A stone of the avenue: its theorem, its place, the numbers of those it rests on and of those
+-- that rest on it; whether the last one needs it; and its words, once somebody has been near.
+type Menhir = {
+  says_it : Lintel,
+  in_part : Int,
+  men_x : Int,
+  men_y : Int,
+  mut rests_on : List Int,
+  mut carries : List Int,
+  mut is_needed : Bool,
+  mut men_words : List Piece,
+  -- the theorem that these words say, by its address
+  mut men_says : Int
+}
+
+menhirs : Ref (Array Menhir)
+menhirs = ref (array_of (cast 0) [])
+
+-- The parts of the avenue, from far out to the entrance: a chapter, and what to write beside
+-- its stones.
+avenue_parts : List (String, String, String)
+avenue_parts = [
+  ("theorems", "Numbers, lists, programs", "what follows from nothing but 0, the next, and the empty list"),
+  ("certainty", "The law, and the elements", "what light does to two stones"),
+  ("walking", "Any number of stones", "what light does to a bit, by whatever road it comes"),
+  ("meaning", "From bits to words", "circles that turn, and a word drawn from a memory"),
+  ("working", "What each part does", "the parts of the henge, as they stand there, and what becomes of words in them"),
+  ("a-day", "From the heel stone to the sky", "one day's light, for every instruction that takes one day"),
+  ("dawn", "How yesterday leaves", "the trains of light that empty the circles"),
+  ("the-month", "Multiplying and dividing", "work that takes thirty-three days"),
+  ("in-numbers", "What that is in numbers", "the product is the product, and the quotient the quotient"),
+  ("always", "Every program", "instruction after instruction, as long as none says to halt"),
+  ("programs", "What a program does", "code that the compiler of this world has written, and Euclid's oldest theorem")]
+
+-- ---------------------------------------------------------------- what rests on what
+
+-- the definition in whose making a theorem was proved
+maker_of : Lintel -> Maybe Global
+maker_of (l : Lintel) = match get_global l.lintel_name with
+  | Some g -> Some g
+  | None -> if l.lintel_born == 0 then None else global_at l.lintel_born
+
+-- Words that lead to everything and say nothing about what a proof rests on.
+only_means = ["means", "body_of", "bodies_of", "theorem", "reading"]
+
+-- Which theorems does a proof mention? Its definition is looked at, and whatever of the proof's
+-- chapters that mentions, as far as the next theorems.
+find_support : Array Menhir -> Unit
+find_support (ms : Array Menhir) =
+  let made = tbl ()
+  let homes = map (\(home, _, _) -> home) avenue_parts ++ ["reading"]
+  for i = 0 to len ms - 1 do match maker_of ms.[i].says_it with
+    | Some (g : Global) -> tbl_set made g.gname (i :: (match tbl_get made g.gname with
+      | Some l -> l
+      | None -> []))
+    | None -> ()
+  for i = 0 to len ms - 1 do
+    let m = ms.[i]
+    let seen = tbl ()
+    let found = ref []
+    let visit name = if not (tbl_has seen name || mem_str name only_means) then
+        tbl_set seen name ()
+        match tbl_get made name with
+          | Some l -> found := l ++ !found
+          | None -> (match get_global name with
+            | Some (g : Global) when mem_str g.home homes -> iter visit g.deps
+            | _ -> ())
+    (match maker_of m.says_it with
+      | Some (g : Global) ->
+        tbl_set seen g.gname ()
+        iter visit g.deps
+      | None -> ())
+    m.rests_on <- !found
+    iter (\k -> ms.[k].carries <- i :: ms.[k].carries) !found
+
+-- mark all that this one needs
+mark_needed : Array Menhir -> Int -> Unit
+mark_needed (ms : Array Menhir) i = if not ms.[i].is_needed then
+    ms.[i].is_needed <- True
+    iter (mark_needed ms) ms.[i].rests_on
+
+-- ---------------------------------------------------------------- where they stand
+
+-- A place of the avenue: so far out from the middle of the henge, and so far to the right of
+-- its middle line. It leads off fifty degrees from north.
+avenue_x out side = (out * 50203 + side * 42126) >> 8
+
+avenue_y out side = (side * 50203 - out * 42126) >> 8
+
+avenue_begins = 4700
+in_a_row = 8
+row_apart = 250
+side_apart = 236
+avenue_half = 1120
+
+-- how far out each part begins and ends, for what is written beside it
+part_spans : Ref (List (Int, Int, Int))
+part_spans = ref []
+
+avenue_ends = ref 0
+
+-- The theorems that do not stand in rows: the heel stone, and those that rest on it.
+heel_theorem = "henge_runs"
+bridge_theorem = "light_brings"
+altar_theorem = "euclid_by_light"
+
+-- Give every theorem its place: part by part from the entrance outwards, the latest nearest.
+lay_avenue : Unit -> Unit
+lay_avenue () =
+  let number_of home =
+    let go ps i = match ps with
+      | [] -> 0 - 1
+      | (h, _, _) :: r -> if str_eq h home then i else go r (i + 1)
+    go avenue_parts 0
+  let part_of l = match maker_of l with
+    | Some (g : Global) -> number_of g.home
+    | None -> 0 - 1
+  let stones = filter (\(_, k) -> k >= 0) (map (\l -> (l, part_of l)) !lintels)
+  let out = ref []
+  let at (l, k) x y = out := { says_it = l, in_part = k, men_x = x, men_y = y, rests_on = [], carries = [], is_needed = False, men_words = [], men_says = 0 } :: !out
+  let spans = ref []
+  let is_named n ((l : Lintel), _) = str_eq l.lintel_name n
+  let single = [heel_theorem, bridge_theorem, altar_theorem]
+  let others = filter (\s -> not (exists (\n -> is_named n s) single)) (rev stones)
+  let mut far = avenue_begins + 900
+  for k = length avenue_parts - 1 downto 0 do
+    let mine = filter (\(_, j) -> j == k) others
+    let begins = far
+    let go ls i = match ls with
+      | [] -> i
+      | l :: r ->
+        let row = i / in_a_row
+        let here = min in_a_row (length mine - row * in_a_row)
+        let side = (2 * (i % in_a_row) - here + 1) * side_apart / 2
+        at l (avenue_x (begins + row * row_apart) side) (avenue_y (begins + row * row_apart) side)
+        go r (i + 1)
+    let n = go mine 0
+    if n > 0 then
+      far <- begins + ((n + in_a_row - 1) / in_a_row) * row_apart + 420
+      spans := (k, begins, far - 420) :: !spans
+  avenue_ends := far - 200
+  part_spans := !spans
+  -- numbered from far out to the entrance, and then inwards: the last is the altar stone
+  let in_rows = sort (\(a : Menhir) (b : Menhir) -> a.in_part - b.in_part) (rev !out)
+  out := []
+  let alone n x y = iter (\s -> if is_named n s then at s x y) stones
+  alone heel_theorem (avenue_x avenue_begins 0) (avenue_y avenue_begins 0)
+  alone bridge_theorem 0 (u 92)
+  alone altar_theorem 0 (0 - u 60)
+  menhirs := array_of (head in_rows) (in_rows ++ rev !out)
+  find_support !menhirs
+  mark_needed !menhirs (len !menhirs - 1)
+
+-- how many stand in rows
+in_rows_count () = len !menhirs - 3
+
+-- ---------------------------------------------------------------- which theorem is about which part
+--
+-- A part of the henge goes by a name, and what light does in it is said by a theorem
+--   … ⇒ “name” (stands c f s m) = stands …
+part_theorems : Tbl Lintel
+part_theorems = tbl ()
+
+find_part_theorems : Unit -> Unit
+find_part_theorems () =
+  let part_in t = match t with
+    | App (App (Const "⇒" _) _) q -> part_in q
+    | App (App (Const "=" _) (App (Const k _) (App (App (App (App (Const s _) _) _) _) _))) _ when str_at k 0 == '“' && str_eq (as_written s) "stands" -> Some (str_sub k 1 (str_index k '”' 0 - 1))
+    | _ -> None
+  iter (\(l : Lintel) -> match part_in (said l.lintel_thm) with
+    | Some part -> tbl_set part_theorems part l
+    | None -> ()) !lintels
+
+theorem_of_part : String -> Maybe Lintel
+theorem_of_part name = match tbl_get part_theorems name with
+  | Some l when still_stands l -> Some l
+  | _ -> None
+
+-- ---------------------------------------------------------------- painting
+
+men_wide = 214
+men_thick = 62
+men_high = 108
+
+-- the stone the mouse was on in the last frame, or -1
+pointed_at = ref (0 - 1)
+
+men_light = rgb 78 84 90
+men_dim = rgb 48 54 61
+men_dark = rgb 38 43 50
+men_fallen = rgb 86 54 45
+
+-- a statement set in so much room, in letters as large as that allows
+set_statement : String -> Int -> Int -> Int -> List Piece
+set_statement s wide high most =
+  let fits size = text_width s size < (wide * 15 / 16) * max 1 (high / (size * 5 / 4))
+  let find_size size = if size <= u 2 || fits size then size else find_size (size * 15 / 16)
+  let size = find_size most
+  let (ps, last) = set_words (map (\w -> Word w 0 "" True) (filter (\w -> w != "") (split_at_spaces s))) 0 wide size size (size * 5 / 4) bone []
+  let down = max 0 ((high - last - size / 4) / 2)
+  map (\p -> match p with
+    | Words x y z weight c t l -> Words x (y + down) z weight c t l
+    | q -> q) (rev ps)
+
+-- The words on a stone: set when they are first needed, and again when it says something else.
+words_on : Menhir -> (Unit -> List Piece) -> List Piece
+words_on (m : Menhir) make =
+  let says = addr m.says_it.lintel_thm .^. str_len m.says_it.lintel_fell
+  if m.men_words == [] || m.men_says != says then
+    m.men_words <- make ()
+    m.men_says <- says
+  m.men_words
+
+paint_menhir : Array Menhir -> Int -> Unit
+paint_menhir (ms : Array Menhir) i =
+  let m = ms.[i]
+  let w = u men_wide
+  let x = m.men_x - w / 2
+  let y = m.men_y - u men_high / 2
+  if visible x y (x + w) (y + u men_high) then
+    let z = size_of w >> 8
+    let here = over x y (x + w) (y + u men_high)
+    let stands = still_stands m.says_it
+    let colour = if here then rgb 120 122 120 else if not stands then men_fallen else if m.is_needed then men_light else men_dim
+    -- what has fallen lies on the ground
+    let top = if stands then y else y + u 44
+    if z < 22 then box x (top + u 10) (x + w) (if stands then y + u 84 else y + u 100) colour 256
+    else
+      if stands then
+        box (x + u 18) (y + u men_thick - u 2) (x + u 46) (y + u men_high) men_dark 256
+        box (x + w - u 46) (y + u men_thick - u 2) (x + w - u 18) (y + u men_high) men_dark 256
+      rounded x top (x + w) (top + u men_thick) (u 4) colour 256
+      if z >= 130 then
+        ignore (paint_pieces (words_on m (\() -> set_statement (lintel_words m.says_it) (w - u 16) (u (men_thick - 8)) (u 15))) (x + u 8) (top + u 4))
+        let name = m.says_it.lintel_name
+        let size = min (u 12) (u 12 * u 116 / max 1 (text_width name (u 12)))
+        write_centred name m.men_x (y + u (if stands then 84 else 34)) size 110 (if stands then gold else rust)
+    if here then point_at i
+    if click_in x y (x + w) (y + u men_high) then open_proof m.says_it
+
+point_at : Int -> Unit
+point_at i =
+  if !pointed_at != i then keep_moving 50
+  pointed_at := i
+  hovered := "menhir:" ^ str_int i
+
+heel_words = "Whatever program stands in the memory, whatever the registers hold: as long as no instruction says to halt, the light that goes through these stones, day by day, does what the instruction set says."
+
+altar_words = "Whatever two numbers stand in registers 1 and 2: light that goes through these stones finds their greatest common divisor."
+
+-- A stone that stands alone: what it says in words, and below that as it was proved. (All its
+-- measures are parts of its width.)
+paint_great_stone : Array Menhir -> Int -> String -> Int -> Int -> Unit
+paint_great_stone (ms : Array Menhir) i words w h =
+  let m = ms.[i]
+  let x = m.men_x - w / 2
+  let y = m.men_y - h / 2
+  if visible x y (x + w) (y + h) then
+    let here = over x y (x + w) (y + h)
+    let stands = still_stands m.says_it
+    rounded x y (x + w) (y + h) (w / 43) (if here then rgb 108 112 114 else if stands then rgb 78 84 90 else men_fallen) 256
+    if size_of w > 6000 then
+      let edge = w / 14
+      let room = w - 2 * edge
+      let make () = set_statement (if stands then words else "This was so, and cannot be said any more: something that it rests on was changed.") room (h * 46 / 100) (w / 14) ++ map (\p -> match p with
+        | Words a b z weight c t l -> Words a (b + h / 2) z weight (if stands then rgb 30 33 36 else rgb 196 170 158) t l
+        | q -> q) (set_statement (lintel_words m.says_it) room (h * 23 / 100) (w / 36))
+      ignore (paint_pieces (words_on m make) (x + edge) (y + h * 9 / 100))
+      write_centred m.says_it.lintel_name m.men_x (y + h * 91 / 100) (w / 25) 110 (if stands then gold else rust)
+    if here then point_at i
+    if click_in x y (x + w) (y + h) then open_proof m.says_it
+
+-- what lies in the middle of the henge
+paint_altar : Unit -> Unit
+paint_altar () =
+  let ms = !menhirs
+  paint_menhir ms (len ms - 2)
+  paint_great_stone ms (len ms - 1) altar_words (u 330) (u 170)
+
+-- where the title of a part ends that goes from here to there: beside the middle of its stones
+avenue_title_at : Int -> Int -> (Int, Int)
+avenue_title_at from to_ = (avenue_x ((from + to_) / 2) (0 - avenue_half - 130), avenue_y ((from + to_) / 2) (0 - avenue_half - 130))
+
+paint_avenue : Unit -> Unit
+paint_avenue () =
+  let ms = !menhirs
+  let last = !pointed_at
+  pointed_at := 0 - 1
+  -- the banks on both sides
+  let bank side = stroke (avenue_x (avenue_begins - 300) side) (avenue_y (avenue_begins - 300) side) (avenue_x !avenue_ends side) (avenue_y !avenue_ends side) (u 34) (rgb 34 42 40) 256
+  bank (0 - avenue_half)
+  bank avenue_half
+  -- what each stretch is about
+  iter (\(k, from, to_) ->
+    let (_, title, words) = nth avenue_parts k
+    let (x, y) = avenue_title_at from to_
+    write title (x - text_width title (u 120)) y (u 120) 100 gold
+    write words (x - text_width words (u 44)) (y + u 74) (u 44) 100 faint) !part_spans
+  -- what the stone that was pointed at stands on, and what stands on it
+  if last >= 0 && last < len ms then
+    let m = ms.[last]
+    let thread c k = stroke m.men_x m.men_y ms.[k].men_x ms.[k].men_y (u 5) c 170
+    iter (thread sky) m.carries
+    iter (thread gold) m.rests_on
+  for i = 0 to in_rows_count () - 1 do paint_menhir ms i
+  paint_great_stone ms (in_rows_count ()) heel_words (u 860) (u 560)
+
+-- ---------------------------------------------------------------- what to say about one
+
+-- words in lines of at most n letters, and not more than so many lines
+in_lines : String -> Int -> Int -> String
+in_lines s n most =
+  let go ws line k = match ws with
+    | [] -> [line]
+    | w :: r ->
+      if line == "" then go r w k
+      else if str_len line + str_len w + 1 > n then (if k == 1 then [line ^ " …"] else line :: go r w (k - 1))
+      else go r (str_concat [line, " ", w]) k
+  join "\n" (go (split_at_spaces s) "" most)
+
+plural n one more = str_concat [with_commas n, " ", if n == 1 then one else more]
+
+about_menhir : Int -> String
+about_menhir i =
+  let m = (!menhirs).[i]
+  let l = m.says_it
+  if not (still_stands l) then join "\n" [l.lintel_name ^ " has fallen", in_lines l.lintel_says 96 9, "click to see why"]
+  else join "\n" [
+    l.lintel_name,
+    in_lines (show_term (said l.lintel_thm)) 96 9,
+    str_concat ["the kernel took ", plural l.lintel_steps "step" "steps", "; it stands on ", plural (length m.rests_on) "other" "others", ", and carries ", with_commas (length m.carries)],
+    if i == in_rows_count () then "the heel stone: click to see why it is always so"
+    else if i == len !menhirs - 1 then "the altar stone, the last of all: click to see why it is always so"
+    else if m.is_needed then "the altar stone rests on it, by way of others; click to see why it is always so"
+    else "click to see why it is always so"]
+
+-- the number of the stone with this theorem, or -1
+menhir_of : String -> Int
+menhir_of name =
+  let ms = !menhirs
+  let go i = if i >= len ms then 0 - 1 else if str_eq ms.[i].says_it.lintel_name name then i else go (i + 1)
+  go 0
+
+-- the steps of the kernel until this world was finished
+birth_steps = ref 0
+
+set_up_avenue : Unit -> Unit
+set_up_avenue () =
+  birth_steps := !steps_taken
+  lay_avenue ()
+  find_part_theorems ()
+  let far = !avenue_ends + 200
+  let corner f g = map (\(out, side) -> f out side) [(avenue_begins - 600, 0 - avenue_half - 400), (avenue_begins - 600, avenue_half + 400), (far, 0 - avenue_half - 400), (far, avenue_half + 400)]
+  let xs = corner avenue_x ()
+  let ys = corner avenue_y ()
+  let least l = fold min 0x7fffffff l
+  let most l = fold max (0 - 0x7fffffff) l
+  place { label = "avenue", tx = least xs - u 2600, ty = least ys, tw = most xs - least xs + u 2600, th = most ys - least ys, paint = \t -> paint_avenue () }
+  let half = u 200
+  place { label = "altar", tx = 0 - half, ty = 0 - half, tw = 2 * half, th = 2 * half, paint = \t -> paint_altar () }
+  -- stones are known by their numbers, or by the names of their theorems
+  let number f other s =
+    let i = match parse_int s with
+      | Some i -> i
+      | None -> menhir_of s
+    if i >= 0 && i < len !menhirs then f i else other
+  link_kinds := { kind_name = "menhir", go_there = number (\i -> open_proof (!menhirs).[i].says_it) (), about = number about_menhir "" } :: !link_kinds

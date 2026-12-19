@@ -1,0 +1,107 @@
+-- Raising: a new world from this source.
+--
+-- This world compiled itself from the text of its source. But the image that began with that, which
+-- can do nothing but compile (see First), was made elsewhere, by a translator that is not here. It
+-- need not be so a second time: for the compiler is here, and so is the text. A copy of this world can
+-- make such an image from the source as it is now; and from that a new world is raised, from the first
+-- instruction on: with another law, or another compiler, if somebody has changed them. If nothing was
+-- changed, the new world is the same as this one was before anybody had seen it, word for word.
+
+-- ---------------------------------------------------------------- what it is made of
+
+-- the chapter of a new world in which stands what was added to this one
+added_chapter = "added"
+
+-- The chapters as they are now, for a new world: what was changed in its place, what was added as a
+-- chapter of its own, and the pages that are not in the book, or not so, as a text (see Sending).
+sources_for_new : Unit -> List (String, String)
+sources_for_new () =
+  let (new, old) = partition (\(n, _) -> str_eq n scratch_chapter) (filter (\(n, _) -> not (str_eq n brought_pages)) (source_as_it_is ()))
+  let with_added = match new with
+    | [] -> old
+    | (_, text) :: _ ->
+      if exists (\(n, _) -> str_eq n added_chapter) old then map (\(n, t) -> (n, if str_eq n added_chapter then str_concat [t, "\n\n", text] else t)) old
+      else old ++ [(added_chapter, text)]
+  let pages = str_concat (pages_as_parts ())
+  with_added ++ (if pages == "" then [] else [(brought_pages, pages)])
+
+-- ---------------------------------------------------------------- the first image
+
+-- room for the code of the compiler, beside the texts
+room_for_compiler = 0x28000
+
+-- The first image: the chapters up to First as code, and the text of all. It is made in an array, which
+-- for the compiler is a memory that begins at 0. Returns the array, and how much of it was used.
+-- `lenient`: may there be theorems that do not hold?
+first_image : List (String, String) -> Bool -> (Array Int, Int)
+first_image sources lenient =
+  let first = upto_chapter "first" sources
+  let room = words (fold (\n (_, t) -> n + str_len t / 4 + 8) room_for_compiler sources)
+  let build () =
+    ignore (build_image first "henge_main")
+    embed_sources sources
+    if lenient then put_there may_fall_cell 1
+    word_there code_top_cell
+  memory_at := (addr room .&. 0x7fffffff) + 1
+  let top = try build () with
+    | e ->
+      memory_at := 0
+      raise e
+  memory_at := 0
+  (room, top)
+
+-- (In a copy, which has forgotten all that is not needed for this.) Make the image, and let it become
+-- the beginning of a new world. The grounds for the great circle are handed on to that, since to survey
+-- them takes more room than it will have. Nobody comes back from here.
+raise_there : List (String, String) -> List (String, Array Int) -> String -> Ground -> Bool -> Array Int
+raise_there sources grounds key plan lenient =
+  let hand_on (k, a) = ask ask_keep (addr k) (addr a + 1) (len a)
+  iter hand_on grounds
+  hand_on (key, pack_ground plan)
+  collect_now ()
+  let (room, top) = first_image sources lenient
+  ask ask_raise (addr room + 1) top 0
+  fail "nobody raised it"
+
+-- ---------------------------------------------------------------- as one sees it
+
+-- what there is to say, whether that is good news, and whether a new world stands ready
+raising_remark : Ref (String, Bool)
+raising_remark = ref ("", True)
+
+is_raised = ref False
+
+raise_anew : Unit -> Unit
+raise_anew () =
+  let say good words = raising_remark := (words, good)
+  is_raised := False
+  match !the_henge with
+    | None -> say False "There is no henge whose ground could be handed on."
+    | Some _ when to_make_again.used > 0 || working () || !ground_wanted -> say False "Something is still being worked out here. When that is done, it can begin."
+    | Some (s : Show) ->
+      let sources = sources_for_new ()
+      let key = !ground_key_now
+      let grounds = filter (\(k, _) -> not (str_eq k key)) !kept_grounds
+      let plan = s.plan
+      let fallen = fallen_names ()
+      let back found = match found with
+        | Got a ->
+          is_raised := True
+          say True (str_concat ["The new world stands, after ", with_commas a.[0], " million instructions.", if fallen == [] then "" else str_concat [" (What has fallen here lies there as well: ", join ", " (take 4 fallen), if length fallen > 4 then ", …)" else ".)"]])
+        | Got_not why -> say False (str_concat ["From this source no world can be raised: ", one_line why 300, if fallen == [] then "" else ".  (A new world cannot rest on what was proved here before something fell.)"])
+      let mission = { mission = \() -> raise_there sources grounds key plan (fallen != []), needs_only = "raise_there" }
+      if in_a_copy "raises a new one" mission back then say True "A copy of this world makes the first image, and from that the new one is raised …"
+      else say False "Another copy is away just now."
+
+-- For a page: raise a new world, see how far it is, and keep it.
+raise_desk : Widget
+raise_desk = { wide = u 812, high = u 58, live = \x y ->
+  let mut at = x
+  let press name f =
+    if button name at y then f ()
+    at <- at + text_width name (u 13) + u 22
+  press "raise a new world" raise_anew
+  if !is_raised then press "keep the new world" (\() -> ask ask_save 1 0 0)
+  let (words, good) = !raising_remark
+  let far = if str_eq away.away_doing "raises a new one" && away.so_far > 0 then str_concat ["  ", with_commas away.so_far, " million instructions so far"] else ""
+  write (words ^ far) x (y + u 44) (u 14) 100 (if good then moss else rust) }

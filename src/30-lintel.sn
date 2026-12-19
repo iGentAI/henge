@@ -1,0 +1,480 @@
+-- Lintel: the rules of proof.
+--
+-- A theorem is a value of type Thm. Only this chapter can make one, and every function
+-- here that does is a rule of inference or of definition. So whatever happens in other
+-- chapters, however clever or mistaken their tactics are: a theorem in hand has been
+-- proved. This is the whole of what must be believed.
+--
+-- The logic is that of functions with types (Church's). It has two axioms: that truth
+-- is true, and that a function is determined by its values. All else is definition.
+
+-- ---------------------------------------------------------------- what can be said
+
+-- types of the logic: variables, and operators with parameters
+type HTy = TyVar String | TyOp String (List HTy)
+
+-- Terms. A variable bound by a λ is a number: how many λs stand between it and its own.
+-- The name at a λ is only for reading.
+type Term = Named String HTy | Bound Int | Const String HTy | App Term Term | Lam String HTy Term
+
+bool_ty = TyOp "Bool" []
+
+fun_ty a b = TyOp "→" [a, b]
+
+-- equal but for the names at λs
+same_term : Term -> Term -> Bool
+same_term a b = same a b || (match (a, b) with
+  | (Named x t, Named y u) -> str_eq x y && t == u
+  | (Bound i, Bound j) -> i == j
+  | (Const x t, Const y u) -> str_eq x y && t == u
+  | (App f x, App g y) -> same_term f g && same_term x y
+  | (Lam _ t b, Lam _ u c) -> t == u && same_term b c
+  | _ -> False)
+
+has_term t ts = exists (same_term t) ts
+
+-- the type of a term known to be in order; ctx holds the types of the λs around it
+type_in : List HTy -> Term -> HTy
+type_in ctx t = match t with
+  | Named _ ty -> ty
+  | Const _ ty -> ty
+  | Bound i -> nth ctx i
+  | App f _ -> (match type_in ctx f with
+    | TyOp _ [_, b] -> b
+    | _ -> fail "this is not a function")
+  | Lam _ ty b -> fun_ty ty (type_in (ty :: ctx) b)
+
+type_of t = type_in [] t
+
+-- put u in the place of a body's own variable
+open_with : Term -> Term -> Term
+open_with u t =
+  let go k t = match t with
+    | Bound i -> if i == k then u else t
+    | App f x -> app_like t (go k f) (go k x)
+    | Lam n ty b -> lam_like t (go (k + 1) b)
+    | _ -> t
+  go 0 t
+
+-- A term made of these parts: the old one if they are its own. (Terms with the same address
+-- are seen at once to be the same.)
+app_like : Term -> Term -> Term -> Term
+app_like t f x = match t with
+  | App g y when same f g && same x y -> t
+  | _ -> App f x
+
+lam_like : Term -> Term -> Term
+lam_like t b = match t with
+  | Lam _ _ c when same b c -> t
+  | Lam n ty _ -> Lam n ty b
+  | _ -> t
+
+-- the term as a function of one of its free variables
+close_over : String -> HTy -> Term -> Term
+close_over x ty t =
+  let go k t = match t with
+    | Named y u when str_eq x y && ty == u -> Bound k
+    | App f a -> app_like t (go k f) (go k a)
+    | Lam _ _ b -> lam_like t (go (k + 1) b)
+    | _ -> t
+  Lam x ty (go 0 t)
+
+occurs : Term -> Term -> Bool
+occurs v t = same_term v t || (match t with
+  | App f x -> occurs v f || occurs v x
+  | Lam _ _ b -> occurs v b
+  | _ -> False)
+
+ty_vars : HTy -> List String -> List String
+ty_vars t seen = match t with
+  | TyVar a -> if mem_str a seen then seen else a :: seen
+  | TyOp _ ts -> fold (\s u -> ty_vars u s) seen ts
+
+ty_vars_in : Term -> List String -> List String
+ty_vars_in t seen = match t with
+  | Named _ ty -> ty_vars ty seen
+  | Const _ ty -> ty_vars ty seen
+  | Bound _ -> seen
+  | App f x -> ty_vars_in x (ty_vars_in f seen)
+  | Lam _ ty b -> ty_vars_in b (ty_vars ty seen)
+
+frees : Term -> List Term -> List Term
+frees t seen = match t with
+  | Named _ _ -> if has_term t seen then seen else t :: seen
+  | App f x -> frees x (frees f seen)
+  | Lam _ _ b -> frees b seen
+  | _ -> seen
+
+-- (what has nothing to be changed stays the same thing, here and in `retype`)
+ty_subst : List (String, HTy) -> HTy -> HTy
+ty_subst s t = match t with
+  | TyVar a -> (match assoc a s with
+    | Some u -> u
+    | None -> t)
+  | TyOp _ [] -> t
+  | TyOp n ts ->
+    let us = map (ty_subst s) ts
+    if every (\(a, b) -> same a b) (zip ts us) then t else TyOp n us
+
+-- find what to put for p's variables so that it becomes t
+ty_match : HTy -> HTy -> List (String, HTy) -> Maybe (List (String, HTy))
+ty_match p t s = match (p, t) with
+  | (TyVar a, _) -> (match assoc a s with
+    | Some u -> if u == t then Some s else None
+    | None -> Some ((a, t) :: s))
+  | (TyOp n ps, TyOp m ts) ->
+    let go ps ts s = match (ps, ts) with
+      | ([], []) -> Some s
+      | (p :: r, t :: q) -> (match ty_match p t s with
+        | Some s2 -> go r q s2
+        | None -> None)
+      | _ -> None
+    if str_eq n m then go ps ts s else None
+  | _ -> None
+
+-- ---------------------------------------------------------------- what exists
+
+-- A shape: a type whose things are all made by its makers, each in one way only.
+type Shape = { shape_name : String, shape_vars : List String, makers : List (String, List HTy) }
+
+-- a table that begins with these entries
+table_of : List (String, a) -> Tbl a
+table_of entries =
+  let t = tbl ()
+  iter (\(k, v) -> tbl_set t k v) entries
+  t
+
+-- the most general type of every constant: in the beginning there are equality and the
+-- two truth values
+con_types : Tbl HTy
+con_types = table_of [("=", fun_ty (TyVar "a") (fun_ty (TyVar "a") bool_ty)), ("T", bool_ty), ("F", bool_ty)]
+
+-- the number of parameters of every type
+ty_arity : Tbl Int
+ty_arity = table_of [("Bool", 0), ("→", 2)]
+
+-- the shapes
+shapes : Tbl Shape
+shapes = table_of [("Bool", { shape_name = "Bool", shape_vars = [], makers = [("T", []), ("F", [])] })]
+
+good_type : HTy -> Bool
+good_type t = match t with
+  | TyVar _ -> True
+  | TyOp n ts -> (match tbl_get ty_arity n with
+    | Some k -> k == length ts && every good_type ts
+    | None -> False)
+
+-- Terms that have been found good, by their addresses, with their types. A term never
+-- changes and nothing here is ever moved, so what was good is good as long as it is kept
+-- here. Only terms without loose variables are, so it does not matter where they stand:
+-- those that stand by themselves, and those in which no λ's variable was met at all.
+-- (When a constant is taken back, all this has to be forgotten. It may be at any time.)
+found_good : Ref (ITbl (Term, HTy))
+found_good = ref (itbl ())
+
+-- how many variables of λs have been met while checking
+bounds_met = ref 0
+
+keep_as_good : Term -> HTy -> HTy
+keep_as_good t ty =
+  -- (more would save hardly any work, and each keeps all that it is made of alive)
+  if (!found_good).iused > 5000 then found_good := itbl ()
+  itbl_set !found_good (addr t) (t, ty)
+  ty
+
+-- check a term in full; returns its type
+check_type : List HTy -> Term -> HTy
+check_type ctx t = match t with
+  | Bound i ->
+    bounds_met := !bounds_met + 1
+    if i < length ctx then nth ctx i else fail "a variable that belongs to nothing"
+  | _ -> (match itbl_get !found_good (addr t) with
+    | Some (_, ty) -> ty
+    | None -> (match t with
+      | Named x ty -> if good_type ty then keep_as_good t ty else fail ("no such type, at " ^ x)
+      | Const c ty -> (match tbl_get con_types c with
+        | Some g when good_type ty && not (is_none (ty_match g ty [])) -> keep_as_good t ty
+        | _ -> fail (str_concat ["there is no constant ", c, " of this type"]))
+      | App f x ->
+        let met = !bounds_met
+        (match check_type ctx f with
+          | TyOp "→" [a, b] ->
+            if check_type ctx x != a then fail "a function applied to the wrong type of thing"
+            if ctx == [] || !bounds_met == met then keep_as_good t b else b
+          | _ -> fail "something applied that is not a function")
+      | Lam _ ty b ->
+        if not (good_type ty) then fail "no such type"
+        let all = fun_ty ty (check_type (ty :: ctx) b)
+        if ctx == [] then keep_as_good t all else all
+      | _ -> fail "not a term"))
+
+proposition t = if check_type [] t != bool_ty then fail "this is not a statement"
+
+eq_term : Term -> Term -> Term
+eq_term a b =
+  let ty = type_of a
+  App (App (Const "=" (fun_ty ty (fun_ty ty bool_ty))) a) b
+
+-- ---------------------------------------------------------------- theorems
+
+-- What is assumed, what follows, and (if reasons are being recorded) by which rule.
+type abstract Thm = Thm (List Term) Term Reason
+
+type Reason = Unrecorded | Because String (List Thm)
+
+assumed (Thm h _ _) = h
+
+said (Thm _ c _) = c
+
+reason (Thm _ _ r) = r
+
+recording : Ref Bool
+recording = ref False
+
+-- how many times a rule has been used since this world began
+steps_taken = ref 0
+
+by_rule name from =
+  steps_taken := !steps_taken + 1
+  if !recording then Because name from else Unrecorded
+
+-- (first it is looked whether the very same thing is there, since mostly it is)
+join_terms : List Term -> List Term -> List Term
+join_terms a b = if same a b then b else match a with
+  | [] -> b
+  | t :: r -> if exists (same t) b || has_term t b then join_terms r b else t :: join_terms r b
+
+without : Term -> List Term -> List Term
+without t ts = filter (\u -> not (same_term t u)) ts
+
+sides : Term -> (Term, Term)
+sides t = match t with
+  | App (App (Const "=" _) a) b -> (a, b)
+  | _ -> fail "this theorem is not an equation"
+
+-- ---------------------------------------------------------------- the two axioms
+
+-- truth is true
+truth : Thm
+truth = Thm [] (Const "T" bool_ty) (Because "truth" [])
+
+-- a function is the function that does what it does: (λx. f x) = f
+eta : Term -> Thm
+eta f = match check_type [] f with
+  | TyOp "→" [a, _] -> Thm [] (eq_term (Lam "x" a (App f (Bound 0))) f) (by_rule "eta" [])
+  | _ -> fail "eta: not a function"
+
+-- ---------------------------------------------------------------- the ten rules
+
+-- t = t
+refl : Term -> Thm
+refl t =
+  ignore (check_type [] t)
+  Thm [] (eq_term t t) (by_rule "refl" [])
+
+-- from a = b and b = c, a = c
+trans : Thm -> Thm -> Thm
+trans (Thm h1 c1 _ as p) (Thm h2 c2 _ as q) =
+  let (a, b) = sides c1
+  let (b2, c) = sides c2
+  if same_term b b2 then Thm (join_terms h1 h2) (eq_term a c) (by_rule "trans" [p, q]) else fail "trans: the middle terms differ"
+
+-- from f = g and x = y, f x = g y
+mk_comb : Thm -> Thm -> Thm
+mk_comb (Thm h1 c1 _ as p) (Thm h2 c2 _ as q) =
+  let (f, g) = sides c1
+  let (x, y) = sides c2
+  match type_of f with
+    | TyOp "→" [a, _] when a == type_of x -> Thm (join_terms h1 h2) (eq_term (App f x) (App g y)) (by_rule "combine" [p, q])
+    | _ -> fail "combine: the types do not fit"
+
+-- from a = b, where nothing is assumed of x, (λx. a) = (λx. b)
+abs_rule : Term -> Thm -> Thm
+abs_rule v (Thm h c _ as p) = match v with
+  | Named x ty ->
+    let (a, b) = sides c
+    if not (good_type ty) then fail "abs: no such type"
+    if exists (occurs v) h then fail (str_concat ["abs: something is assumed of ", x])
+    Thm h (eq_term (close_over x ty a) (close_over x ty b)) (by_rule "abs" [p])
+  | _ -> fail "abs: not a variable"
+
+-- (λx. t) u = t with u for x
+beta : Term -> Thm
+beta t =
+  ignore (check_type [] t)
+  match t with
+    | App (Lam _ _ b) u -> Thm [] (eq_term t (open_with u b)) (by_rule "beta" [])
+    | _ -> fail "beta: not a function applied"
+
+-- p, assuming p
+assume : Term -> Thm
+assume p =
+  proposition p
+  Thm [p] p (by_rule "assume" [])
+
+-- from p = q and p, q
+eq_mp : Thm -> Thm -> Thm
+eq_mp (Thm h1 c1 _ as p) (Thm h2 c2 _ as q) =
+  let (a, b) = sides c1
+  if same_term a c2 then Thm (join_terms h1 h2) b (by_rule "equal truth" [p, q]) else fail "equal truth: the statements differ"
+
+-- two statements that follow from each other are equal
+deduct : Thm -> Thm -> Thm
+deduct (Thm h1 c1 _ as p) (Thm h2 c2 _ as q) = Thm (join_terms (without c2 h1) (without c1 h2)) (eq_term c1 c2) (by_rule "deduct" [p, q])
+
+-- put terms for free variables, all at once
+inst : List (Term, Term) -> Thm -> Thm
+inst s (Thm h c _ as p) =
+  iter (\(v, t) -> match v with
+    | Named _ ty -> if check_type [] t != ty then fail "inst: the types differ"
+    | _ -> fail "inst: not a variable") s
+  let put t = match t with
+    | Named _ _ -> (match find (\(v, _) -> same_term v t) s with
+      | Some (_, u) -> u
+      | None -> t)
+    | App f x -> app_like t (put f) (put x)
+    | Lam _ _ b -> lam_like t (put b)
+    | _ -> t
+  Thm (fold (\acc t -> join_terms [put t] acc) [] h) (put c) (by_rule "inst" [p])
+
+-- put types for type variables
+inst_type : List (String, HTy) -> Thm -> Thm
+inst_type s (Thm h c _ as p) =
+  if not (every (\(_, t) -> good_type t) s) then fail "inst: no such type"
+  Thm (fold (\acc t -> join_terms [retype s t] acc) [] h) (retype s c) (by_rule "inst type" [p])
+
+retype : List (String, HTy) -> Term -> Term
+retype s t = match t with
+  | Named x ty ->
+    let u = ty_subst s ty
+    if same u ty then t else Named x u
+  | Const c ty ->
+    let u = ty_subst s ty
+    if same u ty then t else Const c u
+  | App f x -> app_like t (retype s f) (retype s x)
+  | Lam n ty b ->
+    let u = ty_subst s ty
+    if same u ty then lam_like t (retype s b) else Lam n u (retype s b)
+  | _ -> t
+
+-- ---------------------------------------------------------------- definitions
+
+new_name c = if tbl_has con_types c then fail (c ^ " has been defined before")
+
+subset_of small big = every (\a -> mem_str a big) small
+
+-- a new constant that is equal to a closed term
+define : String -> Term -> Thm
+define c t =
+  let ty = check_type [] t
+  new_name c
+  if frees t [] != [] then fail (str_concat ["define ", c, ": a free variable"])
+  if not (subset_of (ty_vars_in t []) (ty_vars ty [])) then fail (str_concat ["define ", c, ": a type that does not show"])
+  tbl_set con_types c ty
+  Thm [] (eq_term (Const c ty) t) (Because ("definition of " ^ c) [])
+
+-- A new type, with the ways to make its things. A part may be of the new type itself;
+-- at least one way must not need that, or there would be nothing.
+datatype : String -> List String -> List (String, List HTy) -> Unit
+datatype name vars ways =
+  let me = TyOp name (map (\a -> TyVar a) vars)
+  if tbl_has ty_arity name then fail (name ^ " is a type already")
+  let mentions_me t = match t with
+    | TyOp n ts -> str_eq n name || exists mentions_me ts
+    | _ -> False
+  let fine t = t == me || (good_type t && not (mentions_me t) && subset_of (ty_vars t []) vars)
+  let twice xs = match xs with
+    | [] -> False
+    | x :: r -> mem_str x r || twice r
+  if twice (map fst ways) || twice vars then fail (name ^ ": a name is used twice")
+  iter (\(c, ts) ->
+    new_name c
+    if not (every fine ts) then fail (str_concat [c, ": a part that is not allowed"])) ways
+  if every (\(_, ts) -> exists (\t -> t == me) ts) ways then fail (name ^ " would be empty")
+  tbl_set ty_arity name (length vars)
+  iter (\(c, ts) -> tbl_set con_types c (foldr fun_ty ts me)) ways
+  tbl_set shapes name { shape_name = name, shape_vars = vars, makers = ways }
+
+-- the makers of a type, with the types of their parts, at given parameters
+makers_of : HTy -> List (String, List HTy)
+makers_of ty = match ty with
+  | TyOp n ts -> (match tbl_get shapes n with
+    | Some s -> map (\(c, parts) -> (c, map (ty_subst (zip s.shape_vars ts)) parts)) s.makers
+    | None -> fail (n ^ " has no shape"))
+  | _ -> fail "a type without a shape"
+
+-- what maker c makes of these parts
+made_of : String -> HTy -> List Term -> Term
+made_of c ty parts = fold App (Const c (foldr (\p t -> fun_ty (type_of p) t) parts ty)) parts
+
+distinct_frees : List Term -> Bool
+distinct_frees vs = match vs with
+  | [] -> True
+  | (Named _ _ as v) :: r -> not (has_term v r) && distinct_frees r
+  | _ -> False
+
+-- Induction: what holds of everything the makers make, holds of everything. For each
+-- maker in turn: variables for its parts, and the theorem that the property holds of
+-- what it makes of them, which may assume that it holds of those parts that are of the
+-- same type. The property is a λ; the theorem speaks of its body.
+induct : Term -> List (List Term, Thm) -> Term -> Thm
+induct p cases x =
+  proposition (App p x)
+  match p with
+    | Lam _ ty body ->
+      let holds t = open_with t body
+      let one ((c, parts), (vs, (Thm h s _))) =
+        if not (distinct_frees vs) || map type_of vs != parts then fail "induct: the variables do not fit the maker"
+        if not (same_term s (holds (made_of c ty vs))) then fail ("induct: the case proves something else, for " ^ c)
+        let given = map holds (filter (\v -> type_of v == ty) vs)
+        let rest = filter (\t -> not (has_term t given)) h
+        if exists (\v -> occurs v p || exists (occurs v) rest) vs then fail "induct: something is assumed of a part"
+        rest
+      let ms = makers_of ty
+      if length ms != length cases then fail "induct: a case is missing"
+      Thm (fold (\a b -> join_terms b a) [] (map one (zip ms cases))) (holds x) (by_rule "induction" (map snd cases))
+    | _ -> fail "induct: the property must be a λ"
+
+-- Recursion: a function is defined by saying what it does with what each maker makes,
+-- if it uses itself only on the parts. One equation for each maker, in order:
+--   f (C x y) z = ... f y (z + 1) ...
+define_by : String -> HTy -> List Term -> List Thm
+define_by f ty eqs =
+  let dom = match ty with
+    | TyOp "→" [a, _] -> a
+    | _ -> fail (f ^ ": not a function")
+  let ms = makers_of dom
+  if length ms != length eqs then fail (f ^ ": one equation for each maker, please")
+  new_name f
+  if not (good_type ty) then fail (f ^ ": no such type")
+  let me = Const f ty
+  let one ((c, parts), e) =
+    let (l, r) = sides e
+    let unwind t args = match t with
+      | App g x -> unwind g (x :: args)
+      | _ -> (t, args)
+    let (h, args) = unwind l []
+    if not (same_term h me) || args == [] then fail (f ^ ": an equation must begin with the function")
+    let (_, vs) = unwind (head args) []
+    let all = vs ++ tail args
+    if not (distinct_frees all) || map type_of vs != parts || not (same_term (head args) (made_of c dom vs)) then fail (str_concat [f, ": the equation for ", c, " has the wrong form"])
+    if exists (\v -> not (has_term v all)) (frees r []) then fail (f ^ ": a variable from nowhere")
+    if not (subset_of (ty_vars_in r []) (ty_vars ty [])) then fail (f ^ ": a type that does not show")
+    -- itself only on parts of the same type
+    let careful t = match t with
+      | App g (Named _ u as v) when same_term g me -> u == dom && has_term v vs
+      | Const g _ -> not (str_eq g f)
+      | App a b -> careful a && careful b
+      | Lam _ _ b -> careful b
+      | _ -> True
+    if not (careful r) then fail (str_concat [f, ": it uses itself on something that is not a part, for ", c])
+  let go () =
+    tbl_set con_types f ty
+    iter proposition eqs
+    iter one (zip ms eqs)
+  (try go () with
+    | e ->
+      tbl_del con_types f
+      found_good := itbl ()
+      raise e)
+  map (\e -> Thm [] e (Because ("definition of " ^ f) [])) eqs

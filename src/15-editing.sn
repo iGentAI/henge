@@ -1,0 +1,569 @@
+-- Editing: text under the cursor, questions with answers, and the source code
+-- of everything, laid out on the plain.
+
+-- ---------------------------------------------------------------- an editor
+
+type Editor = {
+  mut body_text : String,
+  mut caret : Int,
+  mut anchor : Int,
+  mut history : List (String, Int),
+  mut drawn : List Piece,
+  mut drawn_for : String,
+  mut drawn_when : Int,
+  mut wrong_at : Int,
+  mut dragging : Bool,
+  size_in : Int,
+  leading_in : Int,
+  single : Bool,
+  -- prose rather than code: it is not coloured
+  prose : Bool
+}
+
+new_editor : String -> Bool -> Editor
+new_editor s single = { body_text = s, caret = str_len s, anchor = str_len s, history = [], drawn = [], drawn_for = "", drawn_when = 0, wrong_at = 0 - 1, dragging = False, size_in = u 15, leading_in = u 21, single = single, prose = False }
+
+-- the editor that receives the keyboard
+focus : Ref (Maybe Editor)
+focus = ref None
+
+focused (e : Editor) = match !focus with
+  | Some f -> same e f
+  | None -> False
+
+-- where a character is: its line and the offset of that line's start
+line_of : String -> Int -> (Int, Int)
+line_of s at =
+  let go i row start = if i >= at then (row, start) else if str_at s i == '\n' then go (i + 1) (row + 1) (i + 1) else go (i + 1) row start
+  go 0 0 0
+
+line_start s row =
+  let go i k = if k == 0 then i else go (min (str_len s) (str_index s '\n' i + 1)) (k - 1)
+  go 0 row
+
+-- the offset nearest to a horizontal distance along a line
+nearest s start dx size =
+  let e = str_index s '\n' start
+  let go i w = if i >= e then i
+    else
+      let a = (letter (str_at s i)).advance * size / em
+      if w + a / 2 > dx then i else go (i + 1) (w + a)
+  go start 0
+
+selection (e : Editor) = (min e.caret e.anchor, max e.caret e.anchor)
+
+set_body (e : Editor) s at =
+  if not (str_eq s e.body_text) then e.history <- take 200 ((e.body_text, e.caret) :: e.history)
+  e.body_text <- s
+  e.caret <- clamp 0 (str_len s) at
+  e.anchor <- e.caret
+  e.wrong_at <- 0 - 1
+
+-- replace the selection by some text
+insert_text (e : Editor) t =
+  let (a, b) = selection e
+  let s = e.body_text
+  set_body e (str_concat [str_sub s 0 a, t, str_sub s b (str_len s - b)]) (a + str_len t)
+
+move_caret (e : Editor) at keep =
+  e.caret <- clamp 0 (str_len e.body_text) at
+  if not keep then e.anchor <- e.caret
+
+indent_at s at =
+  let (_, start) = line_of s at
+  let go i = if i < at && str_at s i == ' ' then go (i + 1) else i - start
+  go start
+
+word_left s i =
+  let skip i = if i > 0 && not (is_ident (str_at s (i - 1))) then skip (i - 1) else i
+  let go i = if i > 0 && is_ident (str_at s (i - 1)) then go (i - 1) else i
+  go (skip i)
+
+word_right s i =
+  let n = str_len s
+  let skip i = if i < n && not (is_ident (str_at s i)) then skip (i + 1) else i
+  let go i = if i < n && is_ident (str_at s i) then go (i + 1) else i
+  go (skip i)
+
+-- Use one key. Returns True if it asks to accept the text.
+use_key : Editor -> Key -> Bool
+use_key (e : Editor) (Key code ch mods) =
+  let s = e.body_text
+  let keep = mods .&. m_shift != 0
+  let ctrl = mods .&. m_ctrl != 0
+  let (a, b) = selection e
+  let vertical d =
+    let (row, start) = line_of s e.caret
+    let dx = text_units s start e.caret * e.size_in / em
+    let target = row + d
+    if target < 0 then move_caret e 0 keep
+    else if target >= count_lines s then move_caret e (str_len s) keep
+    else move_caret e (nearest s (line_start s target) dx e.size_in) keep
+  let erase a b = set_body e (str_sub s 0 a ^ str_sub s b (str_len s - b)) a
+  if code == k_enter && (ctrl || (e.single && not keep)) then True
+  else
+    (if code == k_enter then insert_text e ("\n" ^ spaces (indent_at s a))
+    else if code == k_tab then insert_text e "  "
+    else if code == k_left then move_caret e (if ctrl then word_left s e.caret else if a != b && not keep then a else e.caret - 1) keep
+    else if code == k_right then move_caret e (if ctrl then word_right s e.caret else if a != b && not keep then b else e.caret + 1) keep
+    else if code == k_up then vertical (0 - 1)
+    else if code == k_down then vertical 1
+    else if code == k_home then move_caret e (snd (line_of s e.caret)) keep
+    else if code == k_end then move_caret e (str_index s '\n' e.caret) keep
+    else if code == k_back then (if a != b then erase a b else if a > 0 then erase (if ctrl then word_left s a else a - 1) a)
+    else if code == k_delete then (if a != b then erase a b else if a < str_len s then erase a (a + 1))
+    else if ctrl then
+      -- (with the capitals locked, the world sends capitals)
+      let ch = if is_upper ch then ch + 32 else ch
+      if ch == 'a' then
+        e.anchor <- 0
+        e.caret <- str_len s
+      else if ch == 'c' then ask ask_copy (addr (str_sub s a (b - a))) 0 0
+      else if ch == 'x' then
+        ask ask_copy (addr (str_sub s a (b - a))) 0 0
+        erase a b
+      else if ch == 'z' then (match e.history with
+        | (t, at) :: r ->
+          e.body_text <- t
+          e.caret <- at
+          e.anchor <- at
+          e.history <- r
+        | [] -> ())
+      else ()
+    else if ch >= 32 && ch != 127 then insert_text e (chr ch))
+    False
+
+spaces n = if n <= 0 then "" else " " ^ spaces (n - 1)
+
+-- Paint an editor with its corner at x, y, in a box of the given width, and let it
+-- use the mouse and keys. Returns True when its text is to be accepted.
+run_editor : Editor -> Int -> Int -> Int -> Bool
+run_editor (e : Editor) x y width =
+  let s = e.body_text
+  let size = e.size_in
+  let lead = e.leading_in
+  let rows = count_lines s
+  let y1 = y + lead * rows + lead / 2
+  let offset_at mx my =
+    let row = clamp 0 (rows - 1) ((my - y) / lead)
+    nearest s (line_start s row) (mx - x) size
+  if press_in (x - u 6) y (x + width) y1 then
+    let now_focused = focused e
+    focus := Some e
+    e.dragging <- True
+    move_caret e (offset_at (px input.mx) (py input.my)) (now_focused && input.mods .&. m_shift != 0)
+  if e.dragging then
+    if input.held && input.moved then move_caret e (offset_at (px input.mx) (py input.my)) True
+    if not input.held then e.dragging <- False
+  let accept = if focused e then
+      if input.pasted != "" then
+        insert_text e (if e.single then one_line input.pasted 400 else input.pasted)
+        input.pasted <- ""
+      let ks = input.keys
+      input.keys <- []
+      let go ks = match ks with
+        | [] -> False
+        | Key c _ _ :: r when c == k_escape ->
+          focus := None
+          False
+        | k :: r -> if use_key e k then True else go r
+      go ks
+    else False
+  -- selection
+  let s = e.body_text
+  let (a, b) = selection e
+  if focused e && a != b then
+    let (ra, sa) = line_of s a
+    let (rb, sb) = line_of s b
+    for r = ra to rb do
+      let ls = line_start s r
+      let from = if r == ra then a else ls
+      let upto = if r == rb then b else str_index s '\n' ls
+      let x0 = x + text_units s ls from * size / em
+      let x1 = x + text_units s ls upto * size / em + (if r < rb then u 5 else 0)
+      box x0 (y + lead * r + u 4) x1 (y + lead * (r + 1) + u 4) (rgb 60 80 110) 200
+  if not (str_eq e.drawn_for s) || e.drawn == [] || e.drawn_when != !code_looks then
+    e.drawn <- if e.prose then prose_pieces s size lead else code_pieces s 0 0 size lead
+    e.drawn_for <- s
+    e.drawn_when <- !code_looks
+  if e.wrong_at >= 0 then
+    let (r, ls) = line_of s e.wrong_at
+    let x0 = x + text_units s ls (min e.wrong_at (str_len s)) * size / em
+    box x0 (y + lead * (r + 1) + u 3) (x0 + u 40) (y + lead * (r + 1) + u 5) rust 256
+  ignore (paint_pieces e.drawn x y)
+  if focused e && (now () / 500) % 2 == 0 then
+    let (r, ls) = line_of s e.caret
+    let cx = x + text_units s ls e.caret * size / em
+    box cx (y + lead * r + u 5) (cx + max (u 1) (ratio 256 view.zoom)) (y + lead * (r + 1) + u 4) gold 256
+  if focused e then keep_moving 500
+  accept
+
+prose_pieces s size lead = mapi (\i l -> Words 0 ((i + 1) * lead) size 100 bone l "") (split_lines s)
+
+editor_height (e : Editor) = e.leading_in * count_lines e.body_text + e.leading_in / 2
+
+-- ---------------------------------------------------------------- questions
+
+-- A question on a page: an expression that can be changed, and its answer.
+question : String -> Int -> Widget
+question s width =
+  let e = new_editor s False
+  let answer = ref ""
+  let good = ref True
+  let consider () = match ask_for e.body_text with
+    | Reply t v ->
+      good := True
+      answer := str_concat [show_value t v, "  :  ", show_ty t]
+    | Refused m ->
+      good := False
+      answer := m
+  consider ()
+  let self = ref None
+  let live x y =
+    let tall = editor_height e
+    (match !self with
+      | Some (w : Widget) -> w.high <- tall + u 34
+      | None -> ())
+    rounded x y (x + width) (y + tall + u 32) (u 6) (if focused e then rgb 30 36 46 else rgb 18 22 28) 256
+    if run_editor e (x + u 16) (y + u 3) (width - u 100) then consider ()
+    let colour = if !good then gold else rust
+    let base = y + tall + u 20
+    write (if !good then "=" else "!") (x + u 16) base (u 15) 130 colour
+    clipped (sx x >> 8) (sy y >> 8) (sx (x + width - u 56) >> 8) (sy (y + tall + u 32) >> 8) (\() -> write !answer (x + u 34) base (u 15) 100 colour)
+    -- (it is asked once more, so that how the answer was found is at hand as well)
+    if button "why?" (x + width - u 50) (base - u 13) then
+      consider ()
+      -- (about its first letter)
+      let first = text_width (str_sub !answer 0 (min 1 (str_len !answer))) (u 15)
+      tell_why (sx (x + u 34) >> 8) (sy (base - u 12) >> 8) ((sx (x + u 34 + first) >> 8) + 1) (sy base >> 8) (if !good then gold else rust)
+    -- (what these keys do, a click does as well: not everybody has them)
+    if focused e && button "Ctrl+Enter" (x + width - u 90) (y + u 6) then consider ()
+  let w = { wide = width, high = editor_height e + u 34, live = live }
+  self := Some w
+  w
+
+-- ---------------------------------------------------------------- the source of everything
+
+-- A definition on the plain. `outline` holds the indent and width of each line,
+-- for painting from afar.
+type Stone = {
+  stone_name : String,
+  is_type : Bool,
+  mut stone_text : String,
+  mut bx : Int, mut by : Int, mut bw : Int, mut bh : Int,
+  -- how wide the column is in which it stands
+  mut column_wide : Int,
+  mut lines_seen : Array Int,
+  mut pieces_of : List Piece,
+  mut editor : Maybe Editor,
+  mut message : String, mut message_good : Bool,
+  -- that its code does what its text says, if that was proved (see Programs)
+  mut code_proved : Maybe Lintel
+}
+
+code_size_on_plain = 3840
+code_leading = 5376
+
+line_shapes : String -> Array Int
+line_shapes s =
+  let ls = split_lines s
+  let a = words (2 * length ls)
+  iteri (\i l ->
+    let ind = indent_at l (str_len l)
+    a.[2 * i] <- text_units l 0 ind * code_size_on_plain / em
+    a.[2 * i + 1] <- text_width l code_size_on_plain) ls
+  a
+
+-- Is the code right that the compiler has made of this? (See Programs.) It takes a moment to
+-- find out.
+ask_about_code : Stone -> Unit
+ask_about_code (s : Stone) =
+  let say good words =
+    s.message <- words
+    s.message_good <- good
+    keep_moving 100
+  s.code_proved <- None
+  if working () then say False "Something else is being worked out just now."
+  else
+    say True "Its code is being followed, whatever it may be given …"
+    start_task "code" (\() -> match code_is_right s.stone_name with
+      | Shown l ->
+        keep_lintel l
+        s.code_proved <- Some l
+        say True "Whatever it is given, its code does what this text says. That is proved."
+      | Beyond why -> say False (str_concat ["That cannot be shown here: ", why, "."])
+      | Not_shown why -> say False (str_concat ["That could not be shown: ", one_line why 120]))
+
+new_stone : String -> Bool -> String -> Stone
+new_stone name is_type text =
+  let s = { stone_name = name, is_type = is_type, stone_text = "", bx = 0, by = 0, bw = 0, bh = 0, column_wide = u 600, lines_seen = words 0, pieces_of = [], editor = None, message = "", message_good = True, code_proved = None }
+  inscribe s text
+  s
+
+-- give a stone its text, and the size the text needs
+inscribe (s : Stone) text =
+  let a = line_shapes text
+  let widest i m = if i >= len a then m else widest (i + 2) (max m a.[i + 1])
+  s.stone_text <- text
+  s.lines_seen <- a
+  s.bw <- widest 0 0
+  s.bh <- code_leading * (len a / 2) + u 8
+  s.pieces_of <- []
+
+-- all stones, by the name of what they define
+stones : Tbl Stone
+stones = tbl ()
+
+-- pieces are made when first needed and given up when too many are kept
+set_pieces = ref []
+
+-- how often the look of code was changed
+code_looks = ref 0
+
+-- Forget how all code was set: for when the way it is coloured was changed.
+set_code_again : Unit -> Unit
+set_code_again () =
+  code_looks := !code_looks + 1
+  iter (\(s : Stone) -> s.pieces_of <- []) !set_pieces
+  set_pieces := []
+
+stone_pieces (s : Stone) =
+  if s.pieces_of == [] then
+    s.pieces_of <- code_pieces s.stone_text 0 0 code_size_on_plain code_leading
+    set_pieces := s :: !set_pieces
+    if length !set_pieces > 400 then
+      iter (\(o : Stone) -> o.pieces_of <- []) (drop 200 !set_pieces)
+      set_pieces := take 200 !set_pieces
+  s.pieces_of
+
+paint_stone : Stone -> Unit
+paint_stone (s : Stone) = if visible s.bx s.by (s.bx + s.bw + u 20) (s.by + s.bh + u 30) then
+    let z = size_of code_size_on_plain
+    if z < 900 then
+      let a = s.lines_seen
+      let n = len a / 2
+      if z > 200 then
+        for i = 0 to n - 1 do
+          let y = s.by + code_leading * i + u 10
+          if a.[2 * i + 1] > 0 then box (s.bx + a.[2 * i]) y (s.bx + a.[2 * i + 1]) (y + u 9) (if i == 0 then gold else faint) (if i == 0 then 130 else 70)
+      else box s.bx s.by (s.bx + s.bw * 2 / 3) (s.by + s.bh - u 8) faint 40
+    else (match s.editor with
+      | None ->
+        let edge_x = s.bx + max s.bw (u 120) + u 16
+        let here = over (s.bx - u 20) s.by (edge_x + u 210) (s.by + max s.bh (u 30))
+        if here then box (s.bx - u 12) (s.by + u 4) (s.bx - u 10) (s.by + s.bh - u 4) gold 130
+        ignore (paint_pieces (stone_pieces s) s.bx s.by)
+        if here && button "who uses it?" (edge_x + u 62) (s.by + u 4) then show_web s
+        if here && not s.is_type && button "is its code right?" edge_x (s.by + u 32) then ask_about_code s
+        if here && not s.is_type && button "its code" (edge_x + text_width "is its code right?" (u 13) + u 22) (s.by + u 32) then follow ("code:" ^ s.stone_name)
+        if here && not s.is_type && button "change" edge_x (s.by + u 4) then
+          let e = new_editor s.stone_text False
+          s.editor <- Some e
+          focus := Some e
+          s.message <- ""
+      | Some e ->
+        let w = max s.bw (u 500)
+        rounded (s.bx - u 12) (s.by - u 2) (s.bx + w + u 12) (s.by + editor_height e + u 4) (u 6) (rgb 30 36 46) 256
+        let accept = run_editor e s.bx s.by w
+        let go = button "put in place" (s.bx + w + u 24) (s.by + u 4)
+        if button "leave" (s.bx + w + u 24) (s.by + u 30) then s.editor <- None
+        if button "try it in a copy" (s.bx + w + u 24) (s.by + u 56) then try_in_a_copy s e.body_text
+        if accept || go then change_stone s e)
+    -- (too far away to be read, it goes by its name: see Wayposts)
+    if is_none s.editor then name_stone s
+    if z >= 900 && str_len s.message > 0 then
+      let y = s.by + (match s.editor with
+        | Some e -> editor_height e
+        | None -> s.bh) + u 18
+      write s.message s.bx y (u 14) 100 (if s.message_good then moss else rust)
+      match s.code_proved with
+        | Some l -> if button "why?" (s.bx + text_width s.message (u 14) + u 12) (y - u 16) then open_proof l
+        | None -> ()
+
+-- Put what stands in the editor in the place of a definition. What the compiler needs is tried in a copy
+-- of the world before (see Copies).
+change_stone : Stone -> Editor -> Unit
+change_stone (s : Stone) (e : Editor) = match get_global s.stone_name with
+  | Some g when is_needed_to_compile g -> change_with_care s e g
+  | _ -> change_now s e e.body_text
+
+change_now : Stone -> Editor -> String -> Unit
+change_now (s : Stone) (e : Editor) text =
+  let attempt () = match get_global s.stone_name with
+    | Some g -> redefine g text
+    | None -> fail "this definition is gone"
+  what_follows := ""
+  match try_to attempt with
+    | Got n ->
+      inscribe s text
+      -- (somebody may have written on meanwhile)
+      if str_eq e.body_text text then s.editor <- None
+      s.code_proved <- None
+      s.message_good <- True
+      s.message <- (if n == 1 then "in place" else str_concat ["in place, with ", str_int (n - 1), " that depend on it"]) ^ !what_follows
+    | Got_not m -> refuse_change s e m (where_refused s.stone_name)
+
+refuse_change : Stone -> Editor -> String -> Int -> Unit
+refuse_change (s : Stone) (e : Editor) why at =
+  s.message_good <- False
+  s.message <- why
+  e.wrong_at <- at
+
+-- where in the text of a definition the last error was found
+where_refused : String -> Int
+where_refused name = span_start !error_span + (match get_global name with
+  | Some (g : Global) -> if str_eq (!current_def).gname name then g.skip else 0
+  | None -> 0)
+
+-- what else has become of the last change, in words (see Standing)
+what_follows : Ref String
+what_follows = ref ""
+
+-- a small button; True when clicked
+button : String -> Int -> Int -> Bool
+button s x y = button_in_size 1 s x y
+
+-- the same so many times as large
+button_in_size : Int -> String -> Int -> Int -> Bool
+button_in_size k s x y =
+  let w = (text_width s (u 13) + u 16) * k
+  let h = u (22 * k)
+  let here = over x y (x + w) (y + h)
+  rounded x y (x + w) (y + h) (u (5 * k)) (if here then rgb 70 80 96 else panel_edge) 256
+  write s (x + u (8 * k)) (y + u (16 * k)) (u (13 * k)) 100 (if here then gold else bone)
+  click_in x y (x + w) (y + h)
+
+-- ---------------------------------------------------------------- laying out source code
+
+column_height = 2600
+
+-- Put a chapter's stones in columns from x, y; returns the width and height used.
+set_columns : List Stone -> Int -> Int -> (Int, Int)
+set_columns ss x y =
+  let go ss cx cy wide high = match ss with
+    | [] -> (cx + wide, high)
+    | (s : Stone) :: r ->
+      if cy > 0 && cy + s.bh > u column_height then go ss (cx + wide + u 90) 0 0 high
+      else
+        s.bx <- x + cx
+        s.by <- y + cy
+        go r cx (cy + s.bh + u 26) (max wide s.bw) (max high (cy + s.bh))
+  let size = go ss 0 0 0 0
+  iter (\(s : Stone) -> s.column_wide <- fold (\m (o : Stone) -> if o.bx == s.bx then max m o.bw else m) 0 ss) ss
+  size
+
+chapter_stones : String -> List Stone
+chapter_stones name =
+  let w = !the_world
+  let text = match assoc name (stored_sources ()) with
+    | Some t -> t
+    | None -> ""
+  let of_text t =
+    let t2 = skip_remarks t
+    if starts_with "type " t2 || starts_with "alias " t2 then
+      let words = split_at_spaces t2
+      let n = nth words (if str_eq (nth words 1) "abstract" then 2 else 1)
+      Some (new_stone n True t)
+    else (match get_global (first_word t2) with
+      | Some (g : Global) when ends_with t g.source -> Some (new_stone g.gname False g.source)
+      | _ -> None)
+  filter_map of_text (split_definitions text)
+
+-- The introduction at the head of a chapter: its first lines of remarks.
+chapter_intro : String -> String
+chapter_intro name =
+  let text = match assoc name (stored_sources ()) with
+    | Some t -> t
+    | None -> ""
+  let go ls = match ls with
+    | l :: r when starts_with "--" l -> (if str_len l > 3 then str_sub l 3 (str_len l - 3) else "") :: go r
+    | _ -> []
+  join "\n" (go (split_lines text))
+
+-- a chapter of source code as a thing on the plain
+source_thing : String -> Int -> Int -> Thing
+source_thing name x y =
+  let ss = chapter_stones name
+  iter (\(s : Stone) -> tbl_set stones s.stone_name s) ss
+  let (wide, high) = set_columns ss (u x) (u (y + 60))
+  let intro = chapter_intro name
+  let intro_pieces = fst (typeset intro (u 560))
+  let paint (t : Thing) =
+    write name t.tx (t.ty - u 40) (u 60) 110 gold
+    iter paint_stone ss
+    ignore (paint_pieces intro_pieces (t.tx - u 640) (t.ty + u 60))
+  { label = "source:" ^ name, tx = u x - u 660, ty = u y - u 120, tw = max wide (u 400) + u 700, th = max high (u 600) + u 260, paint = \(t : Thing) -> paint { t with tx = u x, ty = u y } }
+
+-- ---------------------------------------------------------------- links to code
+
+fly_to_stone n = match tbl_get stones n with
+  | None -> ()
+  | Some (s : Stone) ->
+    remember_view ()
+    let h = min s.bh (u 900)
+    fly_to_rect (s.bx - u 60) (s.by - u 60) (max s.bw (u 700) + u 220) (h + u 160)
+
+first_remark t =
+  if starts_with "-- " t then str_sub t 3 (str_index t '\n' 0 - 3) else ""
+
+about_def n = match get_global n with
+  | None -> n
+  | Some (g : Global) ->
+    let r = first_remark g.source
+    str_concat [g.gname, " : ", show_ty g.gty, if r == "" then "" else "\n" ^ r]
+
+about_type n = match tbl_get stones n with
+  | Some (s : Stone) -> take_lines 12 s.stone_text
+  | None -> "type " ^ n
+
+take_lines n t = join "\n" (take n (split_lines t))
+
+link_to_code () =
+  link_kinds := [{ kind_name = "def", go_there = fly_to_stone, about = about_def }, { kind_name = "type", go_there = fly_to_stone, about = about_type }] ++ !link_kinds
+
+-- ---------------------------------------------------------------- what the mouse rests on
+
+rested_since = ref 0
+rested_on = ref ""
+
+paint_about : Unit -> Unit
+paint_about () =
+  if not (str_eq !hovered !rested_on) then
+    rested_on := !hovered
+    rested_since := now ()
+  if str_len !rested_on > 0 then
+    if now () - !rested_since < 350 then keep_moving 400
+    else
+      let s = with_link !rested_on (\(k : LinkKind) t -> k.about t) ""
+      if str_len s > 0 then paint_note s (input.mx + 14) (input.my + 22)
+
+-- a note in screen coordinates, kept inside the window
+paint_note : String -> Int -> Int -> Unit
+paint_note s x y =
+  let k = peek 72
+  let size = 14 * k
+  let ls = split_lines s
+  let w = (fold (\m l -> max m (text_width l size)) 0 ls >> 8) + 24 * k / 256
+  let lead = 20 * k / 256
+  let h = lead * length ls + 16 * k / 256
+  let x = max 4 (min x (screen_w () - w - 8))
+  let y = if y + h > screen_h () then max 4 (y - h - 40) else y
+  round_rect (x << 8) (y << 8) ((x + w) << 8) ((y + h) << 8) (6 * k) (rgb 44 50 62) 256
+  iteri (\i l -> text l ((x + 12 * k / 256) << 8) ((y + lead * (i + 1) + 2 * k / 256) << 8) size 100 (if i == 0 then bone else faint)) ls
+
+-- The world may speak Sarsen: whatever it says is evaluated, and it is told the
+-- answer. This is how links from outside find their place, and how tests ask.
+answer_world : String -> Unit
+answer_world s =
+  let r = match ask_for s with
+    | Reply t v -> str_concat [show_value t v, " : ", show_ty t]
+    | Refused m -> "! " ^ m
+  ask ask_reply (addr r) 0 0
+
+set_up_editing () =
+  listen := answer_world
+  is_writing := (\() -> not (is_none !focus))
+  stop_writing := (\() -> focus := None)
+  question_maker := question
+  link_to_code ()
+  overlays := !overlays ++ [{ olabel = "about", first_look = \() -> hovered := "", paint_over = paint_about }]

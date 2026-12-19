@@ -1,0 +1,514 @@
+-- Living code: asking the running system questions, and changing it.
+
+the_world : Ref World
+the_world = ref (new_world ())
+
+get_global : String -> Maybe Global
+get_global n = tbl_get (!the_world).globals n
+
+-- What was asked lately, with its code. Questions have no place in the world's table, but one
+-- may want to know what their code did.
+asked_lately : Ref (List Global)
+asked_lately = ref []
+
+-- the definition a code address belongs to: each function is preceded by a MARK
+global_at : Int -> Maybe Global
+global_at pc =
+  let w = !the_world
+  let back a = if a < routine_base then None
+    else
+      let c = peek a
+      if c >>> 27 == o_mark then
+        let id = c .&. 0x7fffff
+        if id > 0 && id < w.ids.count then Some (vec_get w.ids id)
+        else find (\(g : Global) -> a >= g.entry - 4 && a < g.entry - 4 + g.code_size) !asked_lately
+      else back (a - 1)
+  if pc >= routine_base && pc < peek code_top_cell then back pc else None
+
+-- the source an instruction was compiled from: its definition, and a span counted from
+-- the beginning of the definition's text
+source_of : Int -> Maybe (Global, Int)
+source_of pc = match global_at pc with
+  | None -> None
+  | Some (g : Global) ->
+    let i = pc - g.entry + 4
+    if i < 0 || i >= len g.spans then None else Some (g, g.spans.[i] + (g.skip << 16))
+
+-- the words of a part of a definition
+text_of_span : Global -> Int -> String
+text_of_span (g : Global) sp = str_sub g.source (span_start sp) (min (span_len sp) (str_len g.source - span_start sp))
+
+-- ---------------------------------------------------------------- showing values
+
+-- A value is only a word; its type says how to read it. `fetch` reads memory: that of
+-- the present, or that of some moment in the past.
+show_value : Ty -> Int -> String
+show_value t v = show_value_in (\a -> peek a) 600 t v
+
+show_value_in : (Int -> Int) -> Int -> Ty -> Int -> String
+show_value_in fetch longest t v =
+  let out = buf ()
+  show_into out fetch longest t v 0
+  buf_str out
+
+show_into : Buf -> (Int -> Int) -> Int -> Ty -> Int -> Int -> Unit
+show_into out fetch longest t v depth =
+  let field k = fetch (v + 1 + k)
+  let within () = out.size <= longest
+  let round go = if depth > 0 then
+      put out "("
+      go ()
+      put out ")"
+    else go ()
+  -- too long: say so, but once
+  let cut () = if out.size == 0 || out.chars.[out.size - 1] != str_at "…" 0 then put out "…"
+  if not (within ()) then cut ()
+  else match repr t with
+    | TFun _ _ -> (match global_at (fetch (v + 1)) with
+      | Some g -> put out (str_concat ["⟨", g.gname, "⟩"])
+      | None -> put out "⟨function⟩")
+    | TCon "Int" _ -> if v < 0 && depth > 0 then put out (paren True (str_int v)) else put out (str_int v)
+    | TCon "String" _ -> put out (quoted (text_in fetch v))
+    | TCon "Unit" _ -> put out "()"
+    | TCon "(,)" ts ->
+      put out "("
+      iteri (\i t ->
+        if i > 0 then put out ", "
+        show_into out fetch longest t (field i) 0) ts
+      put out ")"
+    | TCon "List" [a] ->
+      put out "["
+      let go v i = if v != 0 && within () then
+          if i > 0 then put out ", "
+          show_into out fetch longest a (fetch (v + 1)) 0
+          go (fetch (v + 2)) (i + 1)
+        else if v != 0 then cut ()
+      go v 0
+      put out "]"
+    | TCon "Array" [a] ->
+      put out "[|"
+      let n = fetch v >>> 10
+      let go i = if i < n && within () then
+          if i > 0 then put out ", "
+          show_into out fetch longest a (field i) 0
+          go (i + 1)
+        else if i < n then cut ()
+      go 0
+      put out "|]"
+    | TCon "Ref" [a] -> round (\() ->
+        put out "ref "
+        show_into out fetch longest a (field 0) 1)
+    | TCon n ts -> (match tbl_get (!the_world).types n with
+      | None -> put out n
+      | Some (d : Data) ->
+        let vars = array_of t_unit ts
+        if d.data_fields != [] then
+          put out "{ "
+          iteri (\i (f : Field) -> if within () then
+              if i > 0 then put out ", "
+              put out f.fld_name
+              put out " = "
+              show_into out fetch longest (substitute vars f.fld_ty) (field i) 0) d.data_fields
+          if within () then put out " }" else cut ()
+        else
+          let tag = if v < 0 then fetch v .&. 255 else v
+          match find (\(c : Con) -> c.con_tag == tag) d.data_cons with
+            | None -> put out "?"
+            | Some c ->
+              if c.con_args == [] then put out c.con_name
+              else round (\() ->
+                put out c.con_name
+                iteri (\i a ->
+                  put out " "
+                  show_into out fetch longest (substitute vars a) (field i) 1) c.con_args))
+    | _ -> put out (if v < 0 then "⟨value⟩" else str_int v)
+
+-- a copy of the text at v, read by fetch
+text_in : (Int -> Int) -> Int -> String
+text_in fetch v =
+  let h = fetch v
+  let n = ((h >>> 10) << 2) - ((h >>> 8) .&. 3)
+  let b = buf ()
+  for i = 0 to min n 2000 - 1 do put_char b ((fetch (v + 1 + (i >> 2)) >>> ((i .&. 3) << 3)) .&. 255)
+  buf_str b
+
+quoted : String -> String
+quoted s =
+  let b = buf ()
+  put_char b '"'
+  let go i = if i < str_len s then
+      let c = str_at s i
+      if c == '\n' then put b "\\n"
+      else if c == '"' then put b "\\\""
+      else if c == '\\' then put b "\\\\"
+      else put_char b c
+      go (i + 1)
+  go 0
+  put_char b '"'
+  buf_str b
+
+-- ---------------------------------------------------------------- evaluating
+
+scratch_chapter = "workbench"
+
+-- one slot serves every evaluation in turn
+answer_slot : Int
+answer_slot = claim_slot ()
+
+-- Compile an expression into the running world, without computing it. It is never
+-- entered into the world's table, so no name is disturbed.
+prepare : String -> Global
+prepare s =
+  let w = !the_world
+  let text = "it =\n  " ^ indent_lines s
+  let g = { no_global with gname = "it", home = scratch_chapter, source = text, gid = 0, slot = answer_slot }
+  current_def := g
+  match parse_decl text with
+    | DDef _ _ f ->
+      let f2 = if f.params == [] then f else flatten f
+      g.fn <- Some f2
+      g.arity <- length f2.params
+      infer_group w [g]
+      let a = generate w g
+      let base = claim_code a.out.count
+      g.entry <- base + a.main
+      link w a base
+      store g a base
+      asked_lately := g :: take 40 !asked_lately
+      g
+    | _ -> fail "this is not an expression"
+
+-- compile an expression and compute it
+evaluate : String -> (Ty, Int)
+evaluate s =
+  let g = prepare s
+  (g.gty, if g.arity == 0 then call_code g.entry else ptr (g.entry - 4))
+
+indent_lines s = join "\n  " (split_lines s)
+
+-- evaluate and describe: the value with its type, or what went wrong
+type Reply = Reply Ty Int | Refused String
+
+ask_for : String -> Reply
+ask_for s =
+  let answer () =
+    let (t, v) = evaluate s
+    Reply t v
+  try answer () with
+    | Fail m -> Refused (if str_eq (!current_def).gname "it" && !error_span != 0 then explain_at m else m)
+    | _ -> Refused "stopped"
+
+-- an error in an expression, located in the text as it was typed
+explain_at msg =
+  let (line, col) = position (!current_def).source (span_start !error_span)
+  str_concat [msg, " (line ", str_int (line - 1), ", column ", str_int (col - 2), ")"]
+
+-- ---------------------------------------------------------------- redefining
+
+-- types equal up to the naming of their quantified variables
+same_type : Ty -> Ty -> Bool
+same_type a b = match (repr a, repr b) with
+  | (TCon n xs, TCon m ys) -> str_eq n m && length xs == length ys && every (\(x, y) -> same_type x y) (zip xs ys)
+  | (TFun a1 a2, TFun b1 b2) -> same_type a1 b1 && same_type a2 b2
+  | (TGen i, TGen j) -> i == j
+  | (TNam n, TNam m) -> str_eq n m
+  | (TVar r, TVar s) -> same r s
+  | _ -> False
+
+users_of : String -> List Global
+users_of n = filter (\(g : Global) -> mem_str n g.deps) (vec_list (!the_world).ids)
+
+-- Read a definition's text, with or without a signature, as a new version of g.
+reopen : Global -> String -> Global
+reopen (g : Global) text =
+  let w = !the_world
+  let go parts above sig = match parts with
+    | [] -> fail "there is no definition here"
+    | p :: rest ->
+      current_def := { no_global with gname = g.gname, home = g.home, source = p }
+      match parse_decl p with
+        | DSig n t ->
+          if not (str_eq n g.gname) then fail (str_concat ["this signature is for ", n, ", not ", g.gname])
+          go rest (above ^ p ^ "\n") (Some (expand w t))
+        | DDef _ n f ->
+          if not (str_eq n g.gname) then fail (str_concat ["this defines ", n, ", not ", g.gname])
+          if rest != [] then fail "one definition at a time, please"
+          let f2 = flatten f
+          { g with source = above ^ p, skip = str_len above, sig = sig, fn = Some f2, arity = length f2.params, deps = mentions f2, inline = None }
+        | _ -> fail "this is not a definition of a value or function"
+  go (split_definitions text) "" None
+
+-- for every name the definitions that mention it
+all_mentions : Unit -> Tbl (List Global)
+all_mentions () =
+  let t = tbl ()
+  iter (\(g : Global) -> iter (\d -> tbl_set t d (g :: mentioning t d)) g.deps) (vec_list (!the_world).ids)
+  t
+
+mentioning : Tbl (List Global) -> String -> List Global
+mentioning t name = match tbl_get t name with
+  | Some l -> l
+  | None -> []
+
+-- All that mention one of these, or something that does, and so on, as far as `passes` lets it.
+touched_by : Tbl (List Global) -> (Global -> Bool) -> List String -> Tbl Global
+touched_by mentions_of passes names =
+  let seen = tbl ()
+  let go todo = match todo with
+    | [] -> ()
+    | n :: rest ->
+      let more = filter (\(g : Global) -> not (tbl_has seen g.gname) && passes g) (mentioning mentions_of n)
+      iter (\(g : Global) -> tbl_set seen g.gname g) more
+      go (fold (\acc (g : Global) -> g.gname :: acc) rest more)
+  go names
+  seen
+
+-- everything that depends on one of these, directly or not (themselves left out)
+dependents_of : List String -> List Global
+dependents_of names = map snd (tbl_list (touched_by (all_mentions ()) (\(u : Global) -> not (mem_str u.gname names)) names))
+
+-- Replace a definition. Returns how many definitions were compiled for that.
+redefine : Global -> String -> Int
+redefine (old : Global) text = change_all [(old, text)] []
+
+-- Put definitions into the world, all at once: `changes` take the place of others, and `fresh` are
+-- new, as `register` has given them. They may need each other in any way. Everything that could be
+-- affected is checked before anything is installed. The definitions that depend on them are taken
+-- in order, each group after those it uses; a group is inferred again if something it uses has
+-- changed its type, its number of arguments, or text copied into callers. If anything is wrong,
+-- nothing has happened (but what is fresh has to be taken back by whoever registered it).
+-- Returns how many definitions were compiled.
+change_all : List (Global, String) -> List Global -> Int
+change_all changes fresh =
+  let w = !the_world
+  let given = tbl ()
+  iter (\((g : Global), text) -> tbl_set given g.gname (g, text)) changes
+  iter (\(g : Global) -> tbl_set given g.gname (g, g.source)) fresh
+  let names = map (\((g : Global), _) -> g.gname) changes
+  let enter (g : Global) =
+    tbl_set w.globals g.gname g
+    vec_set w.ids g.gid g
+  let moved = tbl ()
+  let pairs = ref []
+  let visit group =
+    if exists (\(g : Global) -> tbl_has given g.gname || exists (tbl_has moved) g.deps) group then
+      let both = map (\(g : Global) -> match tbl_get given g.gname with
+        | Some (old, text) -> (old, reopen old text)
+        | None -> (g, reopen g g.source)) group
+      let news = map snd both
+      iter (\p -> pairs := p :: !pairs) both
+      iter enter news
+      note_kin news
+      infer_group w news
+      iter (\(n : Global) -> n.inline <- inline_of n) news
+      -- whoever has copied the old one, or would copy the new one, has to be compiled too:
+      -- in the end all code is as if the source had always been what it is now
+      let copied (g : Global) = not (is_none g.inline)
+      iter (\((g : Global), (n : Global)) ->
+        if not (same_type n.gty g.gty) || n.arity != g.arity || copied g || copied n then tbl_set moved g.gname ()) both
+  let check () =
+    let firsts = map (\(_, (g, text)) -> reopen g text) (tbl_list given)
+    let others = if names == [] then [] else filter (\(g : Global) -> not (tbl_has given g.gname)) (dependents_of names)
+    iter visit (groups (firsts ++ others))
+  let undo e =
+    iter (\(g, _) -> enter g) !pairs
+    raise e
+  (try check () with
+    | e -> undo e)
+  let changed = rev !pairs
+  (try put_in_place names changed (\() -> if names == [] then [] else (!values_touched) names) with
+    | e -> undo e)
+  iter (\name -> iter (\f -> f name) !when_changed) names
+  length changed
+
+-- whoever wants to be told the name of what was changed (see Standing)
+when_changed : Ref (List (String -> Unit))
+when_changed = ref []
+
+-- Which other values have to be computed again when these are changed, each after those it needs?
+values_touched : Ref (List String -> List Global)
+values_touched = ref (\names -> [])
+
+-- how many of them became something else the last time
+values_followed = ref 0
+
+-- values that somebody else will compute, in his own time
+left_to_others : Ref (Global -> Bool)
+left_to_others = ref (\g -> False)
+
+-- how often a definition was changed or added
+changes_made = ref 0
+
+-- compute a top-level value
+make_value : Global -> Int
+make_value (g : Global) =
+  let before = peek cell_beginning
+  poke cell_beginning g.entry
+  let v = try call_code g.entry with
+    | e ->
+      poke cell_beginning before
+      raise e
+  poke cell_beginning before
+  v
+
+-- Compile the new ones of these pairs, and let calls to the old ones arrive at them; then compute
+-- the values among them, and those that depend on them. If one cannot be computed, it is as if
+-- nobody had tried. `names`: what was changed, the cause of it all.
+put_in_place : List String -> List (Global, Global) -> (Unit -> List Global) -> Unit
+put_in_place names changed others =
+  let w = !the_world
+  let news = map snd changed
+  let place_for (n : Global) =
+    if n.arity == 0 && n.slot == 0 then n.slot <- claim_slot ()
+    let a = generate w n
+    let base = claim_code a.out.count
+    n.entry <- base + a.main
+    n.hash <- fingerprint a
+    (n, a, base)
+  let placed = map place_for news
+  iter (\(n, a, base) ->
+    link w a base
+    store n a base) placed
+  -- what stood in memory before, the last first
+  let before = ref []
+  let put a v =
+    before := (a, peek a) :: !before
+    poke a v
+  -- (code that is replaced must be announced before anybody can run it)
+  let announce a = if a >= routine_base then ask ask_code a (a + 1) 0
+  let arrive_at ((g : Global), (n : Global)) = if g.entry != 0 then
+      put g.entry (form2 o_jal 0 (n.entry - g.entry - 1))
+      announce g.entry
+  -- was this not there at all before?
+  let is_fresh (n : Global) = exists (\((g : Global), m) -> same m n && g.entry == 0) changed
+  let value_now (g : Global) =
+    current_def := g
+    try make_value g with
+      | Fail m -> fail (if mem_str g.gname names || is_fresh g then m else str_concat ["then ", g.gname, " could not be computed any more: ", m])
+  let compute (n : Global) = if n.arity == 0 && (is_fresh n || not (!left_to_others n)) then put n.slot (value_now n)
+  let follow (g : Global) =
+    let v = value_now g
+    if not (equal (cast (peek g.slot) : String) (cast v)) then values_followed := !values_followed + 1
+    put g.slot v
+  let all_values () =
+    iter compute news
+    iter follow (filter (\g -> not (exists (same g) news)) (others ()))
+  iter arrive_at changed
+  changes_made := !changes_made + 1
+  error_span := 0
+  values_followed := 0
+  (try all_values () with
+    | e ->
+      iter (\(a, v) ->
+        poke a v
+        announce a) !before
+      changes_made := !changes_made + 1
+      raise e)
+  iter (\(n : Global) -> n.fn <- None) news
+
+-- Is this piece of a text only the signature of something?
+is_signature : String -> Bool
+is_signature t =
+  let bare = skip_remarks t
+  starts_with (first_word bare ^ " :") bare
+
+-- The definitions in a text, each with its remarks and with its signature, if that stands above it.
+whole_definitions : String -> List String
+whole_definitions text =
+  let go parts = match parts with
+    | s :: d :: r when is_signature s && str_eq (first_word (skip_remarks s)) (first_word (skip_remarks d)) -> str_concat [s, "\n", d] :: go r
+    | p :: r -> p :: go r
+    | [] -> []
+  go (split_definitions text)
+
+-- what a definition defines, and whether that is a type
+what_is_defined : String -> (String, Bool)
+what_is_defined text =
+  let bare = skip_remarks text
+  if starts_with "type " bare || starts_with "alias " bare then
+    let ws = split_at_spaces (fst_line bare)
+    (if str_eq (nth ws 1) "abstract" then nth ws 2 else nth ws 1, True)
+  else (first_word bare, False)
+
+fst_line s = str_sub s 0 (str_index s '\n' 0)
+
+-- take back the declaration of a type
+undeclare : World -> Decl -> Unit
+undeclare (w : World) d = match d with
+  | DData name _ cons _ ->
+    tbl_del w.types name
+    iter (\(c, _) -> match tbl_get w.cons c with
+      | Some (k : Con) when str_eq k.con_type name -> tbl_del w.cons c
+      | _ -> ()) cons
+  | DRec name _ fs ->
+    tbl_del w.types name
+    iter (\(f, _, _) -> match tbl_get w.fields f with
+      | Some l -> tbl_set w.fields f (filter (\n -> not (str_eq n name)) l)
+      | None -> ()) fs
+  | DAlias name _ _ -> tbl_del w.types name
+  | _ -> ()
+
+-- Add definitions that do not exist yet, with their signatures above them or without, and types.
+-- Returns the last of them (or nothing in particular, if there are only types).
+define_new : String -> String -> Global
+define_new home text = match put_together home (\g -> False) text with
+  | (_, []) -> no_global
+  | (_, added) -> last added
+
+-- Put the definitions of a text into the world as if they had been there together all the time:
+-- they may need each other in any order. What is not there is added to the chapter `home`; what is
+-- there is replaced, if `may_replace` allows that. (Types can only be added.) If anything is wrong
+-- with one of them, or with something that depends on one, nothing has happened.
+-- Returns the names of what was replaced, and what was added.
+put_together : String -> (Global -> Bool) -> String -> (List String, List Global)
+put_together home may_replace text =
+  let w = !the_world
+  let count_before = w.ids.count
+  let in_question name t = current_def := { no_global with gname = name, home = home, source = t }
+  let pieces t = match split_definitions t with
+    | [] -> [t]
+    | ps -> ps
+  let all = map (\t -> (what_is_defined t, t)) (match whole_definitions text with
+    | [] -> [text]
+    | ts -> ts)
+  let check ls seen = match ls with
+    | [] -> ()
+    | ((name, _), t) :: r ->
+      in_question name t
+      if mem_str name seen then fail (name ^ " is defined twice in this text")
+      if is_signature t && length (pieces t) == 1 then fail (match r with
+        | ((other, _), _) :: _ -> str_concat ["this signature is for ", name, ", not ", other]
+        | [] -> "a signature needs a definition below it")
+      check r (name :: seen)
+  check all []
+  let (new, old) = partition (\((name, is_type), _) -> is_type || is_none (get_global name)) all
+  let changes = map (\((name, _), t) -> match get_global name with
+    | Some (g : Global) when may_replace g -> (g, t)
+    | _ ->
+      in_question name t
+      fail (name ^ " already exists")) old
+  let items = concat_map (\((name, _), t) -> map (\p ->
+    in_question name p
+    Item home p (parse_decl p)) (pieces t)) new
+  -- (a type that was there before is not ours to take back)
+  let new_types = filter_map (\(Item _ _ d) -> match d with
+    | DData n _ _ _ when not (tbl_has w.types n) -> Some d
+    | DRec n _ _ when not (tbl_has w.types n) -> Some d
+    | DAlias n _ _ when not (tbl_has w.types n) -> Some d
+    | _ -> None) items
+  let put () =
+    let fresh = register w items
+    ignore (change_all changes fresh)
+    filter_map (\(g : Global) -> get_global g.gname) fresh
+  let added = try put () with
+    | e ->
+      -- (whatever was registered, however far that came)
+      for i = count_before to w.ids.count - 1 do
+        let g = vec_get w.ids i
+        tbl_del w.globals g.gname
+        -- (nobody shall find it among the definitions)
+        g.source <- ""
+        g.deps <- []
+      iter (undeclare w) new_types
+      raise e
+  (map (\((g : Global), _) -> g.gname) changes, added)

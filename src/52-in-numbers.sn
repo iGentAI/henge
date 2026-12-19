@@ -1,0 +1,476 @@
+-- In numbers: that the product is the product, and the quotient the quotient.
+--
+-- The month turns two words into two others by a long chain of small steps. The instruction
+-- set calls that multiplying and dividing. Here it is shown that it is: in numbers, as they
+-- were made in Theorems from nothing but 0 and the next.
+
+-- ---------------------------------------------------------------- sums of equations
+
+mul_left = theorem "mul_left" "m * (n * k) = n * (m * k)" [rewrite [mul_assoc, mul_comm], recall [("m", "n"), ("n", "m"), ("k", "k")] mul_assoc, recall [("m", "m"), ("n", "n"), ("k", "k")] mul_assoc, given_by [mul_comm], using [mul_comm]]
+
+mul_one = theorem "mul_one" "1 * n = n" [rewrite (add_zero :: mul_defs)]
+
+-- every sum of products in one form
+ring_laws : List Thm
+ring_laws = concat [sum_laws, mul_defs, [mul_zero, mul_suc, mul_over_add, add_over_mul, mul_assoc, mul_comm, mul_left]]
+
+add_cancel = theorem "add_cancel" "m + k = n + k ⇔ m = n" [induction "k", rewrite [add_zero], using (add_suc :: num_free)]
+
+-- both sides are the same sum
+by_ring : Tactic
+by_ring = closing (rewrite ring_laws)
+
+-- what a sum comes to, as the products it is made of
+products_in : Term -> List Term
+products_in t = summands (match simplify (laws ring_laws) t with
+  | Some e -> right_of e
+  | None -> t)
+
+is_equation_of_numbers : Thm -> Bool
+is_equation_of_numbers th = match said th with
+  | App (App (Const "=" _) a) _ -> type_of a == num_ty
+  | _ -> False
+
+two_numbers = fun_ty num_ty (fun_ty num_ty num_ty)
+
+plus_of a b = App (App (Const (now_called "+") two_numbers) a) b
+
+-- An equation so many times (a term); with a - before it, with its sides exchanged.
+so_many_times : List Term -> String -> Thm -> Thm
+so_many_times own times e =
+  let number s = read_as [] own s num_ty
+  let scaled s e = ap_term (App (Const (now_called "*") two_numbers) (number s)) e
+  if str_at times 0 == '-' then scaled (after_sign times 1) (sym e) else scaled times e
+
+-- The wanted equation is the sum of these: whatever the sum has on both sides beyond what is
+-- wanted cancels, and what both sides of the wanted one have in common is added to it.
+by_adding : List Thm -> Tactic
+by_adding ths (Goal given t as g) =
+  let in_both ts us = match ts with
+    | [] -> []
+    | v :: more -> if has_term v us then v :: in_both more (without_one v us) else in_both more us
+  let (l, r) = sides t
+  let nothing = Const "0" num_ty
+  let common = in_both (products_in l) (products_in r)
+  let all = foldr1 (\a b -> mk_comb (ap_term (Const (now_called "+") two_numbers) a) b) (ths ++ [refl (foldr plus_of common nothing)])
+  let (p, q) = sides (said all)
+  let take_from ts u = if has_term u ts then without_one u ts else fail (str_concat ["by_adding: the sum has no  ", show_term u, "   in   ", show_goal g])
+  let rest = foldr plus_of (fold take_from (products_in p) (products_in l)) nothing
+  let same_by_ring a b = match simplify (laws ring_laws) (eq_term a b) with
+    | Some e when same_term (right_of e) tru -> from_true e
+    | Some e -> fail (str_concat ["by_adding: this is left:  ", show_term (right_of e), "   in   ", show_goal g])
+    | None -> fail "by_adding"
+  let whole = chain_eq [same_by_ring (plus_of l rest) p, all, same_by_ring q (plus_of r rest)]
+  let cancel = inst [(Named "m" num_ty, l), (Named "n" num_ty, r), (Named "k" num_ty, rest)] add_cancel
+  ([], \ths -> eq_mp cancel whole)
+
+-- What is wanted is an equation between sums. Some of what is given are equations too: take
+-- each so many times, by its place among them, and add them all.
+by_sums : List (Int, String) -> Tactic
+by_sums parts (Goal given t as g) =
+  let equations = filter is_equation_of_numbers given
+  let one (k, times) = so_many_times (used_in g) times (nth equations (if k < 0 then length equations + k else k))
+  if parts == [] then by_ring g else by_adding (map one parts) g
+
+-- The same, if it is not known how many times each has to be taken: that is found by solving
+-- linear equations, one for each product that occurs. Each equation may also be taken times any
+-- of these factors.
+by_linear : List String -> Tactic
+by_linear factors (Goal given t as g) =
+  let plain = filter is_equation_of_numbers given
+  let own = used_in g
+  let equations = plain ++ concat_map (\times -> map (so_many_times own times) plain) factors
+  -- each equation as how often each product is on its right more than on its left
+  let products = vec fls
+  let place u =
+    let go i = if i == products.count then
+        push products u
+        i
+      else if same_term (vec_get products i) u then i else go (i + 1)
+    go 0
+  let row (l, r) =
+    let plus = map place (products_in r)
+    (plus, map place (products_in l))
+  let rows = map (\e -> row (sides (said e))) equations
+  let wanted = row (sides t)
+  let n = length equations
+  let m = products.count
+  -- a table with a line for each product: the equations, and at the end what is wanted
+  let table = words (m * (n + 1))
+  let enter j (plus, less) =
+    iter (\i -> table.[i * (n + 1) + j] <- (table.[i * (n + 1) + j] + 1) % prime) plus
+    iter (\i -> table.[i * (n + 1) + j] <- (table.[i * (n + 1) + j] + prime - 1) % prime) less
+  iteri enter (rows ++ [wanted])
+  match solve_table table m n with
+    | None -> fail ("by_linear: no sum of the equations gives what is wanted in   " ^ show_goal g)
+    | Some ks ->
+      let one (e, k) = if k == 0 then None else if k * 2 < prime then Some (so_many_times [] (str_int k) e) else Some (so_many_times [] ("- " ^ str_int (prime - k)) e)
+      (match filter_map one (zip equations ks) with
+        | [] -> by_ring g
+        | ths -> by_adding ths g)
+
+-- Numbers are reckoned here as what remains of them when this is taken away as often as it
+-- goes. (If that leads astray, the kernel notices.)
+prime = 10007
+
+-- the number whose product with k is 1
+inverse : Int -> Int
+inverse k =
+  let power b e acc = if e == 0 then acc else power (b * b % prime) (e / 2) (if e % 2 == 1 then acc * b % prime else acc)
+  power k (prime - 2) 1
+
+-- Solve m linear equations for n unknowns, given as a table with the right sides at the end of
+-- each line; None if there is no solution. Unknowns that may be anything are 0.
+solve_table : Array Int -> Int -> Int -> Maybe (List Int)
+solve_table table m n =
+  let wide = n + 1
+  let at i j = table.[i * wide + j]
+  let exchange_lines i k = if i != k then
+      for j = 0 to n do
+        let x = at i j
+        table.[i * wide + j] <- at k j
+        table.[k * wide + j] <- x
+  let line_of = array n (0 - 1)
+  let find_line i j = if i >= m then 0 - 1 else if at i j != 0 then i else find_line (i + 1) j
+  let go j top = if j < n && top < m then
+      let i = find_line top j
+      if i < 0 then go (j + 1) top
+      else
+        exchange_lines i top
+        let c = inverse (at top j)
+        for k = 0 to n do table.[top * wide + k] <- at top k * c % prime
+        for i = 0 to m - 1 do
+          let f = at i j
+          if i != top && f != 0 then for k = 0 to n do table.[i * wide + k] <- (at i k + (prime - f) * at top k) % prime
+        line_of.[j] <- top
+        go (j + 1) (top + 1)
+  go 0 0
+  let empty i = every (\j -> at i j == 0) (range 0 (n - 1))
+  if exists (\i -> empty i && at i n != 0) (range 0 (m - 1)) then None
+  else Some (map (\j -> if line_of.[j] < 0 then 0 else at line_of.[j] n) (range 0 (n - 1)))
+
+without_one : Term -> List Term -> List Term
+without_one u ts = match ts with
+  | [] -> []
+  | v :: more -> if same_term u v then more else v :: without_one u more
+
+-- what a sum is made of; n ones for each number n
+summands : Term -> List Term
+summands t = match in_words t with
+  | ("+", [a, b]) -> summands a ++ summands b
+  | ("Suc", [a]) -> num 1 :: summands a
+  | ("0", _) -> []
+  | _ -> [t]
+
+-- ---------------------------------------------------------------- less
+
+less_gives = theorem "less_gives" "m < n ⇒ (∃k. n = Suc (m + k))" [
+  induction "n", rewrite less_laws,
+  rewrite less_laws, unpack, split_on "m = n", witness "0", using [add_zero], given_each [], further [], opened, witness "Suc k", using [add_suc]]
+
+less_from = theorem "less_from" "m < Suc (m + k)" [induction "k", rewrite (add_zero :: less_laws), using (add_suc :: less_laws)]
+
+-- less, as a sum
+less_is = theorem "less_is" "m < n ⇔ (∃k. n = Suc (m + k))" [split_goal, forward [] less_gives, using [], opened, using [less_from]]
+
+-- ---------------------------------------------------------------- what words are in numbers
+
+pow_defs =
+  add_defs
+  recursive "pow" "Num → Num" ["pow 0 = 1", "pow (Suc n) = pow n + pow n"]
+
+value_append = theorem "value_append" "value (xs ++ ys) = value xs + pow (length xs) * value ys" [
+  induction "xs", rewrite (concat [value_defs, pow_defs, append_defs, length_defs, ring_laws]), using (concat [value_defs, pow_defs, append_defs, length_defs, ring_laws])]
+
+value_one = theorem "value_one" "value [b] = bit b" [rewrite (value_defs ++ sum_laws)]
+
+value_less = theorem "value_less" "value l < pow (length l)" [
+  rewrite [less_is], induction "l", rewrite (concat [value_defs, pow_defs, length_defs]), witness "0", rewrite sum_laws,
+  rewrite (concat [value_defs, pow_defs, length_defs]), opened, induction "b",
+  witness "k + k", rewrite bit_defs, by_sums [(0, "2")],
+  witness "Suc (k + k)", rewrite bit_defs, by_sums [(0, "2")]]
+
+value_zeros = theorem "value_zeros" "value (zeros n) = 0" [induction "n", rewrite (value_defs ++ zeros_defs), using (concat [value_defs, zeros_defs, bit_defs, sum_laws])]
+
+value_split = theorem "value_split" "length l = Suc n ⇒ value l = bit (first l) + (value (rest l) + value (rest l))" [induction "l", rewrite size_laws, rewrite (concat [value_defs, first_defs, rest_defs])]
+
+-- with every bit turned over, a word lacks just one to be full
+not_counts = theorem "not_counts" "value (map (λb. ¬b) l) + (value l + 1) = pow (length l)" [
+  induction "l", rewrite (concat [map_defs, value_defs, pow_defs, length_defs, sum_laws]),
+  rewrite (concat [map_defs, value_defs, pow_defs, length_defs]), induction "b", rewrite bit_defs, by_sums [(0, "2")], rewrite bit_defs, by_sums [(0, "2")]]
+
+plus_counts = theorem "plus_counts" "length b = length a ⇒ value (plus a b k) + pow (length a) * bit (carried (pairs a b) k) = (value a + value b) + bit k" [
+  unpack, forward [] plus_adds, recall [("xs", "plus a b k"), ("ys", "[carried (pairs a b) k]")] value_append, given_by [plus_length, value_one], given_each [], using []]
+
+-- ---------------------------------------------------------------- taking away
+
+turned_over_is = theorem "turned_over_is" "∀b. length b = length a ⇒ turned_over (pairs a b) = pairs a (map (λb. ¬b) b)" [
+  induction "a", rewrite (pairs_defs ++ turned_over_defs),
+  intro, induction "b'", rewrite size_laws, rewrite (concat [pairs_defs, turned_over_defs, map_defs, size_laws, word_laws, fst_defs, snd_defs]), using []]
+
+-- If a is less than b, what is left is what it would be if a had one bit more.
+minus_counts = theorem "minus_counts" "length b = length a ⇒ value (minus a b) + value b = value a + pow (length a) * bit (¬at_least a b)" [
+  unpack, forward [] turned_over_is,
+  have "length (map (λb. ¬b) b) = length a" [using [length_map]],
+  by_law [("a", "a"), ("b", "map (λb. ¬b) b"), ("k", "T")] [] plus_counts,
+  recall [("l", "b")] not_counts,
+  given_by [plus_def], rewrite [minus_def, at_least_def], using [], split_on "carried (pairs a (map (λb. ¬b) b)) T",
+  given_each bit_defs, using bit_defs, by_sums [(2, "1"), (3, "1")],
+  given_each bit_defs, using bit_defs, by_sums [(2, "1"), (3, "1")]]
+
+-- ---------------------------------------------------------------- what signs count for
+
+-- As many numbers as a word of 32 bits can be, and half as many. They are never counted out.
+full_def =
+  pow_defs
+  name_for "full" (term_of "pow 32")
+
+halfway_def =
+  pow_defs
+  name_for "halfway" (term_of "pow 31")
+
+full_is = theorem "full_is" "full = halfway + halfway" [recall [("n", "31")] (nth pow_defs 1), rewrite [full_def, halfway_def], as_given]
+
+full_back = sym full_def
+
+halfway_back = sym halfway_def
+
+-- If both words have the same highest bit, that is what is carried out of the highest place.
+top_carry = theorem "top_carry" "∀a b k. length a = Suc n ⇒ length b = Suc n ⇒ (place n a ⇔ place n b) ⇒ (carried (pairs a b) k ⇔ place n a)" [
+  induction "n",
+  unpack, forward [] list_split, opened, given_each [length_none], given_each word_laws, using (concat [carried_defs, pairs_defs, fst_defs, snd_defs, word_laws]),
+  for_all_of ["h", "h'", "k"] (or_else (closing (using [carry_def])) (impossible [])),
+  unpack, forward [] list_split, opened, given_each word_laws, using (concat [carried_defs, pairs_defs, fst_defs, snd_defs, word_laws])]
+
+place_over = theorem "place_over" "∀l. length l = Suc n ⇒ (place n (map (λb. ¬b) l) ⇔ ¬place n l)" [
+  induction "n",
+  intro, unpack, forward [] list_split, opened, using (concat [map_defs, word_laws]),
+  intro, unpack, forward [] list_split, opened, using (concat [map_defs, word_laws])]
+
+sum_tops = theorem "sum_tops" "((p ⇔ q) ⇒ (c ⇔ p)) ⇒ bit p + bit q = bit ((p ⊕ q) ⊕ c) + bit c" [and_then all_values (rewrite (bit_defs ++ sum_laws))]
+
+diff_tops = theorem "diff_tops" "((p ⇔ ¬q) ⇒ (c ⇔ p)) ⇒ bit (¬c) + bit p = bit q + bit ((¬(p ⊕ q)) ⊕ c)" [and_then all_values (rewrite (bit_defs ++ sum_laws))]
+
+-- a word moved down by one place, with s entering above and its lowest bit leaving
+next_value = theorem "next_value" "length l = 32 ⇒ (value (rest l ++ [s]) + value (rest l ++ [s])) + bit (first l) = value l + full * bit s" [
+  unpack, forward [] value_split, recall [("xs", "rest l"), ("ys", "[s]")] value_append,
+  have "length (rest l) = 31" [using (length_rest :: pred_defs)], given_each [value_one, halfway_back],
+  recall [] full_is, by_sums [(2, "2"), (1, "-1"), (4, "- bit s")]]
+
+next_top = theorem "next_top" "length l = 32 ⇒ (place 31 (rest l ++ [s]) ⇔ s)" [
+  unpack, have "length (rest l) = 31" [using (length_rest :: pred_defs)], recall [("xs", "rest l"), ("z", "s"), ("l", "[]")] place_there, given_each [], using []]
+
+-- ---------------------------------------------------------------- multiplying
+--
+-- A word with a sign is worth its value as a number without one, less `full` if its highest
+-- bit is 1. There are no numbers less than nothing here, so what counts against stands on the
+-- other side of each equation.
+
+summed_counts = theorem "summed_counts" "length a = 32 ⇒ length b = 32 ⇒ value (summed x a b) + (full * bit (place 31 a) + full * (bit x * bit (place 31 b))) = (value a + bit x * value b) + full * bit (sum_sign x a b)" [
+  unpack, rewrite [summed_def, sum_sign_def], split_on "x",
+  using bit_defs, by_law [("a", "a"), ("b", "b"), ("k", "F")] [] plus_counts, given_each [full_back],
+  have "(place 31 a ⇔ place 31 b) ⇒ (carried (pairs a b) F ⇔ place 31 a)" [unpack, recall [("n", "31")] top_carry, further [], using []],
+  forward [] sum_tops, given_each bit_defs, by_sums [(2, "1"), (3, "full")],
+  using bit_defs, by_ring]
+
+reduced_counts = theorem "reduced_counts" "length a = 32 ⇒ length b = 32 ⇒ value (reduced x a b) + (full * bit (place 31 a) + bit x * value b) = (value a + full * (bit x * bit (place 31 b))) + full * bit (diff_sign x a b)" [
+  unpack, rewrite [reduced_def, diff_sign_def], split_on "x",
+  using bit_defs, by_law [("a", "a"), ("b", "b")] [] minus_counts, given_each [full_back],
+  have "(place 31 a ⇔ ¬place 31 b) ⇒ (at_least a b ⇔ place 31 a)" [
+    unpack, have "length (map (λb. ¬b) b) = 32" [using [length_map]], have "place 31 (map (λb. ¬b) b) ⇔ ¬place 31 b" [recall [("n", "31")] place_over, further [], using []],
+    recall [("n", "31")] top_carry, spec_given (0 - 1) ["a", "map (λb. ¬b) b", "T"], further [], rewrite [at_least_def], using [turned_over_is]],
+  forward [] diff_tops, given_each bit_defs, by_sums [(2, "1"), (3, "full")],
+  using bit_defs, by_ring]
+
+summed_length = theorem "summed_length" "length a = 32 ⇒ length (summed x a b) = 32" [rewrite [summed_def], unpack, split_on "x", using [plus_length], using []]
+
+reduced_length = theorem "reduced_length" "length a = 32 ⇒ length (reduced x a b) = 32" [rewrite [reduced_def], unpack, split_on "x", using [minus_length], using []]
+
+-- one day: the word that A becomes, and the bit that goes from it to X
+step_counts = theorem "step_counts" "length a = 32 ⇒ length b = 32 ⇒ ((value (rest (summed x a b) ++ [sum_sign x a b]) + value (rest (summed x a b) ++ [sum_sign x a b])) + bit (first (summed x a b))) + (full * bit (place 31 a) + full * (bit x * bit (place 31 b))) = (value a + bit x * value b) + (full * bit (sum_sign x a b) + full * bit (sum_sign x a b))" [
+  unpack, by_law [("a", "a"), ("b", "b"), ("x", "x")] [] summed_counts, have "length (summed x a b) = 32" [using [summed_length]],
+  by_law [("l", "summed x a b"), ("s", "sum_sign x a b")] [] next_value, by_sums [(2, "1"), (4, "1")]]
+
+end_counts = theorem "end_counts" "length a = 32 ⇒ length b = 32 ⇒ ((value (rest (reduced x a b) ++ [diff_sign x a b]) + value (rest (reduced x a b) ++ [diff_sign x a b])) + bit (first (reduced x a b))) + (full * bit (place 31 a) + bit x * value b) = (value a + full * (bit x * bit (place 31 b))) + (full * bit (diff_sign x a b) + full * bit (diff_sign x a b))" [
+  unpack, by_law [("a", "a"), ("b", "b"), ("x", "x")] [] reduced_counts, have "length (reduced x a b) = 32" [using [reduced_length]],
+  by_law [("l", "reduced x a b"), ("s", "diff_sign x a b")] [] next_value, by_sums [(2, "1"), (4, "1")]]
+
+-- So many days: X gives up the bits xs and gets as many others, o; A, which held a, holds e.
+multiply_counts = theorem "multiply_counts" "length b = 32 ⇒ (∀us a. length a = 32 ⇒ (∃o e. iter (length xs) (multiply_step b) (xs ++ us, a) = (us ++ o, e) ∧ length o = length xs ∧ length e = 32 ∧ (pow (length xs) * value e + value o) + (full * bit (place 31 a) + (full * bit (place 31 b)) * value xs) = pow (length xs) * (full * bit (place 31 e)) + (value a + value b * value xs)))" [
+  intro, induction "xs",
+  unpack, witness "([] : List Bool)", witness "a", using (concat [iter_defs, append_defs, length_defs, value_defs, pow_defs, [append_nil]]), by_ring,
+  unpack, spec_given 1 ["us ++ [first (summed b' a b)]", "rest (summed b' a b) ++ [sum_sign b' a b]"],
+  have "length (summed b' a b) = 32" [using [summed_length]],
+  have "length (rest (summed b' a b) ++ [sum_sign b' a b]) = 32" [using (concat [[length_rest], pred_defs, size_laws])],
+  by_law [("a", "a"), ("b", "b"), ("x", "b'")] [] step_counts, further [], opened,
+  by_law [("l", "summed b' a b"), ("s", "sum_sign b' a b")] [] next_top, given_each [append_assoc],
+  witness "first (summed b' a b) :: o", witness "e",
+  rewrite (concat [[multiply_step_def], iter_defs, length_defs, append_defs, fst_defs, snd_defs, first_defs, rest_defs]), given_each append_defs, using (concat [[append_assoc], append_defs, length_defs, pow_defs, value_defs]),
+  by_sums [(0 - 1, "2"), (4, "1")]]
+
+place_nothing = theorem "place_nothing" "¬place n []" [induction "n", rewrite (place_defs ++ first_defs), using (place_defs ++ rest_defs)]
+
+place_zeros = theorem "place_zeros" "∀m. ¬place n (zeros m)" [
+  induction "n", intro, rewrite [place_first, first_of_zeros],
+  intro, induction "m", rewrite (place_nothing :: zeros_defs), using (place_next :: zeros_defs)]
+
+multiply_many = theorem "multiply_many" "length b = 32 ⇒ length a = 32 ⇒ (∃o e. iter (length xs) (multiply_step b) (xs ++ us, a) = (us ++ o, e) ∧ length o = length xs ∧ length e = 32 ∧ (pow (length xs) * value e + value o) + (full * bit (place 31 a) + (full * bit (place 31 b)) * value xs) = pow (length xs) * (full * bit (place 31 e)) + (value a + value b * value xs))" [
+  unpack, forward [] multiply_counts, using []]
+
+-- what its highest bit counts against a word with a sign: such a word is worth its value less this
+against_def =
+  mul_defs
+  bit_defs
+  place_defs
+  full_def
+  equation_of (name_for "against" (term_of "λw. full * bit (place 31 w)")) 1
+
+product_lengths = theorem "product_lengths" "length a = 32 ⇒ length b = 32 ⇒ length (fst (product a b)) = 32 ∧ length (snd (product a b)) = 32" [
+  unpack, have "taken 31 a ++ [place 31 a] = a" [recall [("n", "31")] taken_last, further [], using []], have "length (zeros 32) = 32" [rewrite [zeros_length]],
+  by_law [("xs", "taken 31 a"), ("b", "b"), ("us", "[place 31 a]"), ("a", "zeros 32")] [] multiply_many, given_by (taken_length :: append_defs), given_each [], opened,
+  rewrite [product_def], using (concat [[multiply_end_def, reduced_length, length_rest], fst_defs, snd_defs, first_defs, rest_defs, pred_defs, size_laws])]
+
+-- The product, for words with signs:
+--   (full * high + low) is worth  (a - against a) * (b - against b),
+-- where high is a word with a sign itself, and low is not.
+product_is_right = theorem "product_is_right" "length a = 32 ⇒ length b = 32 ⇒ (full * value (snd (product a b)) + value (fst (product a b))) + (value a * against b + against a * value b) = full * (against (snd (product a b))) + (value a * value b + against a * against b)" [
+  unpack,
+  have "taken 31 a ++ [place 31 a] = a" [recall [("n", "31")] taken_last, further [], using []],
+  have "value a = value (taken 31 a) + halfway * bit (place 31 a)" [recall [("xs", "taken 31 a"), ("ys", "[place 31 a]")] value_append, given_each [taken_length, value_one, halfway_back], using []],
+  have "length (zeros 32) = 32" [rewrite [zeros_length]],
+  by_law [("xs", "taken 31 a"), ("b", "b"), ("us", "[place 31 a]"), ("a", "zeros 32")] [] multiply_many,
+  given_by (concat [[taken_length, zeros_length, value_zeros, place_zeros, halfway_back], append_defs]), given_each bit_defs, opened,
+  by_law [("a", "e"), ("b", "b"), ("x", "place 31 a")] [] end_counts,
+  have "product a b = (o ++ [first (reduced (place 31 a) e b)], rest (reduced (place 31 a) e b) ++ [diff_sign (place 31 a) e b])" [
+    rewrite [product_def], using (concat [[multiply_end_def], fst_defs, snd_defs, first_defs, rest_defs])],
+  have "length (reduced (place 31 a) e b) = 32" [using [reduced_length]],
+  by_law [("l", "reduced (place 31 a) e b"), ("s", "diff_sign (place 31 a) e b")] [] next_top,
+  recall [("xs", "o"), ("ys", "[first (reduced (place 31 a) e b)]")] value_append, given_each [value_one, halfway_back],
+  rewrite [against_def], using (fst_defs ++ snd_defs), recall [] full_is,
+  by_sums [
+    (5, "1"), (6, "halfway"),
+    -- full is two halves, wherever it is needed
+    (0 - 1, "value (rest (reduced (place 31 a) e b) ++ [diff_sign (place 31 a) e b])"), (0 - 1, "bit (place 31 a) * value b"),
+    (0 - 1, "- bit (place 31 a) * (full * bit (place 31 b))"), (0 - 1, "- full * bit (diff_sign (place 31 a) e b)")]]
+
+word_less = theorem "word_less" "length l = 32 ⇒ (∃k. full = Suc (value l + k))" [
+  unpack, recall [("l", "l")] value_less, given_each [full_back], given_by [less_is], using []]
+
+-- For words without a sign, that is, whose highest bit is 0, plainly so:
+product_of_plain = theorem "product_of_plain" "length a = 32 ⇒ length b = 32 ⇒ ¬place 31 a ⇒ ¬place 31 b ⇒ full * value (snd (product a b)) + value (fst (product a b)) = value a * value b" [
+  unpack, by_law [("a", "a"), ("b", "b")] [] product_is_right, by_law [("a", "a"), ("b", "b")] [] product_lengths, opened, given_by [against_def],
+  split_on "place 31 (snd (product a b))",
+  -- it cannot be that the higher word has a sign: the number would be too large
+  given_each bit_defs, by_law [("l", "fst (product a b)")] [] word_less, by_law [("l", "snd (product a b)")] [] word_less, opened,
+  have "0 = Suc ((k + full * k') + value a * value b)" [by_sums [(2, "1"), (5, "1"), (6, "full")]], impossible num_free,
+  given_each bit_defs, by_sums [(2, "1")]]
+
+-- ---------------------------------------------------------------- dividing
+
+moved_up_counts = theorem "moved_up_counts" "length a = 32 ⇒ value (moved_up x a) + full * bit (place 31 a) = (value a + value a) + bit x" [
+  unpack, have "taken 31 a ++ [place 31 a] = a" [recall [("n", "31")] taken_last, further [], using []],
+  have "value a = value (taken 31 a) + halfway * bit (place 31 a)" [recall [("xs", "taken 31 a"), ("ys", "[place 31 a]")] value_append, given_each [taken_length, value_one, halfway_back], using []],
+  recall [] full_is, rewrite (moved_up_def :: value_defs), by_sums [(0 - 1, "bit (place 31 a)"), (0 - 2, "- 2")]]
+
+bit_both = theorem "bit_both" "bit x + bit (¬x) = 1" [and_then all_values (rewrite (bit_defs ++ sum_laws))]
+
+-- One day: if what remains is less than the divisor, so is what remains then; and nothing is
+-- lost on the way.
+remains_counts = theorem "remains_counts" "length a = 32 ⇒ length b = 32 ⇒ value a < value b ⇒ value (remains x a b) + bit (fits x a b) * value b = (value a + value a) + bit x ∧ value (remains x a b) < value b" [
+  unpack, have "length (moved_up x a) = 32" [rewrite [moved_up_length]],
+  by_law [("a", "a"), ("x", "x")] [] moved_up_counts,
+  by_law [("a", "moved_up x a"), ("b", "b")] [] minus_counts, given_each [full_back],
+  have "length (minus (moved_up x a) b) = 32" [using [minus_length]],
+  by_law [("a", "minus (moved_up x a) b"), ("b", "b"), ("k", "F")] [] plus_counts, given_each [full_back],
+  have "length (plus (minus (moved_up x a) b) b F) = 32" [using [plus_length]],
+  rewrite [remains_def, fits_def, less_is], given_by [less_is], opened,
+  split_on "place 31 a", given_each bit_defs, using bit_defs,
+  split_on "at_least (moved_up x a) b", given_each bit_defs, by_law [("l", "b")] [] word_less, opened,
+  recall [("x", "x")] bit_both,
+  -- that would be too much: the divisor would have to fit twice
+  have "0 = Suc (((value (minus (moved_up x a) b) + k) + (k + k')) + (1 + bit (¬x)))" [by_linear []], impossible num_free,
+  given_each bit_defs, split_goal, by_linear [],
+  witness "k + (k + bit (¬x))", recall [("x", "x")] bit_both, by_linear [],
+  given_each bit_defs, using bit_defs,
+  split_on "at_least (moved_up x a) b", given_each bit_defs, using bit_defs, split_goal, by_linear [],
+  witness "k + (k + bit (¬x))", recall [("x", "x")] bit_both, by_linear [],
+  given_each bit_defs, using bit_defs, by_law [("l", "minus (moved_up x a) b")] [] word_less, by_law [("l", "plus (minus (moved_up x a) b) b F")] [] word_less, opened,
+  split_on "carried (pairs (minus (moved_up x a) b) b) F", given_each bit_defs, split_goal, by_linear [],
+  witness "k'", by_linear [],
+  given_each bit_defs, have "0 = Suc (value (moved_up x a) + k'')" [by_linear []], impossible num_free]
+
+-- All days: the bits ds of the number, highest first, go into what remains, which held a; the
+-- bits qs of the quotient come out, highest first as well.
+divide_counts = theorem "divide_counts" "length b = 32 ⇒ (∀us a. length a = 32 ⇒ value a < value b ⇒ length us + length ds = 32 ⇒ (∃qs e. iter (length ds) (divide_step b) (us ++ rev ds, a) = (rev qs ++ us, e) ∧ length qs = length ds ∧ length e = 32 ∧ value e < value b ∧ pow (length ds) * value a + value (rev ds) = value (rev qs) * value b + value e))" [
+  intro, induction "ds",
+  rewrite (concat [[rev_nil, append_nil], iter_defs, length_defs, pow_defs, value_defs]), unpack, witness "([] : List Bool)", witness "a", using (concat [[rev_nil], append_defs, length_defs, value_defs]), by_ring,
+  unpack, given_by size_laws, by_law [("a", "a"), ("b", "b"), ("x", "b'")] [] remains_counts, opened,
+  have "length (remains b' a b) = 32" [using [remains_length]],
+  have "length (us ++ rev ds) = 31" [rewrite [length_append, length_rev], using []],
+  have "place 31 (us ++ (rev ds ++ [b'])) ⇔ b'" [recall [("xs", "us ++ rev ds"), ("z", "b'"), ("l", "([] : List Bool)")] place_there, given_each [append_assoc], using []],
+  have "taken 31 (us ++ (rev ds ++ [b'])) = us ++ rev ds" [recall [("n", "31"), ("ys", "[b']")] taken_exact, spec_given (0 - 1) ["us ++ rev ds"], further [], given_each [append_assoc], using []],
+  spec_given 1 ["fits b' a b :: us", "remains b' a b"], given_by (append_defs ++ size_laws), further [], opened,
+  witness "fits b' a b :: qs", witness "e",
+  rewrite (concat [[rev_cons, append_assoc, divide_step_def], iter_defs, length_defs, append_defs, fst_defs, snd_defs]), using (concat [[value_append, length_rev, value_one], pow_defs]),
+  by_linear ["pow (length ds)"]]
+
+divide_many = theorem "divide_many" "length b = 32 ⇒ length a = 32 ⇒ value a < value b ⇒ length us + length ds = 32 ⇒ (∃qs e. iter (length ds) (divide_step b) (us ++ rev ds, a) = (rev qs ++ us, e) ∧ length qs = length ds ∧ length e = 32 ∧ value e < value b ∧ pow (length ds) * value a + value (rev ds) = value (rev qs) * value b + value e)" [
+  unpack, forward [] divide_counts, using []]
+
+iter_turn = theorem "iter_turn" "∀x. iter n f (f x) = f (iter n f x)" [induction "n", rewrite iter_defs, rewrite iter_defs, intro, using []]
+
+iter_last = theorem "iter_last" "iter (Suc n) f x = f (iter n f x)" [rewrite (iter_turn :: iter_defs)]
+
+more_than_nothing = theorem "more_than_nothing" "n ≠ 0 ⇒ 0 < n" [induction "n", rewrite [], rewrite [zero_less]]
+
+-- The quotient and what remains: what else could they be?
+division_is_right = theorem "division_is_right" "length a = 32 ⇒ length b = 32 ⇒ value b ≠ 0 ⇒ value a = value (fst (division a b)) * value b + value (snd (division a b)) ∧ value (snd (division a b)) < value b" [
+  unpack, have "length (zeros 32) = 32" [rewrite [zeros_length]], have "value (zeros 32) < value b" [rewrite [value_zeros], using [more_than_nothing]], have "length (rev a) = 32" [using [length_rev]],
+  by_law [("ds", "rev a"), ("b", "b"), ("us", "([] : List Bool)"), ("a", "zeros 32")] (length_defs ++ add_defs) divide_many,
+  given_by [rev_rev, length_rev, append_nil, value_zeros, mul_zero], given_by append_defs, opened,
+  recall [("n", "31"), ("f", "divide_step b"), ("x", "(a, zeros 32)")] iter_last, given_each [],
+  have "division a b = (rev qs, e)" [rewrite [division_def], using []],
+  using (concat [[zero_less], fst_defs, snd_defs]), by_linear []]
+
+-- ---------------------------------------------------------------- dividing by nothing
+
+zeros_back = theorem "zeros_back" "rev (zeros n) = zeros n" [induction "n", rewrite (rev_nil :: zeros_defs), using (concat [[rev_cons, zeros_more], zeros_defs])]
+
+minus_nothing = theorem "minus_nothing" "∀n. length a = n ⇒ sums (turned_over (pairs a (zeros n))) T = a ∧ carried (turned_over (pairs a (zeros n))) T" [
+  induction "a", rewrite (concat [pairs_defs, turned_over_defs, sums_defs, carried_defs]),
+  intro, induction "n", rewrite size_laws, rewrite (concat [zeros_defs, pairs_defs, turned_over_defs, sums_defs, carried_defs, size_laws, first_defs, rest_defs, fst_defs, snd_defs]), unpack,
+  for_all_of ["b"] (using (concat [[sum_def, carry_def], list_free]))]
+
+nothing_step =
+  place_defs
+  theorem "nothing_step" "length a = 32 ⇒ divide_step (zeros 32) (x, a) = (T :: taken 31 x, moved_up (place 31 x) a)" [
+    unpack, have "length (moved_up (place 31 x) a) = 32" [rewrite [moved_up_length]], recall [("a", "moved_up (place 31 x) a")] minus_nothing, spec_given (0 - 1) ["32"], further [], opened,
+    rewrite (concat [[divide_step_def, remains_def, fits_def, minus_def, at_least_def], fst_defs, snd_defs]), using []]
+
+-- Nothing always fits: every bit of the quotient is 1, and the number itself remains.
+nothing_days = theorem "nothing_days" "∀us vs ws. length ws = length ds ⇒ length us + length ds = 32 ⇒ length vs + length ws = 32 ⇒ iter (length ds) (divide_step (zeros 32)) (us ++ rev ds, vs ++ rev ws) = (same (length ds) T ++ us, rev ds ++ vs)" [
+  induction "ds",
+  rewrite (concat [[rev_nil, append_nil, length_none], iter_defs, length_defs, same_defs, append_defs]), unpack, using [rev_nil, append_nil],
+  unpack, given_by size_laws, by_law [("l", "ws")] [] list_split, opened, given_each size_laws,
+  have "length (us ++ rev ds) = 31 ∧ length (vs ++ rev r) = 31 ∧ length (vs ++ (rev r ++ [h])) = 32" [rewrite size_laws, using size_laws], opened,
+  have "place 31 (us ++ (rev ds ++ [b])) ⇔ b" [recall [("xs", "us ++ rev ds"), ("z", "b"), ("l", "([] : List Bool)")] place_there, given_each [append_assoc], using []],
+  have "taken 31 (us ++ (rev ds ++ [b])) = us ++ rev ds" [recall [("n", "31"), ("ys", "[b]")] taken_exact, spec_given (0 - 1) ["us ++ rev ds"], further [], given_each [append_assoc], using []],
+  have "taken 31 (vs ++ (rev r ++ [h])) = vs ++ rev r" [recall [("n", "31"), ("ys", "[h]")] taken_exact, spec_given (0 - 1) ["vs ++ rev r"], further [], given_each [append_assoc], using []],
+  spec_given 0 ["T :: us", "b :: vs", "r"], given_by (append_defs ++ size_laws), further [],
+  rewrite (concat [[rev_cons, append_assoc], iter_defs, length_defs, append_defs, same_defs]), using [rev_cons, append_assoc], using (concat [[nothing_step, moved_up_def, same_more_before], append_defs, size_laws])]
+
+same_more_before = theorem "same_more_before" "same n x ++ (x :: l) = x :: (same n x ++ l)" [induction "n", rewrite (same_defs ++ append_defs), using (same_defs ++ append_defs)]
+
+division_by_nothing = theorem "division_by_nothing" "length a = 32 ⇒ division a (zeros 32) = (same 32 T, a)" [
+  unpack, have "length (rev a) = 32" [using [length_rev]], have "length (zeros 32) = 32" [rewrite [zeros_length]],
+  recall [("ds", "rev a")] nothing_days, spec_given (0 - 1) ["[]", "[]", "zeros 32"], given_by (concat [[length_rev, zeros_length, rev_rev, append_nil, zeros_back], append_defs, length_defs, add_defs]), further [], given_each [],
+  recall [("n", "31"), ("f", "divide_step (zeros 32)"), ("x", "(a, zeros 32)")] iter_last, given_each [],
+  rewrite [division_def], using []]
+
+-- ---------------------------------------------------------------- comparing
+
+at_least_is = theorem "at_least_is" "length a = 32 ⇒ length b = 32 ⇒ (at_least a b ⇔ ¬(value a < value b))" [
+  unpack, by_law [("a", "a"), ("b", "b")] [] minus_counts, given_each [full_back], rewrite [less_is],
+  have "length (minus a b) = 32" [using [minus_length]], by_law [("l", "minus a b")] [] word_less, opened,
+  split_on "at_least a b", given_each bit_defs, using [], unpack, given_each [], have "0 = Suc (value (minus a b) + k')" [by_linear []], impossible num_free,
+  given_each bit_defs, using [], witness "k", by_linear []]

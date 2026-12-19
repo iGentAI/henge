@@ -1,0 +1,387 @@
+-- Theorems: what is always so.
+--
+-- About numbers and lists first. Then about programs: the definitions here are not
+-- copies but are read from the source of this world, so what is proved is proved of the
+-- functions that are running now. Last about light: the law, the elements found in the
+-- quarry, and why the stones can add.
+
+-- A theorem to be shown. Its name is that of the definition that proves it; the tactics
+-- are kept, so that it can be proved again for whoever asks why. Besides, how many steps the
+-- kernel took, and the code of the value in whose making it was proved (0: later, by hand).
+-- When something it speaks of is changed, it has to be proved again (see Standing). If that
+-- fails, `lintel_fell` says why; and `lintel_before` keeps what was proved by this name earlier.
+type Lintel = { lintel_name : String, mut lintel_says : String, mut lintel_thm : Thm, mut lintel_tactics : List Tactic, mut lintel_steps : Int, mut lintel_born : Int, mut lintel_fell : String, mut lintel_before : List Thm }
+
+new_lintel : String -> String -> Thm -> List Tactic -> Int -> Int -> Lintel
+new_lintel name says th tactics steps born = { lintel_name = name, lintel_says = says, lintel_thm = th, lintel_tactics = tactics, lintel_steps = steps, lintel_born = born, lintel_fell = "", lintel_before = [] }
+
+lintels : Ref (List Lintel)
+lintels = ref []
+
+lintel_named : String -> Maybe Lintel
+lintel_named name = find (\(l : Lintel) -> str_eq l.lintel_name name) !lintels
+
+still_stands : Lintel -> Bool
+still_stands (l : Lintel) = l.lintel_fell == ""
+
+-- what a theorem says, or if it has fallen, what it was to say
+lintel_words : Lintel -> String
+lintel_words (l : Lintel) = if still_stands l then show_term (said l.lintel_thm) else l.lintel_says
+
+-- While theorems are proved again: why the present one cannot stand, if something it rests on
+-- has fallen; and the names of those that were looked at, and of those that fell.
+resting_on : Ref String
+resting_on = ref ""
+
+looked_at : Ref (List String)
+looked_at = ref []
+
+fell_now : Ref (List String)
+fell_now = ref []
+
+-- Is that what is being done now? It is done in the background. (Whoever writes a theorem
+-- himself is told at once if it fails.)
+proved_again : Unit -> Bool
+proved_again () = !is_copy || (working () && str_eq !task_name "theorems" && peek cell_limit == other_limit)
+
+-- Prove, and put up for all to see. What was proved once need not be proved again, if it still
+-- is the same that is said.
+theorem : String -> String -> List Tactic -> Thm
+theorem name s tacs =
+  let before = !steps_taken
+  let again = proved_again ()
+  let old = lintel_named name
+  let known = match old with
+    | Some (l : Lintel) -> l.lintel_thm :: l.lintel_before
+    | None -> []
+  let said_before () = if known == [] then None
+    else
+      let t = statement s
+      find (\th -> same_term (said th) t) known
+  let prove_it () = match said_before () with
+    | Some th -> th
+    | None -> if again && !resting_on != "" then fail !resting_on else prove s tacs
+  let (th, why) = try (prove_it (), "") with
+    | Fail m -> if again || peek may_fall_cell != 0 then (truth, m) else (unproved name m, "")
+  let steps = !steps_taken - before
+  (match old with
+    | None ->
+      let l = new_lintel name s th tacs steps (peek cell_beginning)
+      l.lintel_fell <- why
+      lintels := !lintels ++ [l]
+    | Some l ->
+      l.lintel_says <- s
+      l.lintel_tactics <- tacs
+      l.lintel_born <- peek cell_beginning
+      l.lintel_fell <- why
+      if why == "" && not (same th l.lintel_thm) then
+        l.lintel_before <- take 6 (filter (\o -> not (same o th)) known)
+        l.lintel_thm <- th
+        if steps > 0 then l.lintel_steps <- steps)
+  if again then
+    looked_at := name :: !looked_at
+    if why != "" then fell_now := name :: !fell_now
+  th
+
+-- What was to be proved and is not: then this world does not begin. (Whoever works at a
+-- proof may set this to True to be told of all failures at once; T stands in for each, so
+-- nothing false can come of it.)
+go_on_unproved = False
+
+-- Only if whoever raised this world has known of it, and has put a 1 here, it begins all the same, and
+-- what does not hold has fallen from the beginning (see Raising).
+may_fall_cell = 59
+
+unproved : String -> String -> Thm
+unproved name m =
+  let words = str_concat ["theorem ", name, ": ", m]
+  if not go_on_unproved then fail words
+  note words
+  truth
+
+-- ---------------------------------------------------------------- numbers
+
+-- A number is nothing, or the next after a number.
+num_shape = made_by "Num" [] [("0", []), ("Suc", [num_ty])]
+
+num_free =
+  num_shape
+  freeness "Num"
+
+add_defs =
+  num_shape
+  recursive "+" "Num → Num → Num" ["0 + n = n", "Suc m + n = Suc (m + n)"]
+
+mul_defs =
+  add_defs
+  recursive "*" "Num → Num → Num" ["0 * n = 0", "Suc m * n = n + m * n"]
+
+add_zero = theorem "add_zero" "n + 0 = n" [induction "n", rewrite add_defs, using add_defs]
+
+add_suc = theorem "add_suc" "m + Suc n = Suc (m + n)" [induction "m", rewrite add_defs, using add_defs]
+
+add_comm = theorem "add_comm" "m + n = n + m" [induction "m", rewrite (add_zero :: add_defs), using (add_suc :: add_defs)]
+
+add_assoc = theorem "add_assoc" "(m + n) + k = m + (n + k)" [induction "m", rewrite add_defs, using add_defs]
+
+add_left = theorem "add_left" "m + (n + k) = n + (m + k)" [induction "m", rewrite add_defs, using (add_suc :: add_defs)]
+
+-- sums in one order, with every Suc outside
+sum_laws = add_defs ++ [add_zero, add_suc, add_assoc, add_comm, add_left]
+
+mul_zero = theorem "mul_zero" "n * 0 = 0" [induction "n", rewrite mul_defs, using (mul_defs ++ add_defs)]
+
+mul_suc = theorem "mul_suc" "m * Suc n = m + m * n" [induction "m", rewrite (mul_defs ++ add_defs), using (mul_defs ++ sum_laws)]
+
+mul_comm = theorem "mul_comm" "m * n = n * m" [induction "m", rewrite (mul_zero :: mul_defs), using (mul_suc :: mul_defs)]
+
+mul_over_add = theorem "mul_over_add" "m * (n + k) = m * n + m * k" [induction "m", rewrite (mul_defs ++ add_defs), using mul_defs, rewrite sum_laws]
+
+add_over_mul = theorem "add_over_mul" "(m + n) * k = m * k + n * k" [rewrite [mul_comm, mul_over_add]]
+
+mul_assoc = theorem "mul_assoc" "(m * n) * k = m * (n * k)" [induction "m", rewrite mul_defs, using (add_over_mul :: mul_defs)]
+
+-- ---------------------------------------------------------------- lists and programs
+
+list_shape = made_by "List" ["a"] [("[]", []), ("::", [TyVar "a", list_ty (TyVar "a")])]
+
+list_free =
+  list_shape
+  freeness "List"
+
+-- a type of Sarsen as a type of the logic
+logic_type : Ty -> HTy
+logic_type t = match repr t with
+  | TFun a b -> fun_ty (logic_type a) (logic_type b)
+  | TNam a -> TyVar a
+  | TGen i -> TyVar (chr ('a' + i .&. 15))
+  | TCon "List" [a] -> list_ty (logic_type a)
+  | TCon "Bool" [] -> bool_ty
+  | _ -> fail ("a type the logic does not know: " ^ show_ty t)
+
+-- an expression of Sarsen as a term without types; env gives what names stand for
+logic_exp : List (String, Pre) -> Exp -> Pre
+logic_exp env e =
+  let name n = match assoc n env with
+    | Some p -> p
+    | None -> PName n
+  let sign op = if str_eq op "&&" then "∧" else if str_eq op "||" then "∨" else if str_eq op "==" then "=" else if str_eq op "++" then "append" else op
+  match e with
+    | EVar _ "not" _ -> PName "¬"
+    | EVar _ n _ -> name n
+    | ECon _ "True" -> PName "T"
+    | ECon _ "False" -> PName "F"
+    | ECon _ "Nil" -> PName "[]"
+    | EList _ xs -> foldr (\x r -> pre2 "::" (logic_exp env x) r) xs (PName "[]")
+    | EApp _ f args -> fold (\g a -> PApp g (logic_exp env a)) (logic_exp env f) args
+    | EOp _ op a b _ -> pre2 (sign op) (logic_exp env a) (logic_exp env b)
+    | EIf _ c a (Some b) -> PApp (pre2 "if" (logic_exp env c) (logic_exp env a)) (logic_exp env b)
+    | ELet _ (PVar v) a b -> logic_exp ((v.vname, logic_exp env a) :: env) b
+    | ETyped a _ -> logic_exp env a
+    | _ -> fail "an expression the logic does not know"
+
+param_name p = match p with
+  | PVar v -> v.vname
+  | PTyped (PVar v) _ -> v.vname
+  | _ -> fail "a parameter that is a pattern"
+
+-- The equations of a function as it is defined in the source: either one equation, or
+-- one for each case of a match on a list that is one of its parameters.
+from_source : String -> List Thm
+from_source name = source_within [] name
+
+-- `within`: whose source we are about to read already
+source_within : List String -> String -> List Thm
+source_within within name =
+  note_reading name
+  let (t, f) = match map parse_decl (texts_defining name) with
+    | [DSig _ t, DDef _ _ f] -> (t, flatten f)
+    | [DDef _ _ f] -> (match get_global name with
+      | Some (g : Global) -> (g.gty, flatten f)
+      | None -> fail (name ^ " has no signature"))
+    | _ -> fail ("there is no definition of " ^ name)
+  -- somebody may have let it use another function: then the logic has to know that first
+  iter (\n -> if not (str_eq n name || mem_str n within || str_eq n "not" || tbl_has con_types (now_called n)) then match get_global n with
+      | Some (g : Global) when g.arity > 0 && g.source != "" -> ignore (source_within (name :: within) n)
+      | _ -> ()) (mentions f)
+  let ty = logic_type t
+  let ps = map param_name f.params
+  match f.body with
+    | EMatch _ (EVar _ x _) arms -> by_cases_of_source name ty ps x arms
+    | body ->
+      let whole = foldr (\p b -> PLam p None b) ps (logic_exp [] body)
+      let def = name_for name (give_types [] [] whole ty)
+      [equation_of def (length ps)]
+
+-- The text of a function was read while some value was made: which, by its code? (Then that has
+-- to be made again when the text is changed.)
+read_by : Ref (List (String, Int))
+read_by = ref []
+
+note_reading : String -> Unit
+note_reading name =
+  let at = peek cell_beginning
+  if not (exists (\(n, a) -> a == at && str_eq n name) !read_by) then read_by := (name, at) :: !read_by
+
+-- The pieces of source that belong to a name: its signature, if it has one, and its definition,
+-- as they are now. (While the world is being made, that is how they are stored.)
+texts_defining : String -> List String
+texts_defining name =
+  let go chapters = match chapters with
+    | [] -> []
+    | (_, text) :: r -> (match filter (\d -> str_eq (first_word (skip_remarks d)) name) (split_definitions text) with
+      | [] -> go r
+      | ds -> ds)
+  match get_global name with
+    | Some (g : Global) when g.source != "" -> (if g.skip > 0 then [str_sub g.source 0 g.skip] else []) ++ [str_sub g.source g.skip (str_len g.source - g.skip)]
+    | _ -> go (stored_sources ())
+
+-- from f = λx y. t, f x y = t
+equation_of : Thm -> Int -> Thm
+equation_of def n = if n == 0 then def
+  else match right_of def with
+    | Lam x ty b ->
+      let v = Named (variant (frees (said def) []) x) ty
+      let e = ap_thm def v
+      equation_of (trans e (beta (right_of e))) (n - 1)
+    | _ -> def
+
+-- The kernel wants recursion on the first argument. If it is on another, we define the
+-- function with its arguments in another order first.
+by_cases_of_source : String -> HTy -> List String -> String -> List Arm -> List Thm
+by_cases_of_source name ty ps x arms =
+  let at = fold (\k (i, p) -> if str_eq p x then i else k) 0 (mapi (\i p -> (i, p)) ps)
+  let arg_types t n = if n == 0 then ([], t) else (match t with
+    | TyOp _ [a, b] ->
+      let (r, z) = arg_types b (n - 1)
+      (a :: r, z)
+    | _ -> fail name)
+  let (tys, result) = arg_types ty (length ps)
+  let reorder xs = nth xs at :: (take at xs ++ drop (at + 1) xs)
+  let inner = if at == 0 then name else name ^ "'"
+  let inner_ty = foldr fun_ty (reorder tys) result
+  -- the body's own calls, with arguments in the inner order
+  let call args = fold PApp (PName inner) (reorder args)
+  let redirect p =
+    let (h, args) = unwind_pre p []
+    let args2 = map redirect args
+    match h with
+      | PName n when str_eq n name -> if length args2 < length ps then fail (name ^ ": a call with too few arguments") else fold PApp (call (take (length ps) args2)) (drop (length ps) args2)
+      | PLam v t b -> fold PApp (PLam v t (redirect b)) args2
+      | _ -> fold PApp h args2
+  let one (Arm _ p _ body) =
+    let made = match p with
+      | PCon _ "Nil" _ -> PName "[]"
+      | PCon _ "Cons" [a, r] -> pre2 "::" (PName (param_name a)) (PName (param_name r))
+      | _ -> fail (name ^ ": a pattern the logic does not know")
+    let args = map (\p -> if str_eq p x then made else PName p) ps
+    (pre2 "=" (call args) (redirect (logic_exp [(x, made)] body)), pre2 "=" (fold PApp (PName name) args) (logic_exp [(x, made)] body))
+  let eqs = map one arms
+  let defs = equations_for inner inner_ty (map (\(e, _) -> give_types [(inner, inner_ty)] [] e bool_ty) eqs)
+  if at == 0 then defs
+  else
+    let lam = foldr (\p b -> PLam p None b) ps (call (map (\p -> PName p) ps))
+    let outer = name_for name (give_types [(inner, inner_ty)] [] lam ty)
+    -- each equation, by unfolding both sides
+    let unfold = simplify (map rule_of (outer :: defs))
+    map (\(_, e) ->
+      let t = give_types [(name, ty)] [] e bool_ty
+      match unfold t with
+        | Some th when same_term (right_of th) tru -> from_true th
+        | _ -> fail (name ^ ": the equations do not come out")) eqs
+
+unwind_pre : Pre -> List Pre -> (Pre, List Pre)
+unwind_pre p args = match p with
+  | PApp f a -> unwind_pre f (a :: args)
+  | _ -> (p, args)
+
+append_defs =
+  list_shape
+  from_source "append"
+
+rev_onto_defs =
+  list_shape
+  from_source "rev_onto"
+
+rev_defs =
+  rev_onto_defs
+  from_source "rev"
+
+map_defs =
+  list_shape
+  from_source "map"
+
+filter_defs =
+  list_shape
+  from_source "filter"
+
+every_defs =
+  list_shape
+  from_source "every"
+
+exists_defs =
+  list_shape
+  from_source "exists"
+
+fold_defs =
+  list_shape
+  from_source "fold"
+
+foldr_defs =
+  list_shape
+  from_source "foldr"
+
+length_defs =
+  list_shape
+  num_shape
+  recursive "length" "List a → Num" ["length [] = 0", "length (x :: xs) = Suc (length xs)"]
+
+append_nil = theorem "append_nil" "xs ++ [] = xs" [induction "xs", rewrite append_defs, using append_defs]
+
+append_assoc = theorem "append_assoc" "(xs ++ ys) ++ zs = xs ++ (ys ++ zs)" [induction "xs", rewrite append_defs, using append_defs]
+
+length_append = theorem "length_append" "length (xs ++ ys) = length xs + length ys" [induction "xs", rewrite (append_defs ++ length_defs ++ add_defs), using (append_defs ++ length_defs ++ add_defs)]
+
+rev_onto_is = theorem "rev_onto_is" "∀ys. rev_onto xs ys = rev_onto xs [] ++ ys" [
+  induction "xs",
+  rewrite (rev_onto_defs ++ append_defs),
+  using (append_assoc :: rev_onto_defs ++ append_defs)]
+
+rev_cons = theorem "rev_cons" "rev (x :: xs) = rev xs ++ [x]" [rewrite (rev_onto_is :: rev_defs ++ rev_onto_defs)]
+
+rev_append = theorem "rev_append" "rev (xs ++ ys) = rev ys ++ rev xs" [
+  induction "xs",
+  rewrite (append_defs ++ [append_nil, rev_nil]),
+  using (append_defs ++ [rev_cons, append_assoc])]
+
+rev_nil = theorem "rev_nil" "rev ([] : List a) = []" [rewrite (rev_defs ++ rev_onto_defs)]
+
+rev_rev = theorem "rev_rev" "rev (rev xs) = xs" [induction "xs", rewrite [rev_nil], using (append_defs ++ [rev_cons, rev_append, rev_nil])]
+
+map_append = theorem "map_append" "map f (xs ++ ys) = map f xs ++ map f ys" [induction "xs", rewrite (map_defs ++ append_defs), using (map_defs ++ append_defs)]
+
+-- one function after another
+compose_def = equation_of (name_for "∘" (term_of "λf g x. f (g x)")) 3
+
+map_map =
+  compose_def
+  theorem "map_map" "map f (map g xs) = map (f ∘ g) xs" [induction "xs", rewrite map_defs, using (compose_def :: map_defs)]
+
+map_rev = theorem "map_rev" "map f (rev xs) = rev (map f xs)" [induction "xs", rewrite (rev_nil :: map_defs), using ([rev_cons, map_append] ++ map_defs)]
+
+length_map = theorem "length_map" "length (map f xs) = length xs" [induction "xs", rewrite (map_defs ++ length_defs), using (map_defs ++ length_defs)]
+
+every_not_exists = theorem "every_not_exists" "every p xs ⇔ ¬exists (λx. ¬p x) xs" [
+  induction "xs",
+  rewrite (every_defs ++ exists_defs),
+  using (every_defs ++ exists_defs),
+  rewrite [tautology "¬(p ∨ q) ⇔ ¬p ∧ ¬q"]]
+
+filter_every = theorem "filter_every" "every p (filter p xs)" [
+  induction "xs",
+  rewrite (filter_defs ++ every_defs),
+  split_on "p x",
+  using (filter_defs ++ every_defs),
+  using (filter_defs ++ every_defs)]
+
+fold_append = theorem "fold_append" "∀z. fold f z (xs ++ ys) = fold f (fold f z xs) ys" [induction "xs", rewrite (fold_defs ++ append_defs), using (fold_defs ++ append_defs)]

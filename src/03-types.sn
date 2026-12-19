@@ -1,0 +1,796 @@
+-- Types: what every expression means, found without being told.
+--
+-- Hindley-Milner inference with levels. Two refinements make records pleasant:
+-- function arguments are visited before lambdas, so a lambda's parameters are
+-- usually known when its body is read; and a field whose record is still unknown
+-- is set aside and settled at the end of the definition.
+
+type Con = { con_name : String, con_tag : Int, con_args : List Ty, con_type : String, con_vars : Int }
+
+type Field = { fld_name : String, fld_index : Int, fld_mut : Bool, fld_ty : Ty }
+
+-- A type declaration. Records have fields and one unnamed constructor.
+type Data = { data_name : String, data_vars : Int, data_cons : List Con, data_fields : List Field, data_home : String, data_hidden : Bool, data_source : String, data_alias : Maybe (List String, Ty) }
+
+-- Where a local variable lives while a function runs: name, type, and either a
+-- register (0 and up) or a stack slot (-1 and down), between two offsets.
+type Place = Place String Ty Int Int Int
+
+-- A top-level definition and everything known about it. `source` is all its text,
+-- comments and signature included; spans count from `skip`, where the definition
+-- proper begins.
+type Global = {
+  gname : String,
+  gid : Int,
+  home : String,
+  mut source : String,
+  mut skip : Int,
+  mut gty : Ty,
+  mut gens : Int,
+  mut mono : Bool,
+  mut sig : Maybe Ty,
+  mut arity : Int,
+  mut fn : Maybe Fn,
+  mut inline : Maybe Fn,
+  mut entry : Int,
+  mut code_size : Int,
+  mut slot : Int,
+  mut deps : List String,
+  -- itself and those it is defined together with, because they need each other
+  mut kin : List String,
+  mut spans : Array Int,
+  mut places : List Place,
+  mut hash : Int
+}
+
+-- (`is_laid`: is its code put into memory? If not, it is only made to be looked at: see Witness.)
+type World = { globals : Tbl Global, cons : Tbl Con, types : Tbl Data, fields : Tbl (List String), ids : Vec Global, chapters : Vec String, is_laid : Bool }
+
+no_global : Global
+no_global = { gname = "", gid = 0, home = "", source = "", skip = 0, gty = t_unit, gens = 0, mono = False, sig = None, arity = 0, fn = None, inline = None, entry = 0, code_size = 0, slot = 0, deps = [], kin = [], spans = words 0, places = [], hash = 0 }
+
+type Pending = Pending Int Ty String (Ref Int) Ty Bool
+
+type Cx = { world : World, chapter : String, mut level : Int, mut named : List (String, Ty), mut pending : List Pending }
+
+new_cx w chapter = { world = w, chapter = chapter, level = 1, named = [], pending = [] }
+
+-- ---------------------------------------------------------------- types
+
+fresh : Cx -> Ty
+fresh (cx : Cx) = TVar (ref (Free (fresh_id ()) cx.level))
+
+-- follow links to the type a variable stands for
+repr : Ty -> Ty
+repr t = match t with
+  | TVar r -> (match !r with
+    | Link u ->
+      let v = repr u
+      r := Link v
+      v
+    | _ -> t)
+  | _ -> t
+
+-- make variable `id` able to stand for t: t must not contain it, and t's
+-- variables must not outlive its level
+admits : Int -> Int -> Ty -> Bool
+admits id level t = match repr t with
+  | TVar r -> (match !r with
+    | Free id2 l2 ->
+      if id == id2 then False
+      else
+        if l2 > level then r := Free id2 level
+        True
+    | _ -> True)
+  | TCon _ ts -> every (admits id level) ts
+  | TFun a b -> admits id level a && admits id level b
+  | _ -> True
+
+bind_var r t = match !r with
+  | Free id level ->
+    if admits id level t then
+      r := Link t
+      True
+    else False
+  | _ -> False
+
+unify : Ty -> Ty -> Bool
+unify a b =
+  let a = repr a
+  let b = repr b
+  match (a, b) with
+    | (TVar r, TVar s) -> same r s || bind_var r b
+    | (TVar r, _) -> bind_var r b
+    | (_, TVar s) -> bind_var s a
+    | (TFun a1 a2, TFun b1 b2) -> unify a1 b1 && unify a2 b2
+    | (TCon n xs, TCon m ys) -> str_eq n m && unify_all xs ys
+    | (TNam n, TNam m) -> str_eq n m
+    | (TGen i, TGen j) -> i == j
+    | _ -> False
+
+unify_all xs ys = match (xs, ys) with
+  | ([], []) -> True
+  | (x :: r, y :: s) -> unify x y && unify_all r s
+  | _ -> False
+
+show_ty : Ty -> String
+show_ty t =
+  let name i = if i < 26 then chr ('a' + i) else "t" ^ str_int i
+  let go prec t = match repr t with
+    | TVar r -> (match !r with
+      | Free id _ -> "_" ^ str_int id
+      | _ -> "_")
+    | TGen i -> name i
+    | TNam n -> n
+    | TFun a b -> paren (prec > 0) (str_concat [go 1 a, " -> ", go 0 b])
+    | TCon n [] -> n
+    | TCon n ts ->
+      if str_eq n "(,)" then str_concat ["(", join ", " (map (go 0) ts), ")"]
+      else paren (prec > 1) (join " " (n :: map (go 2) ts))
+  go 0 t
+
+paren yes s = if yes then str_concat ["(", s, ")"] else s
+
+expect_type : Int -> Ty -> Ty -> Unit
+expect_type sp want got =
+  if not (unify want got) then complain sp (str_concat ["this has type ", show_ty got, " but ", show_ty want, " is needed here"])
+
+-- replace quantified variables by fresh unknowns
+instantiate : Cx -> Int -> Ty -> Ty
+instantiate cx n t =
+  if n == 0 then t
+  else
+    let vars = array n t_unit
+    for i = 0 to n - 1 do vars.[i] <- fresh cx
+    substitute vars t
+
+substitute : Array Ty -> Ty -> Ty
+substitute vars t = match t with
+  | TGen i -> vars.[i]
+  | TCon _ [] -> t
+  | TCon n ts -> TCon n (map (substitute vars) ts)
+  | TFun a b -> TFun (substitute vars a) (substitute vars b)
+  | TVar r -> (match !r with
+    | Link u -> substitute vars u
+    | _ -> t)
+  | _ -> t
+
+-- turn the unknowns of t that belong to levels above `level` into quantified
+-- variables, numbering from n; returns the next number
+generalize : Int -> Int -> Ty -> Int
+generalize level n t = match repr t with
+  | TVar r -> (match !r with
+    | Free _ l ->
+      if l > level then
+        r := Link (TGen n)
+        n + 1
+      else n
+    | _ -> n)
+  | TCon _ ts -> fold (generalize level) n ts
+  | TFun a b -> generalize level (generalize level n a) b
+  | _ -> n
+
+-- replace aliases in a written type by what they stand for
+expand : World -> Ty -> Ty
+expand (w : World) t = match t with
+  | TFun a b -> TFun (expand w a) (expand w b)
+  | TCon n ts ->
+    let us = map (expand w) ts
+    (match tbl_get w.types n with
+      | Some (d : Data) -> (match d.data_alias with
+        | Some (vars, body) ->
+          if length vars != length us then complain !error_span (str_concat ["type ", n, " takes ", str_int (length vars), " parameters"])
+          expand w (replace_names (zip vars us) body)
+        | None -> TCon n us)
+      | None -> TCon n us)
+  | _ -> t
+
+replace_names : List (String, Ty) -> Ty -> Ty
+replace_names env t = match t with
+  | TNam n -> (match assoc n env with
+    | Some u -> u
+    | None -> t)
+  | TFun a b -> TFun (replace_names env a) (replace_names env b)
+  | TCon n ts -> TCon n (map (replace_names env) ts)
+  | _ -> t
+
+-- check a written type and give its named variables a meaning
+resolve : Cx -> Int -> Ty -> Ty
+resolve (cx : Cx) sp t = meaning cx sp (expand cx.world t)
+
+meaning : Cx -> Int -> Ty -> Ty
+meaning (cx : Cx) sp t = match t with
+  | TNam n -> (match assoc n cx.named with
+    | Some u -> u
+    | None ->
+      let u = fresh cx
+      cx.named <- (n, u) :: cx.named
+      u)
+  | TFun a b -> TFun (meaning cx sp a) (meaning cx sp b)
+  | TCon n ts ->
+    let want = if str_eq n "(,)" then length ts else match tbl_get cx.world.types n with
+      | Some (d : Data) -> d.data_vars
+      | None -> complain sp ("there is no type called " ^ n)
+    if want != length ts then complain sp (str_concat ["type ", n, " takes ", str_int want, " parameters"])
+    TCon n (map (meaning cx sp) ts)
+  | _ -> t
+
+-- a written type as a scheme: its variables numbered in order of appearance
+scheme_of : List String -> Ty -> (Ty, Int)
+scheme_of vars t =
+  let names = ref vars
+  let index n =
+    let go xs i = match xs with
+      | [] ->
+        names := !names ++ [n]
+        i
+      | x :: r -> if str_eq x n then i else go r (i + 1)
+    go !names 0
+  let go t = match t with
+    | TNam n -> TGen (index n)
+    | TFun a b ->
+      let a2 = go a
+      TFun a2 (go b)
+    | TCon n ts -> TCon n (map go ts)
+    | _ -> t
+  let u = go t
+  (u, length !names)
+
+names_in_type : Ty -> List String
+names_in_type t = match t with
+  | TNam n -> [n]
+  | TFun a b -> names_in_type a ++ names_in_type b
+  | TCon _ ts -> concat_map names_in_type ts
+  | _ -> []
+
+-- ---------------------------------------------------------------- declarations
+
+no_data : Data
+no_data = { data_name = "", data_vars = 0, data_cons = [], data_fields = [], data_home = "", data_hidden = False, data_source = "", data_alias = None }
+
+new_world : Unit -> World
+new_world () =
+  let w = { globals = tbl (), cons = tbl (), types = tbl (), fields = tbl (), ids = vec no_global, chapters = vec "", is_laid = True }
+  let prim n k = tbl_set w.types n { no_data with data_name = n, data_vars = k }
+  prim "Int" 0
+  prim "String" 0
+  prim "Unit" 0
+  prim "Array" 1
+  prim "Ref" 1
+  push w.ids no_global
+  declare w "" "" (DData "Bool" [] [("False", []), ("True", [])] False)
+  declare w "" "" (DData "List" ["a"] [("Nil", []), ("Cons", [TNam "a", TCon "List" [TNam "a"]])] False)
+  w
+
+declare : World -> String -> String -> Decl -> Unit
+declare (w : World) home source d =
+  let once name = if tbl_has w.types name then complain 0 (str_concat ["there is already a type called ", name])
+  let closed vars t =
+    let (u, n) = scheme_of vars (expand w t)
+    if n > length vars then complain 0 "this type mentions a variable that is not a parameter"
+    u
+  match d with
+    | DData name vars cons hidden ->
+      once name
+      let con i (c, args) = { con_name = c, con_tag = i, con_args = map (closed vars) args, con_type = name, con_vars = length vars }
+      let cs = mapi con cons
+      iter (\(c : Con) ->
+        (match tbl_get w.cons c.con_name with
+          | Some (old : Con) -> complain 0 (str_concat ["constructor ", c.con_name, " of ", name, " already belongs to ", old.con_type])
+          | None -> ())
+        tbl_set w.cons c.con_name c) cs
+      tbl_set w.types name { no_data with data_name = name, data_vars = length vars, data_cons = cs, data_home = home, data_hidden = hidden, data_source = source }
+    | DRec name vars fs ->
+      once name
+      let field i (f, m, t) =
+        let old = match tbl_get w.fields f with
+          | Some l -> l
+          | None -> []
+        if not (mem_str name old) then tbl_set w.fields f (name :: old)
+        { fld_name = f, fld_index = i, fld_mut = m, fld_ty = closed vars t }
+      tbl_set w.types name { no_data with data_name = name, data_vars = length vars, data_fields = mapi field fs, data_home = home, data_source = source }
+    | DAlias name vars t -> tbl_set w.types name { no_data with data_name = name, data_vars = length vars, data_home = home, data_source = source, data_alias = Some (vars, t) }
+    | _ -> ()
+
+find_field : Data -> String -> Maybe Field
+find_field (d : Data) f = find (\(x : Field) -> str_eq x.fld_name f) d.data_fields
+
+-- can a record of this type be changed after it was made?
+has_mutable (d : Data) = exists (\(f : Field) -> f.fld_mut) d.data_fields
+
+get_data : World -> String -> Data
+get_data (w : World) n = match tbl_get w.types n with
+  | Some d -> d
+  | None -> fail ("no type " ^ n)
+
+-- ---------------------------------------------------------------- expressions
+
+-- the immediate subexpressions of an expression
+children : Exp -> List Exp
+children e = match e with
+  | EInt _ _ -> []
+  | EStr _ _ -> []
+  | EVar _ _ _ -> []
+  | ECon _ _ -> []
+  | EApp _ f xs -> f :: xs
+  | EFn _ f -> [f.body]
+  | EOp _ _ a b _ -> [a, b]
+  | EIf _ c a b -> (match b with
+    | Some x -> [c, a, x]
+    | None -> [c, a])
+  | EMatch _ x arms -> x :: concat_map (\(Arm _ _ g b) -> match g with
+      | Some y -> [y, b]
+      | None -> [b]) arms
+  | ETup _ xs -> xs
+  | EList _ xs -> xs
+  | ERec _ fs _ _ -> map snd fs
+  | EUpd _ o fs _ _ _ -> o :: map snd fs
+  | EDot _ o _ _ -> [o]
+  | EIdx _ a b -> [a, b]
+  | EGet _ a -> [a]
+  | ETyped a _ -> [a]
+  | ELet _ _ a b -> [a, b]
+  | ELetMut _ _ a b -> [a, b]
+  | ELetFn _ _ f b -> [f.body, b]
+  | EThen a b -> [a, b]
+  | EFor _ _ a b _ c -> [a, b, c]
+  | EWhile _ a b -> [a, b]
+  | ESet _ _ _ a -> [a]
+  | ESetDot _ a _ _ b -> [a, b]
+  | ESetIdx _ a b c -> [a, b, c]
+  | ESetRef _ a b -> [a, b]
+
+find_local : String -> List V -> Maybe V
+find_local n env = match env with
+  | [] -> None
+  | v :: r -> if str_eq v.vname n then Some v else find_local n r
+
+unknown_name sp n = complain sp ("I do not know the name " ^ n)
+
+bind_pat : Cx -> List V -> Pat -> Ty -> List V
+bind_pat (cx : Cx) env p ty = match p with
+  | PAny -> env
+  | PVar v ->
+    v.vty <- ty
+    v :: env
+  | PInt _ ->
+    expect_type !error_span ty t_int
+    env
+  | PStr sp _ ->
+    expect_type sp ty t_str
+    env
+  | PTup ps ->
+    let ts = map (\q -> fresh cx) ps
+    expect_type !error_span ty (TCon "(,)" ts)
+    bind_pats cx env ps ts
+  | PAs v q ->
+    v.vty <- ty
+    v :: bind_pat cx env q ty
+  | PTyped q t ->
+    expect_type !error_span (resolve cx !error_span t) ty
+    bind_pat cx env q ty
+  | PCon sp c ps ->
+    let k = find_con cx sp c
+    if length ps != length k.con_args then complain sp (str_concat [c, " takes ", str_int (length k.con_args), " arguments but the pattern has ", str_int (length ps)])
+    let vars = array k.con_vars t_unit
+    for i = 0 to k.con_vars - 1 do vars.[i] <- fresh cx
+    expect_type sp ty (TCon k.con_type (array_list vars))
+    bind_pats cx env ps (map (substitute vars) k.con_args)
+
+bind_pats cx env ps ts = match (ps, ts) with
+  | (p :: r, t :: s) -> bind_pats cx (bind_pat cx env p t) r s
+  | _ -> env
+
+find_con : Cx -> Int -> String -> Con
+find_con (cx : Cx) sp c = match tbl_get cx.world.cons c with
+  | None -> complain sp ("there is no constructor called " ^ c)
+  | Some k ->
+    let d = get_data cx.world k.con_type
+    if d.data_hidden && not (str_eq d.data_home cx.chapter) then complain sp (str_concat [c, " can only be used inside chapter ", d.data_home])
+    k
+
+not_function sp t = match repr t with
+  | TFun _ _ -> complain sp "this call is missing an argument: its value is a function that is never used"
+  | _ -> ()
+
+-- infer an expression whose value will be thrown away
+infer_unused cx env e = not_function (exp_span e) (infer cx env e)
+
+-- a function; `want` is what its context already knows
+infer_fn : Cx -> List V -> Fn -> Ty -> Ty
+infer_fn cx env (f : Fn) want =
+  let go env ps want = match ps with
+    | [] -> infer cx env f.body
+    | p :: r ->
+      let (a, b) = match repr want with
+        | TFun a b -> (a, b)
+        | _ -> (fresh cx, fresh cx)
+      let env2 = bind_pat cx env p a
+      TFun a (go env2 r b)
+  go env f.params want
+
+infer_field : Cx -> Int -> Ty -> String -> Ref Int -> Ty -> Bool -> Bool -> Bool
+infer_field (cx : Cx) sp t f slot res assign final =
+  let settle n =
+    let d = get_data cx.world n
+    match find_field d f with
+      | None -> complain sp (str_concat ["a ", n, " has no field called ", f])
+      | Some fl ->
+        if assign && not fl.fld_mut then complain sp (str_concat ["field ", f, " of ", n, " is not mutable"])
+        let vars = array d.data_vars t_unit
+        for i = 0 to d.data_vars - 1 do vars.[i] <- fresh cx
+        expect_type sp (TCon n (array_list vars)) t
+        slot := fl.fld_index
+        expect_type sp res (substitute vars fl.fld_ty)
+        True
+  match repr t with
+    | TCon n _ -> settle n
+    | TVar _ -> (match tbl_get cx.world.fields f with
+      | None -> complain sp ("no record has a field called " ^ f)
+      | Some [n] -> settle n
+      | Some ns -> if final then complain sp (str_concat ["field ", f, " belongs to several records (", join ", " ns, "); say which with a type annotation"]) else False)
+    | _ -> complain sp (str_concat ["a value of type ", show_ty t, " has no fields"])
+
+field_type (cx : Cx) sp t f slot assign =
+  let res = fresh cx
+  if not (infer_field cx sp t f slot res assign False) then cx.pending <- Pending sp t f slot res assign :: cx.pending
+  res
+
+-- the record type that has exactly these fields
+record_named : Cx -> Int -> List String -> String
+record_named (cx : Cx) sp fs =
+  let fits n =
+    let d = get_data cx.world n
+    length d.data_fields == length fs && every (\f -> not (is_none (find_field d f))) fs
+  let options = match tbl_get cx.world.fields (head fs) with
+    | None -> []
+    | Some ns -> filter fits ns
+  match options with
+    | [n] -> n
+    | [] -> complain sp ("no record has exactly the fields " ^ join ", " fs)
+    | _ -> complain sp ("several records have the fields " ^ join ", " fs)
+
+infer : Cx -> List V -> Exp -> Ty
+infer (cx : Cx) env e = match e with
+  | EInt _ _ -> t_int
+  | EStr _ _ -> t_str
+  | EVar sp n use -> infer_var cx env sp n use
+  | ECon sp c ->
+    let k = find_con cx sp c
+    let vars = array k.con_vars t_unit
+    for i = 0 to k.con_vars - 1 do vars.[i] <- fresh cx
+    foldr (\a r -> TFun (substitute vars a) r) k.con_args (TCon k.con_type (array_list vars))
+  | EApp sp f args -> infer_app cx env sp (infer cx env f) args
+  | EFn _ f -> infer_fn cx env f (fresh cx)
+  | EOp sp op a b slot -> infer_op cx env sp op a b slot
+  | EIf sp c a b ->
+    need cx env t_bool c
+    (match b with
+      | None ->
+        -- with nothing to return otherwise, the branch must return nothing: so it can
+        -- be the last thing a function does, and loops written this way are loops
+        need cx env t_unit a
+        t_unit
+      | Some x ->
+        let t = infer cx env a
+        need cx env t x
+        t)
+  | EMatch sp x arms ->
+    let t = infer cx env x
+    let res = fresh cx
+    let arm (Arm asp p g b) =
+      error_span := asp
+      let env2 = bind_pat cx env p t
+      (match g with
+        | Some y -> need cx env2 t_bool y
+        | None -> ())
+      need cx env2 res b
+    iter arm arms
+    res
+  | ETup _ [] -> t_unit
+  | ETup _ xs -> TCon "(,)" (map (infer cx env) xs)
+  | EList _ xs ->
+    let t = fresh cx
+    iter (need cx env t) xs
+    t_list t
+  | ERec sp fs slots changes ->
+    let n = record_named cx sp (map fst fs)
+    let d = get_data cx.world n
+    let t = TCon n (map (\i -> fresh cx) (range 1 d.data_vars))
+    slots := map (\(f, x) -> infer_part cx env t (f, x)) fs
+    changes := has_mutable d
+    t
+  | EUpd sp o fs slots size changes ->
+    let t = infer cx env o
+    (match repr t with
+      | TCon _ _ -> ()
+      | _ -> (match tbl_get cx.world.fields (fst (head fs)) with
+        | Some [n] -> expect_type sp (TCon n (map (\i -> fresh cx) (range 1 (get_data cx.world n).data_vars))) t
+        | _ -> complain sp "I cannot tell which record this is; add a type annotation"))
+    slots := map (\(f, x) -> infer_part cx env t (f, x)) fs
+    (match repr t with
+      | TCon n _ ->
+        let d = get_data cx.world n
+        size := length d.data_fields
+        changes := has_mutable d
+      | _ -> ())
+    t
+  | EDot sp o f slot -> field_type cx sp (infer cx env o) f slot False
+  | EIdx _ a i ->
+    let t = fresh cx
+    need cx env (TCon "Array" [t]) a
+    need cx env t_int i
+    t
+  | EGet _ r ->
+    let t = fresh cx
+    need cx env (TCon "Ref" [t]) r
+    t
+  | ETyped x t ->
+    let u = resolve cx (exp_span x) t
+    need cx env u x
+    u
+  | ELet sp p x b ->
+    let t = infer cx env x
+    error_span := sp
+    infer cx (bind_pat cx env p t) b
+  | ELetMut _ v x b ->
+    v.vty <- infer cx env x
+    infer cx (v :: env) b
+  | ELetFn sp v f b ->
+    v.vfn <- Some f
+    cx.level <- cx.level + 1
+    v.vty <- fresh cx
+    let t = infer_fn cx (v :: env) f v.vty
+    expect_type sp v.vty t
+    cx.level <- cx.level - 1
+    v.vgens <- generalize cx.level 0 v.vty
+    infer cx (v :: env) b
+  | EThen a b ->
+    infer_unused cx env a
+    infer cx env b
+  | EFor _ v a b _ c ->
+    need cx env t_int a
+    need cx env t_int b
+    v.vty <- t_int
+    infer_unused cx (v :: env) c
+    t_unit
+  | EWhile _ c b ->
+    need cx env t_bool c
+    infer_unused cx env b
+    t_unit
+  | ESet sp n use x -> (match find_local n env with
+    | Some v ->
+      if not v.vmut then complain sp (n ^ " is not mutable; bind it with let mut")
+      use := Local v
+      need cx env v.vty x
+      t_unit
+    | None -> complain sp ("there is no mutable variable called " ^ n))
+  | ESetDot sp o f slot x ->
+    let t = field_type cx sp (infer cx env o) f slot True
+    need cx env t x
+    t_unit
+  | ESetIdx _ a i x ->
+    let t = fresh cx
+    need cx env (TCon "Array" [t]) a
+    need cx env t_int i
+    need cx env t x
+    t_unit
+  | ESetRef _ r x ->
+    let t = fresh cx
+    need cx env (TCon "Ref" [t]) r
+    need cx env t x
+    t_unit
+
+-- infer and require a type
+need : Cx -> List V -> Ty -> Exp -> Unit
+need cx env want e = match e with
+  | EFn sp f -> expect_type sp want (infer_fn cx env f want)
+  | _ -> expect_type (exp_span e) want (infer cx env e)
+
+infer_part (cx : Cx) env t (f, x) =
+  let slot = ref 0
+  let ft = field_type cx (exp_span x) t f slot False
+  need cx env ft x
+  !slot
+
+infer_var : Cx -> List V -> Int -> String -> Ref Use -> Ty
+infer_var (cx : Cx) env sp n use =
+  let found = match !use with
+    | Local v -> Some v
+    | _ -> find_local n env
+  match found with
+    | Some v ->
+      use := Local v
+      instantiate cx v.vgens v.vty
+    | None -> (match tbl_get cx.world.globals n with
+      | None -> unknown_name sp n
+      | Some g ->
+        use := Global n
+        if g.mono then g.gty else instantiate cx g.gens g.gty)
+
+infer_app : Cx -> List V -> Int -> Ty -> List Exp -> Ty
+infer_app cx env sp tf args =
+  let is_fn e = match e with
+    | EFn _ _ -> True
+    | _ -> False
+  -- pair each argument with the type its position needs
+  let go t args = match args with
+    | [] -> ([], t)
+    | a :: r ->
+      let (p, b) = match repr t with
+        | TFun p b -> (p, b)
+        | TVar _ ->
+          let p = fresh cx
+          let b = fresh cx
+          ignore (unify t (TFun p b))
+          (p, b)
+        | _ -> complain (exp_span a) "too many arguments: the function does not take this one"
+      let (ps, res) = go b r
+      ((a, p) :: ps, res)
+  let (ps, res) = go tf args
+  iter (\(a, p) -> if not (is_fn a) then need cx env p a) ps
+  iter (\(a, p) -> if is_fn a then need cx env p a) ps
+  res
+
+infer_op : Cx -> List V -> Int -> String -> Exp -> Exp -> Ref Ty -> Ty
+infer_op cx env sp op a b slot =
+  let both t res =
+    need cx env t a
+    need cx env t b
+    res
+  if str_eq op "==" || str_eq op "!=" then
+    let t = infer cx env a
+    need cx env t b
+    slot := t
+    t_bool
+  else if str_eq op "&&" || str_eq op "||" then both t_bool t_bool
+  else if str_eq op "<" || str_eq op "<=" || str_eq op ">" || str_eq op ">=" then both t_int t_bool
+  else if str_eq op "^" then both t_str t_str
+  else if str_eq op "++" then
+    let t = t_list (fresh cx)
+    both t t
+  else if str_eq op "::" then
+    let t = fresh cx
+    need cx env t a
+    need cx env (t_list t) b
+    t_list t
+  else both t_int t_int
+
+-- can this expression be evaluated without doing anything?
+is_value : Exp -> Bool
+is_value e = match e with
+  | EInt _ _ -> True
+  | EStr _ _ -> True
+  | EVar _ _ _ -> True
+  | ECon _ _ -> True
+  | EFn _ _ -> True
+  | EList _ xs -> every is_value xs
+  | ETup _ xs -> every is_value xs
+  | EApp _ (ECon _ _) xs -> every is_value xs
+  | _ -> False
+
+-- infer a group of definitions that refer to each other
+infer_group : World -> List Global -> Unit
+infer_group w gs =
+  let cxs = map (\(g : Global) -> new_cx w g.home) gs
+  let start (g : Global) cx = match g.sig with
+    | Some t ->
+      let (u, n) = scheme_of [] t
+      g.gty <- u
+      g.gens <- n
+      g.mono <- False
+    | None ->
+      g.gty <- fresh cx
+      g.gens <- 0
+      g.mono <- True
+  let one (g : Global) (cx : Cx) = match g.fn with
+    | None -> ()
+    | Some f ->
+      current_def := g
+      error_span := 0
+      let want = match g.sig with
+        | Some t ->
+          cx.named <- map (\n -> (n, TNam n)) (names_in_type t)
+          resolve cx 0 t
+        | None -> g.gty
+      let t = infer_fn cx [] f want
+      expect_type 0 want t
+      iter (\(Pending sp t f slot res assign) -> ignore (infer_field cx sp t f slot res assign True)) (rev cx.pending)
+  let pairs f = iter (\(g, cx) -> f g cx) (zip gs cxs)
+  pairs start
+  pairs one
+  let closed (g : Global) = match g.fn with
+    | Some f -> not (f.params == []) || is_value f.body
+    | None -> True
+  -- A value that had to be computed cannot be polymorphic. Its unknowns drop to
+  -- level 0, so that no later group mistakes them for its own and quantifies them.
+  let n = if every closed gs then fold (\n (g : Global) -> if g.mono then generalize 0 n g.gty else n) 0 gs
+    else
+      iter (\(g : Global) -> admits (0 - 1) 0 g.gty) gs
+      0
+  iter (\(g : Global) -> if g.mono then
+      g.gens <- n
+      g.mono <- False) gs
+
+-- the definition being compiled, for error reports
+current_def : Ref Global
+current_def = ref no_global
+
+-- ---------------------------------------------------------------- order
+
+-- The definitions that a function speaks of. A name bound inside means what it is bound to
+-- there, even if a definition goes by the same name: to take one for the other would let
+-- things seem to need each other that do not, and then their order could not be found.
+mentions : Fn -> List String
+mentions (f : Fn) =
+  let seen = tbl ()
+  let with_names ps inner = fold (\names (v : V) -> v.vname :: names) inner (concat_map pat_vars ps)
+  let go inner e = match e with
+    | EVar _ n use -> (match !use with
+      | Local _ -> ()
+      | _ -> if not (mem_str n inner) then tbl_set seen n ())
+    | EFn _ g -> go (with_names g.params inner) g.body
+    | EMatch _ x arms ->
+      go inner x
+      iter (\(Arm _ p g b) ->
+        let inside = with_names [p] inner
+        (match g with
+          | Some y -> go inside y
+          | None -> ())
+        go inside b) arms
+    | ELet _ p a b ->
+      go inner a
+      go (with_names [p] inner) b
+    | ELetMut _ v a b ->
+      go inner a
+      go (v.vname :: inner) b
+    | ELetFn _ v g b ->
+      let inside = v.vname :: inner
+      go (with_names g.params inside) g.body
+      go inside b
+    | EFor _ v a b _ c ->
+      go inner a
+      go inner b
+      go (v.vname :: inner) c
+    | _ -> iter (go inner) (children e)
+  go (with_names f.params []) f.body
+  map fst (tbl_list seen)
+
+-- strongly connected groups of definitions, each after the groups it needs (Tarjan)
+groups : List Global -> List (List Global)
+groups gs =
+  let batch = tbl ()
+  iter (\(g : Global) -> tbl_set batch g.gname g) gs
+  let index = tbl ()
+  let low = tbl ()
+  let on = tbl ()
+  let stack = ref []
+  let out = ref []
+  let count = ref 0
+  let get t k = match tbl_get t k with
+    | Some x -> x
+    | None -> 0
+  let visit (g : Global) =
+    count := !count + 1
+    tbl_set index g.gname !count
+    tbl_set low g.gname !count
+    tbl_set on g.gname True
+    stack := g :: !stack
+    let edge d = match tbl_get batch d with
+      | None -> ()
+      | Some h ->
+        if not (tbl_has index d) then
+          visit h
+          tbl_set low g.gname (min (get low g.gname) (get low d))
+        else if tbl_has on d then tbl_set low g.gname (min (get low g.gname) (get index d))
+    iter edge g.deps
+    if get low g.gname == get index g.gname then
+      let pop acc = match !stack with
+        | [] -> acc
+        | (h : Global) :: r ->
+          stack := r
+          tbl_del on h.gname
+          if str_eq h.gname g.gname then h :: acc else pop (h :: acc)
+      out := pop [] :: !out
+  iter (\(g : Global) -> if not (tbl_has index g.gname) then visit g) gs
+  rev !out

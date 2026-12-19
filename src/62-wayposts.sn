@@ -1,0 +1,193 @@
+-- Wayposts: names for what is far away.
+--
+-- What stands on the plain says itself what it is, to whoever is close enough to read it. For all
+-- others there are posts with names on them, which look equally large from everywhere, as the names
+-- on a map do. A name shows while that cannot be read which it stands for, and as soon as there is
+-- room for it; and the name of a whole region gives way to the names of its parts. Click on one to
+-- go there.
+
+-- A part of a region that has a name of its own, such as a chapter: the name, where it leads, and the
+-- point at which it stands: to the right of that (0), on both sides (1) or to the left (2). How large
+-- the letters are by which it goes there already; the room that the name wants on the window (in 1/256
+-- points), and has on the plain.
+type Part = { part_name : String, part_link : String, part_at : (Int, Int), part_side : Int, part_letters : Int, part_wants : Int, part_has : Int, part_colour : Int }
+
+-- A region: its name, what there is to say about it, the rectangle that it is, and where its name
+-- stands, above that point or below.
+type Region = {
+  region_name : String,
+  region_says : Unit -> String,
+  region_rect : (Int, Int, Int, Int),
+  region_at : (Int, Int),
+  region_side : Int,
+  is_below : Bool,
+  region_letters : Int,
+  region_parts : List Part,
+  -- whether its name stays when those of its parts show
+  stays : Bool,
+  -- how clearly these can be seen in this picture, of 256
+  mut parts_seen : Int
+}
+
+regions : Ref (List Region)
+regions = ref []
+
+-- ---------------------------------------------------------------- when a name shows
+
+-- Something wants so much room, and has so much. If that is not enough it is not to be seen, and
+-- wholly if there is a quarter more.
+by_room : Int -> Int -> Int
+by_room wants has = clamp 0 256 ((ratio has (max 1 wants) >> 6) - 1024)
+
+-- Letters of this size on the plain: can they not be read from here? (Between yes and no there is only
+-- one point, so that the one name is hardly ever seen upon the other.)
+when_unread : Int -> Int
+when_unread size = clamp 0 256 (9 * 256 - size_of size * 256 / peek door_scale)
+
+part_size = 12
+
+region_size = 19
+
+-- A name at a point of the window (in 1/256 pixel), of a size that does not depend on how close we
+-- are, on a ground of its own; and where it leads. `a`: how clearly it is to be seen.
+paint_post : String -> String -> (Int, Int) -> Int -> Int -> Int -> Int -> Unit
+paint_post words link (x, y) side size colour a =
+  let z = size * peek door_scale
+  let w = text_width words z
+  let left = x - w * side / 2
+  -- (above, there are buttons)
+  if a > 0 && y - z > 40 * peek door_scale then
+    let pad = z / 4
+    let to_x v = view.vx + ratio v view.zoom
+    let to_y v = view.vy + ratio v view.zoom
+    let x0 = to_x (left - pad)
+    let y0 = to_y (y - z)
+    let x1 = to_x (left + w + pad)
+    let y1 = to_y (y + pad)
+    let clear = a > 128
+    let here = clear && over x0 y0 x1 y1
+    rect (left - pad >> 8) (y - z >> 8) (left + w + pad >> 8) (y + pad >> 8) (if here then rgb 48 54 66 else night) (a * 7 / 8)
+    text_part words 0 (str_len words) left y z 110 (if here then bone else colour) a
+    if here then hovered := link
+    if clear && click_in x0 y0 x1 y1 then follow link
+
+-- A region and its parts. The names of the parts show together: not before some of them have room.
+paint_region : Region -> Unit
+paint_region (r : Region) =
+  let scale = peek door_scale
+  let roomy (p : Part) = by_room (p.part_wants * scale / 256) (size_of p.part_has)
+  let seen = if r.region_parts == [] then 0 else fold (\n p -> n + roomy p) 0 r.region_parts / length r.region_parts
+  let share = clamp 0 256 (seen * 4 - 128)
+  r.parts_seen <- share
+  if share > 0 then iter (\(p : Part) ->
+    let (x, y) = p.part_at
+    paint_post p.part_name p.part_link (sx x, sy y) p.part_side part_size p.part_colour (min share (min (roomy p) (when_unread p.part_letters)))) r.region_parts
+  let (_, _, w, h) = r.region_rect
+  let (x, y) = r.region_at
+  let z = region_size * scale
+  let a = min (by_room (text_width r.region_name z * 3 / 4) (size_of (max w h))) (when_unread r.region_letters)
+  paint_post r.region_name ("place:" ^ r.region_name) (sx x, sy y + (if r.is_below then z * 5 / 4 else 0)) r.region_side region_size gold (if r.stays then a else min a (256 - share))
+
+-- from how close nothing needs such a name any more
+posts_until = 20000
+
+paint_wayposts : Unit -> Unit
+paint_wayposts () = if view.zoom < posts_until then iter paint_region !regions
+
+-- A definition goes by its name as well where its text cannot be read, if there is room for that
+-- before the next one begins, and in its column; but not from so far that all the others have none.
+name_stone : Stone -> Unit
+name_stone (s : Stone) =
+  let scale = peek door_scale
+  -- (code is read in smaller letters than titles)
+  let letters = size_of code_size_on_plain * 256 / scale
+  let a = if letters <= 384 then 0 else min (when_unread (code_size_on_plain * 3 / 2)) (min (by_room (13 * scale) (size_of (s.bh + u 26))) (by_room (text_width s.stone_name (part_size * scale)) (size_of (s.column_wide + u 60))))
+  if a > 0 then paint_post s.stone_name ((if s.is_type then "type:" else "def:") ^ s.stone_name) (sx s.bx, sy (s.by + u 19)) 0 part_size (if s.is_type then sky else gold) a
+
+-- ---------------------------------------------------------------- the regions
+
+find_region : String -> Maybe Region
+find_region name = find (\(r : Region) -> str_eq r.region_name name) !regions
+
+-- the smallest rectangle around these things
+around : List Thing -> (Int, Int, Int, Int)
+around ts =
+  let least f = fold (\m t -> min m (f t)) 0x7fffffff ts
+  let most f = fold (\m t -> max m (f t)) (0 - 0x7fffffff) ts
+  let x = least (\(t : Thing) -> t.tx)
+  let y = least (\(t : Thing) -> t.ty)
+  (x, y, most (\(t : Thing) -> t.tx + t.tw) - x, most (\(t : Thing) -> t.ty + t.th) - y)
+
+-- a region made of these things, with its name below
+new_region : String -> (Unit -> String) -> List Thing -> List Part -> Region
+new_region name says ts parts =
+  let (x, y, w, h) = around ts
+  { region_name = name, region_says = says, region_rect = (x, y, w, h), region_at = (x + w / 2, y + h), region_side = 1, is_below = True, region_letters = 0, region_parts = parts, stays = False, parts_seen = 0 }
+
+-- the width of a name on a post, in 1/256 points
+name_width : String -> Int
+name_width name = text_width name (part_size * 256)
+
+-- a name in the place of the title that stands there, in letters so large
+part_named : String -> String -> Int -> Int -> Int -> Int -> Int -> Part
+part_named name link x y letters has colour = { part_name = name, part_link = link, part_at = (x, y), part_side = 0, part_letters = letters, part_wants = name_width name, part_has = has, part_colour = colour }
+
+set_up_wayposts : Unit -> Unit
+set_up_wayposts () =
+  let things_called f = filter (\(t : Thing) -> f t.label) !things
+  let these names = things_called (\l -> mem_str l names)
+  let in_text text = map fst (text_parts text)
+  -- the source, with its chapters
+  let chapters = things_called (starts_with "source:")
+  let chapter_part (t : Thing) = part_named (after_sign t.label 7) ("thing:" ^ t.label) (t.tx + u 660) (t.ty + u 80) (u 60) (t.tw - u 340) bone
+  let (left, top, _, _) = around chapters
+  let says_source () = str_concat [str_int (length chapters), " chapters, ", with_commas ((!the_world).ids.count - 1), " definitions: all that there is here"]
+  let source_region = { new_region "the source" says_source chapters (map chapter_part chapters) with region_at = (left + u 660, top - u 1000), region_side = 0, is_below = False, region_letters = u 60, stays = True }
+  -- pages are all equally wide, so their names show at the same time: when there is room for the longest
+  let page_parts ts =
+    let widest = fold (\m (t : Thing) -> max m (name_width t.label)) 0 ts
+    map (\(t : Thing) -> { part_named t.label ("thing:" ^ t.label) (t.tx + u margin) (t.ty + u (margin + 42)) (u 42) (t.tw - u margin) bone with part_wants = widest }) ts
+  let book = these (filter (\n -> not (str_eq n "The quarry")) (in_text "pages.txt"))
+  let gallery = these (in_text "gallery.txt")
+  -- the stretches of the avenue go by their titles: here it is the height that has to be enough
+  let stretch_part (k, from, to_) =
+    let (_, title, _) = nth avenue_parts k
+    let (x, y) = avenue_title_at from to_
+    { part_named title ("place:" ^ title) x y (u 120) ((to_ - from + 420) * 160) gold with part_side = 2, part_wants = 15 * 256 }
+  let out = (avenue_begins + !avenue_ends) / 2
+  let says_avenue () = str_concat [with_commas (len !menhirs), " theorems, each standing on others further out"]
+  let avenue_region = { new_region "the avenue" says_avenue (these ["avenue"]) (map stretch_part !part_spans) with region_at = (avenue_x out (avenue_half + 500), avenue_y out (avenue_half + 500)), region_side = 0, is_below = False, region_letters = u 120, stays = True }
+  let shelf_parts = concat_map (\(t : Thing) -> mapi (\c (title, _, _) -> part_named title "thing:trilithons" (t.tx + u (c * (lintel_width + 160))) (t.ty + u 80) (u 90) (u lintel_width) gold) shelves) (these ["trilithons"])
+  regions := [
+    source_region, avenue_region,
+    new_region "the book" (\() -> "what one needs to be told; the walk leads through it") book (page_parts book),
+    new_region "the gallery" (\() -> "small things made here") gallery (page_parts gallery),
+    new_region "the trilithons" (\() -> "theorems about light, programs and numbers") (these ["trilithons"]) shelf_parts,
+    new_region "the quarry" (\() -> "six puzzles, from a bend in the road to a memory") (things_called (\l -> str_eq l "The quarry" || starts_with "puzzle " l)) [],
+    { new_region "Henge" (\() -> "the great circle: a computer of light and stones") (these ["henge"]) [] with region_letters = u 1500 }]
+  let stretch_called name = find (\(k, _, _) -> match nth avenue_parts k with
+    | (_, title, _) -> str_eq title name) !part_spans
+  let go name = match find_region name with
+    | Some r ->
+      let (x, y, w, h) = r.region_rect
+      fly_to_rect x y w h
+    | None -> if str_eq name "everything" then
+        let (x, y, w, h) = around !things
+        fly_to_rect x y w h
+      else match stretch_called name with
+        | Some (_, from, to_) ->
+          remember_view ()
+          fly_view (avenue_x ((from + to_) / 2) 0) (avenue_y ((from + to_) / 2) 0) (ratio ((screen_h () * 14 / 16) << 8) (u (max (2 * avenue_half) (to_ - from))))
+        | None -> ()
+  let about name = match find_region name with
+    | Some r -> str_concat [name, "\n", r.region_says ()]
+    | None -> (match stretch_called name with
+      | Some (k, _, _) -> (match nth avenue_parts k with
+        | (_, _, words) -> str_concat [name, "\n", words])
+      | None -> "")
+  link_kinds := { kind_name = "place", go_there = go, about = about } :: !link_kinds
+  let over_all () =
+    paint_wayposts ()
+    on_glass (\() -> if button "map" (px (screen_w ()) - u (if narrow_glass () then 218 else 306)) (u 12) then follow "place:everything")
+  -- (painted first, so that whatever is on the glass lies above)
+  overlays := { olabel = "wayposts", first_look = \() -> (), paint_over = over_all } :: !overlays

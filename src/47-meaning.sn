@@ -1,0 +1,287 @@
+-- Meaning: what the parts do to numbers.
+--
+-- The reader says what light does to single bits: copy this hand to that, turn these three
+-- circles, thirty-two times. Here that is taken together again. The bits are seen as what
+-- they are for: circles that hold words, words in memories, and the way the forks point. Then
+-- each part is shown to do what its name says.
+
+-- ---------------------------------------------------------------- words
+
+-- A word is a list of bits, the lowest first.
+
+first_defs =
+  list_shape
+  recursive "first" "List Bool → Bool" ["first [] = F", "first (x :: xs) = x"]
+
+rest_defs =
+  list_shape
+  recursive "rest" "List a → List a" ["rest [] = []", "rest (x :: xs) = xs"]
+
+-- bit i of a word
+place_defs =
+  first_defs
+  rest_defs
+  num_shape
+  recursive "place" "Num → List Bool → Bool" ["place 0 l = first l", "place (Suc i) l = place i (rest l)"]
+
+-- is this where one comes at the end of path p, if at each fork one goes as l says?
+points_defs =
+  first_defs
+  rest_defs
+  if_defs
+  and_defs
+  recursive "points" "List Bool → List Bool → Bool" ["points [] p = F", "points (x :: xs) p = (if p = [] then x else (first p ⇔ x) ∧ points xs (rest p))"]
+
+word_laws : List Thm
+word_laws = concat [first_defs, rest_defs, place_defs, append_defs, list_free]
+
+-- a function with another value at one place
+upd_def =
+  if_defs
+  equation_of (name_for "upd" (term_of "λa x f y. if y = a then x else f y")) 4
+
+upd_again = theorem "upd_again" "upd a x (upd a y f) = upd a x f" [pointwise, crunch [upd_def]]
+
+upd_same = theorem "upd_same" "upd a (f a) f = f" [pointwise, crunch [upd_def]]
+
+upd_swap = theorem "upd_swap" "a ≠ b ⇒ upd a x (upd b y f) = upd b y (upd a x f)" [unpack, pointwise, crunch [upd_def]]
+
+upd_laws = [upd_def, upd_again, upd_same, upd_swap]
+
+-- ---------------------------------------------------------------- all that the henge holds
+--
+-- c: what each circle holds, its hand first. f: the bits that stand alone. s: for each of the
+-- two memories how its forks point. m: its words.
+
+seen_defs =
+  bit_shape
+  flag_shape
+  place_defs
+  points_defs
+  tapped_defs
+  recursive "seen" "Bit → (Circle → List Bool) → (Flag → Bool) → (Circle → List Bool) → (Circle → List Bool → List Bool) → Bool" [
+    "seen (Ring x i) c f s m = place i (c x)",
+    "seen (Tap x i) c f s m = (tapped x i ∧ place i (c x))",
+    "seen (Lone k) c f s m = f k",
+    "seen (Fork x p) c f s m = points (s x) p",
+    "seen (Cell x p i) c f s m = place i (m x p)"]
+
+stands_def =
+  seen_defs
+  equation_of (name_for "stands" (term_of "λc f s m b. seen b c f s m")) 5
+
+-- to look at a bit
+look_laws : List Thm
+look_laws = concat [[stands_def], seen_defs, word_laws, [upd_def]]
+
+hand_untapped = theorem "hand_untapped" "¬tapped x 0" [and_then all_values (rewrite (tapped_defs ++ less_laws ++ [zero_less, not_less_self] ++ num_free))]
+
+-- two states are the same if they look the same at every kind of bit
+every_bit : List Thm -> Tactic
+every_bit ls = and_then pointwise (and_then (induction_last "Bit") (and_then (perhaps unpack) (crunch ls)))
+
+-- induction on the one variable of this type
+induction_last : String -> Tactic
+induction_last ty g = match find (\v -> match v with
+    | Named _ (TyOp n _) -> str_eq n ty
+    | _ -> False) (match g with
+    | Goal _ t -> rev (frees t [])) with
+  | Some (Named x _) -> induction x g
+  | _ -> fail "induction_last"
+
+bit_laws : List Thm
+bit_laws = concat [look_laws, bit_free, [hand_untapped, upd_again, upd_same, not_suc_self, sum_back], num_free]
+
+-- what was added twice is gone
+sum_back = tautology "p ⊕ (q ⊕ p) ⇔ q"
+
+-- What each elementary action does to a state, as rules: what they need can be seen from the
+-- state itself.
+
+at_each_bit : List Thm -> List Tactic
+at_each_bit ls = [
+  pointwise, induction_last "Bit",
+  induction "n", crunch (ls ++ bit_laws), crunch (ls ++ bit_laws),
+  induction "n", crunch (ls ++ bit_laws), crunch (ls ++ bit_laws),
+  crunch (ls ++ bit_laws), crunch (ls ++ bit_laws), crunch (ls ++ bit_laws)]
+
+hand_flips = theorem "hand_flips" "flip (Ring x 0) (stands c f s m) = stands (upd x ((¬first (c x)) :: rest (c x)) c) f s m" (at_each_bit [flip_def])
+
+hand_set = theorem "hand_set" "set (Ring x 0) k (stands c f s m) = stands (upd x (k :: rest (c x)) c) f s m" (at_each_bit [set_def])
+
+lone_flips = theorem "lone_flips" "flip (Lone k) (stands c f s m) = stands c (upd k (¬f k) f) s m" (at_each_bit [flip_def])
+
+-- a bit is copied into a hand, or into a lone bit, by adding it
+hand_copied = theorem "hand_copied" "c x ≠ [] ⇒ copy b (Ring x 0) (stands c f s m) = stands (upd x ((first (c x) ⊕ stands c f s m b) :: rest (c x)) c) f s m" [
+  rewrite [copy_def, either_def, still_def], unpack,
+  have "first (c x) :: rest (c x) = c x" [in_general "c x" "l", induction "l", rewrite word_laws, rewrite word_laws],
+  split_on "stands c f s m b", using (hand_flips :: upd_laws), using (hand_flips :: upd_laws)]
+
+lone_copied = theorem "lone_copied" "copy b (Lone i) (stands c f s m) = stands c (upd i (f i ⊕ stands c f s m b) f) s m" [
+  rewrite [copy_def, either_def, still_def], split_on "stands c f s m b", using (lone_flips :: upd_laws), using (lone_flips :: upd_laws)]
+
+-- ---------------------------------------------------------------- a circle turns
+
+length_rev = theorem "length_rev" "length (rev xs) = length xs" [induction "xs", rewrite [rev_nil], using ([rev_cons, length_append] ++ length_defs ++ sum_laws)]
+
+place_there = theorem "place_there" "place (length xs) (xs ++ z :: l) ⇔ z" [induction "xs", rewrite (length_defs ++ word_laws), using (length_defs ++ word_laws)]
+
+place_put = theorem "place_put" "∀i. place i (xs ++ z :: l) ⇔ (if i = length xs then z else place i (xs ++ y :: l))" [
+  induction "xs",
+  intro, induction "i", rewrite (concat [length_defs, word_laws, num_free]), rewrite (concat [length_defs, word_laws, num_free]),
+  intro, induction "i", rewrite (concat [length_defs, word_laws, num_free]), using (concat [length_defs, word_laws, num_free])]
+
+first_of_rest = theorem "first_of_rest" "first (xs ++ [h]) :: rest (xs ++ [h]) = xs ++ [h]" [induction "xs", rewrite word_laws, rewrite word_laws]
+
+first_longer = theorem "first_longer" "first (xs ++ z :: l) ⇔ first (xs ++ [z])" [induction "xs", rewrite word_laws, rewrite word_laws]
+
+rest_longer = theorem "rest_longer" "rest (xs ++ z :: l) = rest (xs ++ [z]) ++ l" [induction "xs", rewrite word_laws, rewrite (append_assoc :: word_laws)]
+
+pair_free =
+  pair_shape
+  freeness "×"
+
+turning_laws : List Thm
+turning_laws = concat [pair_free, rail_laws, [set_def, beside_def], length_defs]
+
+-- one cell of a circle, i + 1 places from the hand, gives what it holds for what comes
+snap_ring = theorem "snap_ring" "c x = g :: (p ++ z :: l) ⇒ length p = i ⇒ snap (Ring x (Suc i)) (beside x (Suc i)) h (stands c f s m) = (z, stands (upd x (g :: (p ++ h :: l)) c) f s m)" [
+  unpack,
+  have "∀k. place k (p ++ h :: l) ⇔ (if k = i then h else place k (p ++ z :: l))" [
+    intro, by_law [("xs", "p"), ("z", "h"), ("l", "l"), ("y", "z")] [] place_put, spec_given (0 - 1) ["k"], given_each [], using []],
+  have "place i (p ++ z :: l) ⇔ z" [by_law [("xs", "p"), ("z", "z"), ("l", "l")] [] place_there, given_each [], using []],
+  rewrite turning_laws, split_goal, crunch bit_laws,
+  split_on "tapped x (Suc i)", and_then_each (at_each_bit turning_laws), and_then_each (at_each_bit turning_laws)]
+
+-- all cells up to some place, when h comes with the light: everything moves down by one
+hoop_threads = theorem "hoop_threads" "∀c h l. c x = g :: (rev zs ++ l) ⇒ thread (hoop (length zs) x) h (stands c f s m) = (first (rev zs ++ [h]), stands (upd x (g :: (rest (rev zs ++ [h]) ++ l)) c) f s m)" [
+  induction "zs",
+  rewrite (concat [[rev_nil], length_defs, hoop_defs, thread_defs, word_laws, pair_free]), unpack, have "upd x (g :: l) c = c" [pointwise, crunch [upd_def]], using [],
+  rewrite (concat [[rev_cons, append_assoc], length_defs, hoop_defs, thread_defs, append_defs, fst_defs, snd_defs]), unpack,
+  by_law [("c", "c"), ("x", "x"), ("g", "g"), ("p", "rev zs"), ("z", "x'"), ("l", "l"), ("i", "length zs"), ("h", "h")] [length_rev] snap_ring,
+  spec_given 0 ["upd x (g :: (rev zs ++ h :: l)) c", "x'", "h :: l"],
+  given_each (upd_def :: fst_defs ++ snd_defs),
+  using (concat [[upd_def, upd_again, first_longer, rest_longer, append_assoc], append_defs, fst_defs, snd_defs, pair_free])]
+
+-- a list that is not empty has a first and a rest
+list_split = theorem "list_split" "length l = Suc n ⇒ (∃h r. l = h :: r ∧ length r = n)" [
+  induction "l", rewrite (length_defs ++ num_free), rewrite (length_defs ++ num_free), unpack, witness "x", witness "l", using []]
+
+length_none = theorem "length_none" "length l = 0 ⇔ l = []" [induction "l", rewrite length_defs, rewrite (concat [length_defs, num_free, list_free])]
+
+-- a whole circle: what was in hand goes to the top, and what was next comes to hand
+wheel_turns_at = theorem "wheel_turns_at" "c x = h :: l ⇒ length l = 31 ⇒ wheel x (stands c f s m) = stands (upd x (l ++ [h]) c) f s m" [
+  unpack,
+  have "∀k. thread (hoop 31 x) k (stands (upd x (F :: l) c) f s m) = (first (l ++ [k]), stands (upd x (F :: rest (l ++ [k])) c) f s m)" [
+    intro, recall [("zs", "rev l"), ("x", "x"), ("g", "F"), ("f", "f"), ("s", "s"), ("m", "m")] hoop_threads,
+    spec_given (0 - 1) ["upd x (F :: l) c", "k", "[]"], given_by (concat [[upd_def, upd_again, rev_rev, length_rev, append_nil], list_free]), given_each [], using []],
+  rewrite [wheel_def, roll_def], using (concat [[hand_set, first_of_rest], fst_defs, snd_defs, bit_laws])]
+
+wheel_turns = theorem "wheel_turns" "length (c x) = 32 ⇒ wheel x (stands c f s m) = stands (upd x (rest (c x) ++ [first (c x)]) c) f s m" [
+  unpack, forward [] list_split, opened, forward [] wheel_turns_at, using word_laws]
+
+-- ---------------------------------------------------------------- a word is drawn past the hand
+
+-- one cell of a word
+snap_cell = theorem "snap_cell" "m x a = p ++ z :: l ⇒ length p = i ⇒ snap (Cell x a i) (Cell x a i) h (stands c f s m) = (z, stands c f s (upd x (upd a (p ++ h :: l) (m x)) m))" [
+  unpack,
+  have "∀k. place k (p ++ h :: l) ⇔ (if k = i then h else place k (p ++ z :: l))" [
+    intro, by_law [("xs", "p"), ("z", "h"), ("l", "l"), ("y", "z")] [] place_put, spec_given (0 - 1) ["k"], given_each [], using []],
+  have "place i (p ++ z :: l) ⇔ z" [by_law [("xs", "p"), ("z", "z"), ("l", "l")] [] place_there, given_each [], using []],
+  rewrite (set_again :: turning_laws), split_goal, crunch bit_laws, and_then_each (at_each_bit turning_laws)]
+
+column_threads = theorem "column_threads" "∀m h l. m x a = rev zs ++ l ⇒ thread (column (length zs) x a) h (stands c f s m) = (first (rev zs ++ [h]), stands c f s (upd x (upd a (rest (rev zs ++ [h]) ++ l) (m x)) m))" [
+  induction "zs",
+  rewrite (concat [[rev_nil], length_defs, column_defs, thread_defs, word_laws, pair_free]), unpack, have "upd a l (m x) = m x" [pointwise, crunch [upd_def]], using [upd_same],
+  rewrite (concat [[rev_cons, append_assoc], length_defs, column_defs, thread_defs, append_defs, fst_defs, snd_defs]), unpack,
+  by_law [("m", "m"), ("x", "x"), ("a", "a"), ("p", "rev zs"), ("z", "x'"), ("l", "l"), ("i", "length zs"), ("h", "h")] [length_rev] snap_cell,
+  spec_given 0 ["upd x (upd a (rev zs ++ h :: l) (m x)) m", "x'", "h :: l"],
+  given_each (upd_def :: fst_defs ++ snd_defs),
+  using (concat [[upd_def, upd_again, first_longer, rest_longer, append_assoc], append_defs, fst_defs, snd_defs, pair_free])]
+
+-- ---------------------------------------------------------------- steering
+
+-- no bit of it holds
+dark_defs =
+  list_shape
+  not_defs
+  and_defs
+  recursive "dark" "List Bool → Bool" ["dark [] = T", "dark (x :: xs) = (¬x ∧ dark xs)"]
+
+points_here = theorem "points_here" "points (p ++ y :: l) p ⇔ y" [induction "p", rewrite (points_defs ++ word_laws), using (points_defs ++ word_laws)]
+
+dark_points = theorem "dark_points" "dark l ⇒ (∀r. ¬points l r)" [
+  induction "l", rewrite points_defs, unpack, given_each dark_defs, opened, further [], crunch points_defs]
+
+points_put = theorem "points_put" "dark l ⇒ (∀r. points (q ++ z :: l) r ⇔ (if r = q then z else points (q ++ y :: l) r))" [
+  intro, induction "q",
+  intro, induction "r", rewrite (points_defs ++ word_laws), using (dark_points :: points_defs ++ word_laws),
+  intro, induction "r", rewrite (points_defs ++ word_laws), crunch (points_defs ++ word_laws)]
+
+fork_flips = theorem "fork_flips" "s x = q ++ y :: l ⇒ dark l ⇒ flip (Fork x q) (stands c f s m) = stands c f (upd x (q ++ (¬y) :: l) s) m" [
+  unpack,
+  have "∀r. points (q ++ (¬y) :: l) r ⇔ (if r = q then ¬y else points (q ++ y :: l) r)" [
+    intro, by_law [("q", "q"), ("z", "¬y"), ("l", "l"), ("y", "y")] [] points_put, spec_given (0 - 1) ["r"], using []],
+  and_then_each (at_each_bit [flip_def, points_here])]
+
+lane_turns = theorem "lane_turns" "∀q. dark l ⇒ s x = q ++ (p ++ y :: l) ⇒ lane (length p) x q (stands c f s m) = stands c f (upd x (q ++ (p ++ (¬y) :: l)) s) m" [
+  induction "p",
+  rewrite (lane_defs ++ length_defs ++ append_defs), unpack, forward [] fork_flips, using [],
+  rewrite (lane_defs ++ length_defs ++ append_defs), unpack,
+  have "stands c f s m (Fork x q) ⇔ b" [using (points_here :: look_laws)],
+  spec_given 0 ["q ++ [b]"], given_by (append_assoc :: append_defs), further [], using [append_assoc, append_nil]]
+
+-- the list without its first j + 1 places, and with k added at place j
+beyond_defs =
+  rest_defs
+  num_shape
+  recursive "past" "Num → List Bool → List Bool" ["past 0 l = rest l", "past (Suc j) l = past j (rest l)"]
+
+steered_defs =
+  first_defs
+  rest_defs
+  xor_defs
+  num_shape
+  recursive "steered" "Num → Bool → List Bool → List Bool" ["steered 0 k l = (first l ⊕ k) :: rest l", "steered (Suc j) k l = first l :: steered j k (rest l)"]
+
+-- to compare two numbers that are known
+order_laws : List Thm
+order_laws = num_free ++ [zero_less, suc_less_suc, not_less_zero, not_less_self]
+
+-- a list taken apart at one place
+list_at = theorem "list_at" "∀l. j < length l ⇒ (∃p y r. l = p ++ y :: r ∧ length p = j ∧ past j l = r ∧ steered j T l = p ++ (¬y) :: r ∧ steered j F l = l)" [
+  induction "j",
+  intro, induction "l", rewrite (length_defs ++ order_laws), rewrite (concat [length_defs, order_laws, beyond_defs, steered_defs, word_laws]), witness "([] : List Bool)", witness "b", witness "l", rewrite (length_defs ++ word_laws),
+  intro, induction "l", rewrite (length_defs ++ order_laws), rewrite (concat [length_defs, order_laws, beyond_defs, steered_defs, word_laws]), unpack, further [], opened, witness "b :: p", witness "y", witness "r", given_each [], using (length_defs ++ word_laws)]
+
+-- If bit b holds, lane j is turned: so the bit is now at place j of the way.
+steers = theorem "steers" "j < length (s x) ⇒ dark (past j (s x)) ⇒ either b (lane j x []) still (stands c f s m) = stands c f (upd x (steered j (stands c f s m b) (s x)) s) m" [
+  unpack, forward [] list_at, opened, given_each [],
+  recall [("l", "r"), ("p", "p"), ("y", "y"), ("x", "x"), ("c", "c"), ("f", "f"), ("s", "s"), ("m", "m")] lane_turns,
+  spec_given (0 - 1) ["[]"], given_by append_defs, further [], given_each [],
+  have "upd x (p ++ y :: r) s = s" [pointwise, crunch [upd_def]],
+  rewrite [either_def, still_def], split_on "stands c f s m b", using [], using []]
+
+-- ---------------------------------------------------------------- the word that the forks point to
+
+way_points = theorem "way_points" "∀p. s x = p ++ l ⇒ way (length l) x (stands c f s m) p = p ++ l" [
+  induction "l",
+  rewrite (append_nil :: way_defs ++ length_defs),
+  rewrite (way_defs ++ length_defs), unpack,
+  have "stands c f s m (Fork x p) ⇔ b" [using (points_here :: look_laws)],
+  spec_given 0 ["p ++ [b]"], given_by (append_assoc :: append_defs), further [], using []]
+
+draw_turns_at = theorem "draw_turns_at" "c x = [h] ⇒ length (s x) = k ⇒ m x (s x) = y :: l ⇒ length l = 31 ⇒ draw k x (stands c f s m) = stands (upd x [y] c) f s (upd x (upd (s x) (l ++ [h]) (m x)) m)" [
+  unpack,
+  have "way k x (stands (upd x [F] c) f s m) [] = s x" [
+    recall [("l", "s x"), ("x", "x"), ("c", "upd x [F] c"), ("f", "f"), ("s", "s"), ("m", "m")] way_points, spec_given (0 - 1) ["[]"], given_by append_defs, given_each [], using []],
+  have "thread (column 32 x (s x)) h (stands (upd x [F] c) f s m) = (y, stands (upd x [F] c) f s (upd x (upd (s x) (l ++ [h]) (m x)) m))" [
+    recall [("zs", "rev (y :: l)"), ("x", "x"), ("a", "s x"), ("c", "upd x [F] c"), ("f", "f"), ("s", "s")] column_threads,
+    spec_given (0 - 1) ["m", "h", "[]"], given_by (concat [[rev_rev, length_rev, append_nil], length_defs, word_laws]), further [], given_each length_defs, using []],
+  rewrite [draw_def, roll_def, reads_def], using (concat [[hand_set], fst_defs, snd_defs, bit_laws])]
+
+draw_turns = theorem "draw_turns" "length (c x) = 1 ⇒ length (s x) = k ⇒ length (m x (s x)) = 32 ⇒ draw k x (stands c f s m) = stands (upd x [first (m x (s x))] c) f s (upd x (upd (s x) (rest (m x (s x)) ++ [first (c x)]) (m x)) m)" [
+  unpack,
+  have "∃h. c x = [h]" [by_law [("l", "c x"), ("n", "0")] [] list_split, opened, have "r = []" [given_each [length_none], using []], witness "h", using []],
+  have "∃y l. m x (s x) = y :: l ∧ length l = 31" [by_law [("l", "m x (s x)"), ("n", "31")] [] list_split, using []],
+  opened, forward [] draw_turns_at, given_each word_laws, using word_laws]

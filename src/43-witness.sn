@@ -1,0 +1,337 @@
+-- Witness: see for yourself.
+--
+-- This place makes claims, and nobody should have to take them on trust. Here each can be
+-- put to the test, by this machine, now. Look at how it is tested; change that, if it does
+-- not convince you; and press the button again.
+
+type Check = {
+  claim : String,
+  -- the definition that does the test, and the test itself: is it so, and what was found?
+  tested_by : String,
+  test_it : Check -> (Bool, String),
+  -- 0 not tried, 1 waiting, 2 at work, 3 it is so, 4 it is not
+  mut stage_of : Int,
+  mut says : String,
+  mut began_ms : Int,
+  mut took_ms : Int
+}
+
+-- ---------------------------------------------------------------- the compiler
+
+-- The source as it is now: the chapters, with all that somebody has changed since, and what
+-- was added to them.
+source_as_it_is : Unit -> List (String, String)
+source_as_it_is () =
+  let w = !the_world
+  let added_types = filter_map (\(_, (d : Data)) -> if str_eq d.data_home scratch_chapter then Some d.data_source else None) (tbl_list w.types)
+  let added = filter_map (\(g : Global) -> if str_eq g.home scratch_chapter && g.source != "" then Some g.source else None) (vec_list w.ids)
+  map chapter_as_it_is (stored_sources ()) ++ (if added_types == [] && added == [] then [] else [(scratch_chapter, join "\n\n" (added_types ++ added))])
+
+-- a chapter, given as it is stored, with what was changed in it
+chapter_as_it_is : (String, String) -> (String, String)
+chapter_as_it_is (chapter, text) = match changed_in chapter text with
+  | [] -> (chapter, text)
+  | changed -> (chapter, join "\n\n" (filter_map (\t -> match find (\(g : Global) -> str_eq g.gname (first_word (skip_remarks t))) changed with
+    | Some g -> if is_signature t then None else Some g.source
+    | None -> Some t) (split_definitions text)))
+
+-- the definitions of a chapter that are not as they are stored
+changed_in : String -> String -> List Global
+changed_in chapter text = if ends_with ".txt" chapter then []
+  else filter_map (\t -> if is_signature t then None else match get_global (first_word (skip_remarks t)) with
+    | Some (g : Global) when g.source != "" && not (ends_with t g.source) -> Some g
+    | _ -> None) (split_definitions text)
+
+-- The compiler is given all the source, itself included. What it makes is compared with
+-- the code that is running, definition by definition; it is laid nowhere.
+check_compiler : Check -> (Bool, String)
+check_compiler (c : Check) =
+  let here = !the_world
+  c.says <- "compiling everything once more"
+  let w = compile_into { new_world () with is_laid = False } (source_as_it_is ()) (\g -> ())
+  let made = filter (\(g : Global) -> g.code_size > 0) (vec_list w.ids)
+  let size = fold (\n (g : Global) -> n + g.code_size) 0 made
+  let same_code (g : Global) = match tbl_get here.globals g.gname with
+    | Some (o : Global) -> o.hash == g.hash && o.code_size == g.code_size
+    | None -> False
+  let others = filter (\g -> not (same_code g)) made
+  let words = str_concat [with_commas (length made), " definitions, ", with_commas size, " words of code"]
+  if others == [] then (True, str_concat [words, ": all of it the same, word for word"])
+  else (False, str_concat [str_int (length others), " of ", words, " came out otherwise: ", join ", " (take 8 (map (\(g : Global) -> g.gname) others))])
+
+-- ---------------------------------------------------------------- the theorems
+
+-- Every theorem is proved again, and the steps of the kernel are counted. For those about the
+-- henge all its wires are read again, and light is followed through it once more.
+check_theorems : Check -> (Bool, String)
+check_theorems (c : Check) =
+  let before = !steps_taken
+  let (standing, fallen) = partition (\(l : Lintel) -> still_stands l) !lintels
+  let n = length standing
+  -- (when others have fallen, some stand only because they were proved before that)
+  let earlier = ref 0
+  put_away ()
+  let one i (l : Lintel) =
+    c.says <- str_concat [str_int (i + 1), " of ", str_int n, ":  ", l.lintel_name]
+    match try_to (\() -> prove l.lintel_says l.lintel_tactics) with
+      | Got th -> if not (same_term (said th) (said l.lintel_thm)) || assumed th != [] then fail (l.lintel_name ^ " came out otherwise")
+      | Got_not why -> if fallen == [] then fail (str_concat [l.lintel_name, ": ", why]) else earlier := !earlier + 1
+  (try iteri one standing with
+    | e ->
+      put_away ()
+      raise e)
+  put_away ()
+  (True, str_concat [str_int (n - !earlier), " theorems, by ", with_commas (!steps_taken - before), " steps of the kernel", if fallen == [] then "" else str_concat [" (", str_int (length fallen), " have fallen, ", str_int !earlier, " stand by an earlier proof)"]])
+
+-- ---------------------------------------------------------------- what the proofs speak of
+
+-- The proofs say that the stones do what the instruction set says. They have it in the words
+-- of the logic (see A day); this machine goes by the page called Mirror. That both say the
+-- same cannot be proved, for the one is no term of the other. But it can be tried: with
+-- instructions and words by chance the logic works out, by its definitions alone, what should
+-- be; and this is compared with what the page does.
+check_meaning : Check -> (Bool, String)
+check_meaning (c : Check) =
+  witness_seed := now () * 2 + 1
+  -- each of them once, and then those again that take one day: the long ones are long here too
+  let trials = 58
+  for k = 0 to trials - 1 do
+    let op = if k < 22 then k else (6 + (k - 22) % 18) % 22
+    let m = new_mirror 1024
+    for r = 1 to 15 do m.regs.[r] <- some_word ()
+    let rd = by_chance 16
+    let w = if op < 18 then form1 op rd (by_chance 16) (by_chance 16) (if by_chance 2 == 0 then 0 else by_chance 32768) else form2 op rd (by_chance 0x800000)
+    if op == 19 && by_chance 2 == 0 then m.regs.[rd] <- 0
+    if op == 12 && by_chance 2 == 0 then for r = 1 to 15 do m.regs.[r] <- m.regs.[1]
+    let words = show_instruction w 0
+    c.says <- str_concat [str_int (k + 1), " of ", str_int trials, ":  ", words]
+    let d = logic_differs m w (some_word ())
+    if d != "" then fail (str_concat [words, " differs: ", d])
+  (True, str_concat [str_int trials, " instructions by chance, worked out by the definitions of the logic: the same as on the page"])
+
+-- ---------------------------------------------------------------- the roads
+
+-- Only the stones are put on an empty ground, not the wires. Then light is sent off from
+-- every stone by every side that leads somewhere, and followed cell by cell.
+check_roads : Check -> (Bool, String)
+check_roads (c : Check) = match !the_henge with
+  | None -> (False, "there is no henge")
+  | Some (s : Show) ->
+    let g = s.plan
+    let n = len g.wire_from
+    c.says <- "setting the stones on an empty ground"
+    stones_on g
+    let go i = if i < n then
+        follow_wire g i
+        if i % 400 == 0 then
+          c.says <- str_concat [with_commas i, " roads"]
+          spend 40000
+        go (i + 1)
+    (try go 0 with
+      | e ->
+        clear_ground ()
+        raise e)
+    clear_ground ()
+    let cells = fold (\a l -> a + l) 0 (array_list g.wire_length)
+    (True, str_concat [with_commas n, " roads, ", with_commas cells, " cells: light arrived wherever it should"])
+
+-- ---------------------------------------------------------------- the stones
+
+witness_seed = ref 1
+
+-- numbers by chance; the clock decides where they begin
+by_chance : Int -> Int
+by_chance n =
+  witness_seed := !witness_seed * 1103515245 + 12345
+  (!witness_seed >>> 8) % n
+
+some_word : Unit -> Int
+some_word () = if by_chance 2 == 0 then telling_words.[by_chance (len telling_words)] else (by_chance 65536 << 16) .|. by_chance 65536
+
+-- words that are more likely than others to find a fault
+telling_words : Array Int
+telling_words = array_of 0 [0, 1, 0 - 1, 2, 31, 32, 33, 0x7fffffff, 0x80000000, 255, 0x12345678, 0 - 1000]
+
+-- Instructions by chance, with registers and memory full of words by chance, are carried
+-- out by light on stones of their own, and by the page of instructions; and then every
+-- register and every word of memory is compared.
+check_stones : Check -> (Bool, String)
+check_stones (c : Check) = match !the_henge with
+  | None -> (False, "there is no henge")
+  | Some (s : Show) ->
+    let h = s.sky_of.henge
+    let memory = words 1024
+    let sky = new_sky { h with works = { h.works with lean = words (len h.works.lean) } } (words_outside memory)
+    let m = new_mirror 1024
+    witness_seed := now () * 2 + 1
+    let trials = 110
+    for k = 0 to trials - 1 do
+      let op = k % 22
+      for r = 1 to 15 do m.regs.[r] <- some_word ()
+      for i = 0 to 1023 do m.mem.[i] <- some_word ()
+      m.pc <- by_chance 1024
+      let rd = by_chance 16
+      let w = if op < 18 then form1 op rd (by_chance 16) (by_chance 16) (if by_chance 2 == 0 then 0 else by_chance 32768) else form2 op rd (by_chance 0x800000)
+      if op == 19 && by_chance 2 == 0 then m.regs.[rd] <- 0
+      m.mem.[m.pc] <- w
+      let words = show_instruction w m.pc
+      c.says <- str_concat [str_int (k + 1), " of ", str_int trials, ":  ", words]
+      load_mirror sky m
+      live_day sky
+      spend 250000
+      while in_month sky do
+        live_day sky
+        spend 250000
+      step_mirror m
+      let d = difference sky m
+      if d != "" then fail (str_concat [words, " differs: ", d])
+    (True, str_concat [str_int trials, " instructions by chance, ", with_commas sky.day, " days, ", with_commas (total_strikes sky), " strikes: every register and word the same"])
+
+-- Light is given a memory full of words by chance, whatever instructions they may be, and works
+-- for some hundred days. Then it is sent back; and every stone and every word has to be as
+-- it was in the beginning.
+check_back : Check -> (Bool, String)
+check_back (c : Check) = match !the_henge with
+  | None -> (False, "there is no henge")
+  | Some (s : Show) ->
+    let h = s.sky_of.henge
+    let memory = words 1024
+    let lean = words (len h.works.lean)
+    let sky = new_sky { h with works = { h.works with lean = lean } } (words_outside memory)
+    witness_seed := now () * 2 + 1
+    for r = 1 to 15 do set_light_reg sky r (some_word ())
+    for i = 0 to 1023 do memory.[i] <- (by_chance 65536 << 16) .|. by_chance 65536
+    let copy a =
+      let b = words (len a)
+      blit a 0 b 0 (len a)
+      b
+    let stones_before = copy lean
+    let words_before = copy memory
+    let days = 400
+    while sky.day < days do
+      c.says <- str_concat ["day ", str_int sky.day, " of ", str_int days]
+      live_day sky
+      spend 250000
+    let strikes = total_strikes sky
+    while sky.day > 0 do
+      c.says <- str_concat ["and back: day ", str_int sky.day]
+      live_day_back sky
+      spend 250000
+    let differ a b = length (filter (\i -> a.[i] != b.[i]) (range 0 (len a - 1)))
+    let wrong = differ stones_before lean + differ words_before memory
+    if wrong == 0 && total_strikes sky == 0 then (True, str_concat [str_int days, " days and back, ", with_commas strikes, " strikes each way: every stone and every word as it was"])
+    else (False, str_concat [with_commas wrong, " stones or words are not as they were"])
+
+-- ---------------------------------------------------------------- what the compiler has made
+
+-- Functions of this world, taken by chance. Of those that only work with words it is proved that
+-- their code, as it stands in the memory now, does what their text says, whatever they are given
+-- (see Programs). The others are passed over. (There may be some of which it cannot be shown, though
+-- they are right. They are named; and if they are many, something is wrong.)
+check_code : Check -> (Bool, String)
+check_code (c : Check) =
+  witness_seed := now () * 2 + 1
+  let all = array_of no_global (filter (\(g : Global) -> g.arity > 0 && g.code_size > 0 && g.code_size < 100) (vec_list (!the_world).ids))
+  let wanted = 12
+  let go shown open tried steps =
+    if length shown == wanted || tried == 3000 then (length open * 4 <= length shown, str_concat [str_int (length shown), " functions by chance, by ", with_commas steps, " steps of the kernel: ", join ", " (rev shown), if open == [] then "" else "; but of these it could not be shown: " ^ join ", " open])
+    else
+      let g = all.[by_chance (len all)]
+      c.says <- str_concat [str_int (length shown), " of ", str_int wanted, ":  ", (g : Global).gname]
+      if mem_str g.gname shown || mem_str g.gname open then go shown open (tried + 1) steps
+      else match code_is_right g.gname with
+        | Shown (l : Lintel) -> go (g.gname :: shown) open (tried + 1) (steps + l.lintel_steps)
+        | Beyond _ -> go shown open (tried + 1) steps
+        | Not_shown _ -> go shown (g.gname :: open) (tried + 1) steps
+  go [] [] 0 0
+
+-- ---------------------------------------------------------------- the machine and its past
+
+-- The browser's fast body for this machine is only a translation. The host lives one of
+-- the last frames again in both ways and compares every word of memory.
+check_bodies : Check -> (Bool, String)
+check_bodies (c : Check) =
+  c.says <- "living one frame twice"
+  pause_work ()
+  inquire 15 (moments_so_far () - 3) 0
+  let n = heard 0
+  let differ = heard 1
+  if differ == 0 then (True, str_concat ["one frame, ", with_commas n, " instructions, both ways: every word of memory the same"]) else (False, str_concat [with_commas differ, " words differ"])
+
+-- All that the world ever told this machine is told again to another, from the beginning.
+check_past : Check -> (Bool, String)
+check_past (c : Check) =
+  c.says <- "living it all again"
+  inquire 16 0 0
+  pause_work ()
+  pause_work ()
+  let go () =
+    inquire 17 12 0
+    if heard 3 < 0 then
+      c.says <- str_concat [with_commas (heard 0), " of ", with_commas (heard 1), " frames lived again"]
+      pause_work ()
+      go ()
+  go ()
+  let frames = heard 1
+  let millions = heard 2
+  let differ = heard 3
+  if differ == 0 then (True, str_concat [with_commas frames, " frames, ", with_commas millions, " million instructions lived again: every word of memory the same"]) else (False, str_concat [with_commas differ, " words differ"])
+
+-- ---------------------------------------------------------------- the list
+
+new_check says name f = { claim = says, tested_by = name, test_it = f, stage_of = 0, says = "", began_ms = 0, took_ms = 0 }
+
+checks : List Check
+checks = [
+  new_check "The compiler, given its own source, makes the same compiler." "check_compiler" check_compiler,
+  new_check "Every theorem can be proved again, from the axioms." "check_theorems" check_theorems,
+  new_check "The instruction set the proofs speak of is the one on the page." "check_meaning" check_meaning,
+  new_check "In the henge, light finds every road by nothing but the law." "check_roads" check_roads,
+  new_check "The stones do what the page of instructions says." "check_stones" check_stones,
+  new_check "What light has done, light sent back undoes." "check_back" check_back,
+  new_check "The code that the compiler has made does what the text says." "check_code" check_code,
+  new_check "The fast body of this machine does what the slow one does." "check_bodies" check_bodies,
+  new_check "The past, lived again, is the same past." "check_past" check_past]
+
+do_check : Check -> Unit
+do_check (c : Check) =
+  c.stage_of <- 2
+  c.began_ms <- now ()
+  let (ok, words) = try c.test_it c with
+    | Fail m -> (False, m)
+    | _ -> (False, "stopped")
+  c.says <- words
+  c.took_ms <- now () - c.began_ms
+  c.stage_of <- if ok then 3 else 4
+
+-- one after another, in the background
+next_check : Unit -> Unit
+next_check () = if not (working ()) then
+    match find (\(c : Check) -> c.stage_of == 1) checks with
+      | Some c -> start_task "check" (\() -> do_check c)
+      | None -> ()
+
+see_for_yourself : Widget
+see_for_yourself =
+  let row = u 56
+  let wide = u 800
+  let live x y =
+    iteri (\i (c : Check) ->
+      let top = y + i * row
+      rounded x top (x + wide) (top + row - u 6) (u 6) (rgb 18 22 28) 256
+      let busy = c.stage_of == 1 || c.stage_of == 2
+      let colour = if c.stage_of == 3 then moss else if c.stage_of == 4 then rust else faint
+      write c.claim (x + u 40) (top + u 21) (u 16) 100 bone
+      if c.stage_of == 3 then write "✓" (x + u 14) (top + u 30) (u 22) 150 moss
+      else if c.stage_of == 4 then write "✗" (x + u 14) (top + u 30) (u 22) 150 rust
+      else if c.stage_of == 2 then spot (x + u 21) (top + u 25) (u 4 + mulq (sine (now () * 40)) (u 2)) gold 256
+      else spot (x + u 21) (top + u 25) (u 4) panel_edge 256
+      let words = if c.stage_of == 1 then "waiting" else if c.stage_of == 3 then str_concat [c.says, "  (", str_int (c.took_ms / 1000), ".", str_int (c.took_ms % 1000 / 100), " s)"] else c.says
+      clipped 0 (sy top >> 8) (sx (x + wide - u 130) >> 8) (sy (top + row) >> 8) (\() -> write words (x + u 40) (top + u 41) (u 13) 100 colour)
+      paint_link "how?" ("def:" ^ c.tested_by) (x + wide - u 118) (top + u 30) (u 14) 100 sky
+      if not busy && button "check" (x + wide - u 68) (top + u 14) then c.stage_of <- 1) checks
+    let foot = y + length checks * row + u 4
+    if button "check them all" x foot then iter (\(c : Check) -> if c.stage_of != 2 then c.stage_of <- 1) checks
+    next_check ()
+    if exists (\(c : Check) -> c.stage_of == 1 || c.stage_of == 2) checks then keep_moving 100
+  { wide = wide, high = length checks * row + u 34, live = live }

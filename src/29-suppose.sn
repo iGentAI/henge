@@ -1,0 +1,149 @@
+-- Suppose: what if it had been otherwise?
+--
+-- To say that one thing is the reason for another is also to say that without it things
+-- would have gone another way. Here that can be tried. All that the world ever told us is
+-- written down; so history can be lived again with one thing left out, or with one thing
+-- said that was not said, and everything else as it was. What comes of it is no guess.
+
+type Supposition = {
+  -- the moment at which things go another way, and the one to be reached
+  mut parting : Int,
+  mut until_then : Int,
+  -- the event to leave out, by its place in the world's answer (or -1), and what is said
+  mut left_out : Int,
+  mut said_then : String,
+  mut in_words : String,
+  mut got_to : Int,
+  -- -2, -1 not begun; 0 living it; 1 done; 2 it does not end; 3 the machine stopped
+  mut fate : Int,
+  -- 1 how it would be, 2 how it is, 3 where the two differ
+  mut shown : Int,
+  mut points_apart : Int,
+  mut afterwards : Unit -> Unit
+}
+
+supposition : Supposition
+supposition = { parting = 0, until_then = 0, left_out = 0 - 1, said_then = "", in_words = "", got_to = 0, fate = 1, shown = 1, points_apart = 0, afterwards = \() -> () }
+
+-- what somebody did in the world, by the numbers of an event
+deed_words : Int -> Int -> Int -> String
+deed_words kind a b =
+  let at_point s = str_concat [s, " ", str_int a, ", ", str_int b]
+  if kind == 1 then at_point "moved to the point"
+  else if kind == 2 then at_point "pressed at the point"
+  else if kind == 3 then at_point "let go at the point"
+  else if kind == 4 then "turned the wheel"
+  else if kind == 5 then str_concat ["struck the key ", if b > 32 then str_concat ["‘", chr b, "’"] else key_name a]
+  else if kind == 6 then "let go of a key"
+  else if kind == 7 then "changed the size of your window"
+  else if kind == 8 then "moved your fingers"
+  else if kind == 11 then "put in a text"
+  else "said something"
+
+key_name : Int -> String
+key_name code = match find (\(k, _) -> k == code) [(k_enter, "Enter"), (k_escape, "Escape"), (k_space, "Space"), (k_left, "Left"), (k_right, "Right"), (k_up, "Up"), (k_down, "Down"), (k_back, "Backspace"), (k_delete, "Delete"), (k_tab, "Tab"), (16, "Shift"), (17, "Control")] with
+  | Some (_, n) -> n
+  | None -> "number " ^ str_int code
+
+suppose : Int -> Int -> String -> Int -> String -> (Unit -> Unit) -> Unit
+suppose moment place said until words back =
+  let s = supposition
+  s.parting <- moment
+  s.left_out <- place
+  s.said_then <- said
+  s.until_then <- until
+  s.in_words <- words
+  s.got_to <- moment
+  s.fate <- 0 - 2
+  s.shown <- 1
+  s.afterwards <- back
+  focus := None
+  curtain := Some paint_supposed
+  keep_moving 100
+
+-- What if this had not happened?
+suppose_not : Int -> Int -> Int -> Int -> Int -> Int -> (Unit -> Unit) -> Unit
+suppose_not moment place kind a b until back = suppose moment place "" until (str_concat ["Suppose you had not ", deed_words kind a b, "."]) back
+
+-- What if this had been so from then on? A definition takes the place of the one of its
+-- name; anything else is worked out then and there.
+suppose_so : Int -> String -> Int -> (Unit -> Unit) -> Unit
+suppose_so moment text until back = suppose moment (0 - 1) ("let_be " ^ quoted text) until (str_concat ["Suppose that from frame ", with_commas moment, " on  ", one_line text 90]) back
+
+let_be : String -> String
+let_be text =
+  let defines = try (match parse_decl text with
+      | DDef _ _ _ -> True
+      | _ -> False) with
+    | _ -> False
+  if not defines then
+    ignore (ask_for text)
+    ""
+  else
+    let name = first_word (skip_remarks text)
+    match get_global name with
+      | None -> add_definition text
+      | Some g ->
+        ignore (redefine g text)
+        (match tbl_get stones name with
+          | Some s -> inscribe s text
+          | None -> ())
+        name
+
+leave_supposition : Unit -> Unit
+leave_supposition () =
+  curtain := None
+  supposition.afterwards ()
+  keep_moving 100
+
+paint_supposed : Unit -> Unit
+paint_supposed () =
+  let s = supposition
+  (if s.fate == 0 - 2 then s.fate <- 0 - 1
+  else if s.fate == 0 - 1 then
+    poke (door + 4) s.until_then
+    poke (door + 5) (if s.said_then == "" then 0 else addr s.said_then)
+    inquire 10 s.parting s.left_out
+    s.until_then <- heard 0
+    s.fate <- 0
+  else
+    if s.fate == 0 then
+      inquire 11 12 0
+      s.got_to <- heard 0
+      s.fate <- heard 1
+    ask ask_past (0 - s.shown) 0 0
+    s.points_apart <- heard 2)
+  on_glass (\() -> paint_supposed_panel s)
+  if s.fate <= 0 then keep_moving 100
+  if struck k_escape || struck k_back then leave_supposition ()
+  if struck k_space then s.shown <- if s.shown == 1 then 2 else 1
+
+paint_supposed_panel : Supposition -> Unit
+paint_supposed_panel (s : Supposition) =
+  let w = px (screen_w ())
+  let y = py (screen_h ()) - u 92
+  box 0 y w (y + u 92) (rgb 30 24 34) 245
+  box 0 y w (y + one) lilac 200
+  clipped 0 0 (screen_w () - 16) (screen_h ()) (\() -> write s.in_words (u 24) (y + u 26) (u 16) 110 gold)
+  let frames = str_concat [with_commas (s.got_to - s.parting), " of ", with_commas (s.until_then - s.parting)]
+  let state =
+    if s.fate < 0 then "going back to where things part…"
+    else if s.fate == 0 then str_concat ["Everything else happens as it did: frame ", frames, " since then."]
+    else if s.fate == 2 then "It would never have come to an end: this is the last there would have been to see."
+    else if s.fate == 3 then "The machine would have stopped here."
+    else if s.points_apart < 0 then "The window has another size now, so the two cannot be compared."
+    else if s.points_apart == 0 then "It would make no difference to what is to be seen."
+    else if s.shown == 2 then "This is how it is."
+    else str_concat [if s.shown == 1 then "This is how it would be. " else "Bright is what would be different: ", with_commas s.points_apart, " points."]
+  write state (u 24) (y + u 48) (u 14) 100 bone
+  let mut at = u 22
+  let press name f =
+    if button name at (y + u 60) then f ()
+    at <- at + text_width name (u 13) + u 22
+  if s.fate > 0 then
+    press "how it would be" (\() -> s.shown <- 1)
+    press "how it is" (\() -> s.shown <- 2)
+    press "what differs" (\() -> s.shown <- 3)
+  if s.fate == 1 then press "let it be so" (\() -> ask ask_return (0 - 1) 0 0)
+  press "leave" leave_supposition
+  if over 0 y w (y + u 92) then cover ()

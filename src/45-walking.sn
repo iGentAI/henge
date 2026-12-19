@@ -1,0 +1,958 @@
+-- Walking: light among any number of stones.
+--
+-- Certainty speaks of two stones at a time. Here the same law is told of a whole circuit:
+-- stones by name, wires from every side of each to somewhere, and one photon. What is
+-- proved here once, of a place that asks a bit, of a chain, of a loop, can then be said of
+-- each such place in the henge.
+
+-- ---------------------------------------------------------------- comparing numbers
+
+-- over n m: is m less than n?
+over_defs =
+  num_shape
+  or_defs
+  recursive "over" "Num → Num → Bool" ["over 0 m = F", "over (Suc n) m = (m = n ∨ over n m)"]
+
+less_def =
+  over_defs
+  equation_of (name_for "<" (term_of "λm n. over n m")) 2
+
+less_suc = theorem "less_suc" "m < Suc n ⇔ m = n ∨ m < n" [rewrite [less_def], rewrite over_defs]
+
+not_less_zero = theorem "not_less_zero" "¬(m < 0)" [rewrite (less_def :: over_defs)]
+
+less_laws = [less_suc, not_less_zero]
+
+zero_less = theorem "zero_less" "0 < Suc n" [induction "n", rewrite less_laws, using less_laws]
+
+suc_less_suc = theorem "suc_less_suc" "Suc m < Suc n ⇔ m < n" [induction "n", rewrite (less_laws ++ num_free), using (less_laws ++ num_free)]
+
+not_suc_self = theorem "not_suc_self" "¬(n = Suc n)" [induction "n", rewrite num_free, using num_free]
+
+not_less_self = theorem "not_less_self" "¬(n < n)" [induction "n", rewrite less_laws, using [suc_less_suc]]
+
+not_suc_less = theorem "not_suc_less" "¬(Suc n < n)" [induction "n", rewrite less_laws, using [suc_less_suc]]
+
+-- ---------------------------------------------------------------- stones, wires, light
+
+-- the circles of the henge, the hands of its two memories, and the month (see Mechanism)
+circle_shape = made_by "Circle" [] (map (\c -> (c, [])) ["rP", "rI", "rA", "rB", "rX", "rK", "rG1", "rG2", "rG3", "rR", "rM", "rMonth"])
+
+-- the bits that stand alone
+flag_shape = made_by "Flag" [] (map (\c -> (c, [])) ["fBusy", "fC1", "fC2", "fC3", "fY", "fT", "fS"])
+
+-- What can be kept: place i of a circle (0 is the hand), the copy of a place that stands
+-- beside it, a lone bit, the fork at the end of some path through a memory, and bit i of the
+-- word at the end of a path.
+bit_shape =
+  num_shape
+  list_shape
+  circle_shape
+  flag_shape
+  let circle = TyOp "Circle" []
+  let path = list_ty bool_ty
+  made_by "Bit" [] [("Ring", [circle, num_ty]), ("Tap", [circle, num_ty]), ("Lone", [TyOp "Flag" []]), ("Fork", [circle, path]), ("Cell", [circle, path, num_ty])]
+
+-- Stones are named by the bit of which they hold a copy, or else by a level and a number:
+-- those in gates and necklaces, which are quiet when nobody is there.
+name_shape =
+  bit_shape
+  made_by "Name" [] [("Kept", [TyOp "Bit" []]), ("Quiet", [num_ty, num_ty])]
+
+-- a stone is one of the copies of what it keeps
+stone_shape =
+  name_shape
+  made_by "Stone" [] [("St", [TyOp "Name" [], num_ty])]
+
+-- where light can be: coming into a stone by a side, or gone by a way out
+spot_shape =
+  stone_shape
+  side_shape
+  made_by "Spot" [] [("Into", [TyOp "Stone" [], side_ty]), ("Gone", [num_ty])]
+
+circle_free =
+  circle_shape
+  freeness "Circle"
+
+flag_free =
+  flag_shape
+  freeness "Flag"
+
+bit_free =
+  bit_shape
+  freeness "Bit"
+
+name_free =
+  name_shape
+  freeness "Name"
+
+stone_free =
+  stone_shape
+  freeness "Stone"
+
+spot_free =
+  spot_shape
+  freeness "Spot"
+
+free_laws = concat [num_free, list_free, circle_free, flag_free, bit_free, name_free, stone_free, spot_free]
+
+-- what the stones hold after stone s was struck
+hit_def =
+  stone_shape
+  if_defs
+  not_defs
+  equation_of (name_for "hit" (term_of "λ(s : Stone) (h : Stone → Bool) t. if t = s then ¬h t else h t")) 3
+
+hit_twice = theorem "hit_twice" "hit s (hit s h) = h" [pointwise, crunch [hit_def]]
+
+hit_swap = theorem "hit_swap" "hit s (hit t h) = hit t (hit s h)" [pointwise, crunch [hit_def]]
+
+hit_laws = [hit_twice, hit_swap]
+
+-- One strike, if light is at a stone: it goes where the wires w lead from the side by which
+-- the stone turns it out; and then on by k.
+strike_defs =
+  spot_shape
+  hit_def
+  turn_defs
+  pair_shape
+  recursive "strike" "Spot → ((Spot → (Stone → Bool) → Spot × (Stone → Bool)) → ((Stone → Side → Spot) → ((Stone → Bool) → Spot × (Stone → Bool))))" [
+    "strike (Into s x) k w h = k (w s (turn (h s) x)) (hit s h)",
+    "strike (Gone e) k w h = (Gone e, h)"]
+
+-- where light is after n strikes, and what the stones hold then
+fly_defs =
+  strike_defs
+  recursive "fly" "Num → (Stone → Side → Spot) → Spot → (Stone → Bool) → Spot × (Stone → Bool)" [
+    "fly 0 w p h = (p, h)",
+    "fly (Suc n) w p h = strike p (fly n w) w h"]
+
+flight_laws = concat [fly_defs, strike_defs, law_defs]
+
+fly_gone = theorem "fly_gone" "fly n w (Gone e) h = (Gone e, h)" [induction "n", rewrite flight_laws, using flight_laws]
+
+-- flying m + n strikes is flying m and then n
+fly_on = theorem "fly_on" "∀p h. fly (m + n) w p h = fly n w (fst (fly m w p h)) (snd (fly m w p h))" [
+  induction "m",
+  rewrite (concat [add_defs, fly_defs, fst_defs, snd_defs]),
+  intro, intro, induction "p",
+  using (concat [add_defs, flight_laws, fst_defs, snd_defs]),
+  using (fly_gone :: concat [add_defs, flight_laws, fst_defs, snd_defs])]
+
+-- light at p, with the stones holding g, comes to q and leaves them holding h
+leads_def =
+  fly_defs
+  exists_def
+  equation_of (name_for "leads" (term_of "λw p g q h. ∃n. fly n w p g = (q, h)")) 5
+
+leads_nowhere = theorem "leads_nowhere" "leads w p h p h" [rewrite [leads_def], witness "0", rewrite fly_defs]
+
+-- one way after another
+leads_on = theorem "leads_on" "leads w p g q h ⇒ leads w q h r k ⇒ leads w p g r k" [
+  rewrite [leads_def], unpack, witness "n + n'", using (fly_on :: fst_defs ++ snd_defs)]
+
+-- Light sent back. Let b say of every place where light comes from that arrives there: so it
+-- undoes the wires w. If light leads from p to q, and the stones held g before and hold h
+-- after, then on the same roads run the other way it leads from q to p, and where they held h
+-- the stones hold g again. For any number of stones, and by the same law.
+light_goes_back = theorem "light_goes_back" "(∀s y. b (w s y) = Into s y) ⇒ leads w p g q h ⇒ leads (λs x. b (Into s x)) (b q) h (b p) g" [
+  have "∀n p g. fly n w p g = (q, h) ⇒ (∀s y. b (w s y) = Into s y) ⇒ leads (λs x. b (Into s x)) (b q) h (b p) g" [
+    intro, induction "n",
+    rewrite (fly_defs ++ pair_free), unpack, using [leads_nowhere],
+    intro, intro, induction "p",
+    rewrite flight_laws, unpack, further [], given_each [],
+    have "leads (λs x. b (Into s x)) (Into s (turn (g s) s')) (hit s g) (b (Into s s')) g" [
+      rewrite [leads_def], witness "1", rewrite (hit_def :: flight_laws ++ hit_laws), rewrite [law_runs_back]],
+    forward [] leads_on, using [],
+    rewrite (flight_laws ++ pair_free), unpack, using [leads_nowhere]],
+  unpack, have "∃n. fly n w p g = (q, h)" [given_by [leads_def], using []], opened, further [], using []]
+
+-- Under another law that need not be so (see Worlds). But suppose that a stone which was struck and
+-- is then turned over sends light back to where it came from: turn s (turn s x) = x. Then it is
+-- enough to turn all stones over before light is sent back, and once more in the end. This holds
+-- in every world; only, in this one no stone is like that.
+hit_over = theorem "hit_over" "hit s (λt. ¬hit s h t) = (λt. ¬h t)" [pointwise, crunch [hit_def]]
+
+light_goes_back_turned = theorem "light_goes_back_turned" "(∀s x. turn s (turn s x) = x) ⇒ (∀s y. b (w s y) = Into s y) ⇒ leads w p g q h ⇒ leads (λs x. b (Into s x)) (b q) (λs. ¬h s) (b p) (λs. ¬g s)" [
+  have "∀n p g. fly n w p g = (q, h) ⇒ (∀s x. turn s (turn s x) = x) ⇒ (∀s y. b (w s y) = Into s y) ⇒ leads (λs x. b (Into s x)) (b q) (λs. ¬h s) (b p) (λs. ¬g s)" [
+    intro, induction "n",
+    rewrite (fly_defs ++ pair_free), unpack, using [leads_nowhere],
+    intro, intro, induction "p",
+    rewrite (fly_defs ++ strike_defs), unpack, further [], given_each [],
+    have "leads (λs x. b (Into s x)) (Into s (turn (g s) s')) (λt. ¬hit s g t) (b (Into s s')) (λt. ¬g t)" [
+      rewrite [leads_def], witness "1", have "hit s g s ⇔ ¬g s" [rewrite [hit_def]], using (hit_over :: fly_defs ++ strike_defs)],
+    forward [] leads_on, using [],
+    rewrite (fly_defs ++ strike_defs ++ pair_free), unpack, using [leads_nowhere]],
+  unpack, have "∃n. fly n w p g = (q, h)" [given_by [leads_def], using []], opened, further [], using []]
+
+-- ---------------------------------------------------------------- elements, wherever they stand
+
+-- That some stones are wired like an element, as a statement about the wires w: `is_ask w s
+-- t a b v` says that s and t are its two stones and that its ways out lead to a, b and v.
+-- Read from the text of the element, in the order of the ways out given.
+wired_like : String -> String -> String -> Thm
+wired_like name element outs =
+  spot_shape
+  and_defs
+  let parts = filter (\p -> str_len p > 3 && str_at p 2 == '>') (split_at_spaces element)
+  let stones = if exists (\p -> str_at p 0 == '1') parts then ["s", "t"] else ["s"]
+  let stone c = if c == '0' then "s" else "t"
+  let wire p = str_concat ["w ", stone (str_at p 0), " ", chr (str_at p 1), " = ", if str_len p == 4 then chr (str_at p 3) else str_concat ["Into ", stone (str_at p 3), " ", chr (str_at p 4)]]
+  let names = map (\i -> chr (str_at outs i)) (range 0 (str_len outs - 1))
+  let args = ["(w : Stone → Side → Spot)"] ++ stones ++ names
+  equation_of (name_for name (term_of (str_concat ["λ", join " " args, ". ", join " ∧ " (map wire parts)]))) (length args)
+
+is_turn_def = wired_like "is_turn" element_turn "v"
+
+is_ask_def = wired_like "is_ask" element_ask "abv"
+
+is_meet_def = wired_like "is_meet" element_meet "ov"
+
+is_cell_def = wired_like "is_cell" element_cell "ab"
+
+is_pair_def = wired_like "is_pair" element_two_faced "abcd"
+
+is_gate_def = wired_like "is_gate" element_gate "qbd"
+
+-- follow light for so many strikes through stones of which all is known
+walked : String -> Tactic
+walked n = closing (and_then (and_then (rewrite [leads_def]) (witness n)) (using (hit_def :: flight_laws ++ hit_laws)))
+
+-- the same, for as many strikes as it takes
+walk_through : Tactic
+walk_through g = match find_map (\n -> attempt (walked (str_int n)) g) (range 1 9) with
+  | Some r -> r
+  | None -> walked "9" g
+
+turn_turns = theorem "turn_turns" "is_turn w s v ⇒ leads w (Into s W) h v (hit s h)" [
+  rewrite [is_turn_def], unpack, split_on "h s", walk_through, walk_through]
+
+ask_tells = theorem "ask_tells" "is_ask w s t a b v ⇒ s ≠ t ⇒ (h s ⇔ c) ⇒ (h t ⇔ c) ⇒ leads w (Into s W) h (if c then b else a) h" [
+  rewrite [is_ask_def], unpack, split_on "c", walk_through, walk_through]
+
+ask_turns = theorem "ask_turns" "is_ask w s t a b v ⇒ s ≠ t ⇒ (h s ⇔ c) ⇒ (h t ⇔ c) ⇒ leads w (Into s E) h v (hit t (hit s h))" [
+  rewrite [is_ask_def], unpack, split_on "c", walk_through, walk_through]
+
+meet_joins = theorem "meet_joins" "is_meet w s t o v ⇒ s ≠ t ⇒ (h s ⇔ c) ⇒ (h t ⇔ c) ⇒ leads w (Into s (if c then E else W)) h o h" [
+  rewrite [is_meet_def], unpack, split_on "c", walk_through, walk_through]
+
+meet_turns = theorem "meet_turns" "is_meet w s t o v ⇒ s ≠ t ⇒ (h s ⇔ c) ⇒ (h t ⇔ c) ⇒ leads w (Into s S) h v (hit t (hit s h))" [
+  rewrite [is_meet_def], unpack, split_on "c", walk_through, walk_through]
+
+-- a cell gives the light what it held and keeps what the light brought
+cell_swaps = theorem "cell_swaps" "is_cell w s a b ⇒ leads w (Into s (if c then S else W)) h (if h s then b else a) (if c ⇔ h s then h else hit s h)" [
+  rewrite [is_cell_def], unpack, split_on "c", split_on "h s", walk_through, walk_through, split_on "h s", walk_through, walk_through]
+
+-- the same with two stones that hold the same, where light of another train can pass too
+pair_swaps = theorem "pair_swaps" "is_pair w s t a b c d ⇒ s ≠ t ⇒ (h t ⇔ h s) ⇒ leads w (if v then Into t N else Into s W) h (if h s then b else a) (if v ⇔ h s then h else hit t (hit s h))" [
+  rewrite [is_pair_def], unpack, split_on "v", split_on "h s", walk_through, walk_through, split_on "h s", walk_through, walk_through]
+
+pair_swaps_sky = theorem "pair_swaps_sky" "is_pair w s t a b c d ⇒ s ≠ t ⇒ (h t ⇔ h s) ⇒ leads w (if v then Into s E else Into t S) h (if h s then d else c) (if v ⇔ h s then h else hit t (hit s h))" [
+  rewrite [is_pair_def], unpack, split_on "v", split_on "h s", walk_through, walk_through, split_on "h s", walk_through, walk_through]
+
+-- A gate lets light in from either side, and one of its two stones remembers from which:
+-- the first or the second. Coming back, light is let out where it came from, and the gate
+-- is quiet again.
+gate_one_in = theorem "gate_one_in" "is_gate w s t q b d ⇒ s ≠ t ⇒ ¬h s ⇒ ¬h t ⇒ leads w (Into s W) h q (hit s h)" [
+  rewrite [is_gate_def], unpack, walk_through]
+
+gate_one_out = theorem "gate_one_out" "is_gate w s t q b d ⇒ s ≠ t ⇒ h s ⇒ ¬h t ⇒ leads w (Into t W) h b (hit s h)" [
+  rewrite [is_gate_def], unpack, walk_through]
+
+gate_other_in = theorem "gate_other_in" "is_gate w s t q b d ⇒ s ≠ t ⇒ ¬h s ⇒ ¬h t ⇒ leads w (Into s S) h q (hit t h)" [
+  rewrite [is_gate_def], unpack, walk_through]
+
+gate_other_out = theorem "gate_other_out" "is_gate w s t q b d ⇒ s ≠ t ⇒ ¬h s ⇒ h t ⇒ leads w (Into t W) h d (hit t h)" [
+  rewrite [is_gate_def], unpack, walk_through]
+
+-- ---------------------------------------------------------------- what the stones keep
+--
+-- From here on nobody speaks of single stones any more, but of what each name holds. Stone
+-- number i of a name belongs to the circuit if i is less than its size (and the quiet ones
+-- have one stone each). `keeps z n h`: the stones, as h says, hold what n says.
+
+there_defs =
+  name_shape
+  less_def
+  recursive "there" "Name → Num → (Bit → Num) → Bool" [
+    "there (Kept b) i z = (i < z b)",
+    "there (Quiet l g) i z = (i = 0)"]
+
+keeps_def =
+  imp_defs
+  there_defs
+  stone_shape
+  all_def
+  equation_of (name_for "keeps" (term_of "λ(z : Bit → Num) (n : Name → Bool) h. ∀a i. there a i z ⇒ (h (St a i) ⇔ n a)")) 3
+
+-- light comes from p to q, and where the names held n they hold m afterwards
+turns_def =
+  imp_defs
+  and_defs
+  keeps_def
+  leads_def
+  equation_of (name_for "turns" (term_of "λw z p n q m. ∀h. keeps z n h ⇒ (∃k. keeps z m k ∧ leads w p h q k)")) 6
+
+turns_nowhere = theorem "turns_nowhere" "turns w z p n p n" [rewrite [turns_def], unpack, witness "h", using [leads_nowhere]]
+
+turns_on = theorem "turns_on" "turns w z p n q m ⇒ turns w z q m r l ⇒ turns w z p n r l" [
+  rewrite [turns_def], unpack, further [], opened, further [], opened, forward [] leads_on, find_one, using []]
+
+-- What is wanted is that light comes from somewhere to somewhere; given are stretches of the
+-- way. Follow them one after another.
+light_goes : Tactic
+light_goes (Goal given t as g) =
+  let ends t = match in_words t with
+    | ("turns", [_, _, p, n, q, m]) -> Some (p, n, q, m)
+    | _ -> None
+  let ways = filter_map (\th -> match ends (said th) with
+    | Some e -> Some (e, th)
+    | None -> None) given
+  let join = open_law turns_on
+  -- a theorem that light comes from where `so_far` ends to the goal, joined to it
+  let go so_far p n q m k =
+    if k == 0 then None
+    else find_map (\((a, b, c, d), th) ->
+      if not (same_term a p && same_term b n) then None
+      else
+        let all = match so_far with
+          | None -> th
+          | Some f -> (match term_match [] (fst (parts_of (said turns_on))) (said f) with
+            | Some s -> (match term_match [] (fst (parts_of (snd (parts_of (said turns_on))))) (said th) with
+              | Some s2 -> with_premises (use_at (fst s, snd s ++ filter (\(v, _) -> not (exists (\(w, _) -> same_term v w) (snd s))) (snd s2)) join) [f, th]
+              | None -> f)
+            | None -> f)
+        if same_term c q && same_term d m then Some all else go (Some all) c d q m (k - 1)) ways
+  match ends t with
+    | None -> fail ("light_goes: this is not about light:  " ^ show_term t)
+    | Some (p, n, q, m) -> (match go None p n q m 12 with
+      | Some th -> ([], \ths -> th)
+      | None -> fail ("light_goes: the way is not known in  " ^ show_goal g))
+
+-- tidy all that is given, and then follow the light
+by_ways : List Thm -> Tactic
+by_ways ls = and_then (given_each ls) (and_then (using ls) light_goes)
+
+-- what the names hold when one of them has got another value
+put_def =
+  name_shape
+  if_defs
+  equation_of (name_for "put" (term_of "λ(a : Name) (v : Bool) n b. if b = a then v else n b")) 4
+
+put_same = theorem "put_same" "put a (n a) n = n" [pointwise, crunch [put_def]]
+
+put_again = theorem "put_again" "put a v (put a u n) = put a v n" [pointwise, crunch [put_def]]
+
+put_laws = [put_def, put_same, put_again]
+
+-- names with one stone, and with two
+single_def =
+  name_shape
+  bit_shape
+  num_shape
+  all_def
+  there_defs
+  equation_of (name_for "single" (term_of "λ(a : Name) (z : Bit → Num). ∀i. there a i z ⇔ i = 0")) 2
+
+double_def =
+  name_shape
+  bit_shape
+  num_shape
+  all_def
+  there_defs
+  or_defs
+  equation_of (name_for "double" (term_of "λ(a : Name) (z : Bit → Num). ∀i. there a i z ⇔ i = 0 ∨ i = 1")) 2
+
+quiet_single = theorem "quiet_single" "single (Quiet l g) z" [rewrite (single_def :: there_defs)]
+
+-- what is known of stones and names, for rewriting
+name_laws : List Thm
+name_laws = concat [free_laws, less_laws, [zero_less, suc_less_suc, not_suc_self, not_less_self, not_suc_less, put_def, hit_def]]
+
+-- A place that asks a bit, and one where two ways meet: nothing has changed afterwards.
+ask_turns_by = theorem "ask_turns_by" "is_ask w (St a i) (St a (Suc i)) x y v ⇒ there a i z ⇒ there a (Suc i) z ⇒ turns w z (Into (St a i) W) n (if n a then y else x) n" [
+  rewrite [turns_def], unpack, given_by [keeps_def], by_law [("h", "h"), ("c", "n a")] name_laws ask_tells, witness "h", rewrite [keeps_def], using []]
+
+-- what a law about light gives for names: the stones end as `after` says
+light_gives : Thm -> List (String, String) -> String -> List Tactic
+light_gives law values after = [rewrite [turns_def], unpack, given_by [keeps_def, single_def, double_def], by_law values name_laws law, given_each name_laws, witness after, rewrite [keeps_def], closing (and_then (perhaps split_goal) (and_then (perhaps unpack) (crunch name_laws)))]
+
+meet_turns_by = theorem "meet_turns_by" "is_meet w (St a i) (St a (Suc i)) o v ⇒ there a i z ⇒ there a (Suc i) z ⇒ turns w z (Into (St a i) (if n a then E else W)) n o n" (light_gives meet_joins [("h", "h"), ("c", "n a")] "h")
+
+cell_turns_by = theorem "cell_turns_by" "is_cell w (St a 0) x y ⇒ single a z ⇒ turns w z (Into (St a 0) (if v then S else W)) n (if n a then y else x) (put a v n)" (light_gives cell_swaps [("h", "h"), ("c", "v")] "if v ⇔ n a then h else hit (St a 0) h")
+
+pair_turns_by = theorem "pair_turns_by" "is_pair w (St a 0) (St a 1) x y c d ⇒ double a z ⇒ turns w z (if v then Into (St a 1) N else Into (St a 0) W) n (if n a then y else x) (put a v n)" (light_gives pair_swaps [("h", "h"), ("v", "v")] "if v ⇔ n a then h else hit (St a 1) (hit (St a 0) h)")
+
+gate_one_in_by = theorem "gate_one_in_by" "is_gate w (St a 0) (St b 0) q x y ⇒ single a z ⇒ single b z ⇒ a ≠ b ⇒ ¬n a ⇒ ¬n b ⇒ turns w z (Into (St a 0) W) n q (put a T n)" (light_gives gate_one_in [("h", "h")] "hit (St a 0) h")
+
+gate_one_out_by = theorem "gate_one_out_by" "is_gate w (St a 0) (St b 0) q x y ⇒ single a z ⇒ single b z ⇒ a ≠ b ⇒ n a ⇒ ¬n b ⇒ turns w z (Into (St b 0) W) n x (put a F n)" (light_gives gate_one_out [("h", "h")] "hit (St a 0) h")
+
+gate_other_in_by = theorem "gate_other_in_by" "is_gate w (St a 0) (St b 0) q x y ⇒ single a z ⇒ single b z ⇒ a ≠ b ⇒ ¬n a ⇒ ¬n b ⇒ turns w z (Into (St a 0) S) n q (put b T n)" (light_gives gate_other_in [("h", "h")] "hit (St b 0) h")
+
+gate_other_out_by = theorem "gate_other_out_by" "is_gate w (St a 0) (St b 0) q x y ⇒ single a z ⇒ single b z ⇒ a ≠ b ⇒ ¬n a ⇒ n b ⇒ turns w z (Into (St b 0) W) n y (put b F n)" (light_gives gate_other_out [("h", "h")] "hit (St b 0) h")
+
+-- ---------------------------------------------------------------- the chain that flips a bit
+
+-- A bit is kept in many copies, and light flips them one after another; in between they do
+-- not agree. `half z n a j h`: the copies of a before number j have been flipped.
+half_def =
+  imp_defs
+  if_defs
+  not_defs
+  keeps_def
+  and_defs
+  equation_of (name_for "half" (term_of "λ(z : Bit → Num) (n : Name → Bool) a j h. ∀b i. there b i z ⇒ (h (St b i) ⇔ (if b = a ∧ i < j then ¬n b else n b))")) 5
+
+-- light coming to p when the first j are flipped comes to q with all of them flipped
+chained_def =
+  imp_defs
+  exists_def
+  not_defs
+  leads_def
+  half_def
+  put_def
+  equation_of (name_for "chained" (term_of "λw z a j p q. ∀n h. half z n a j h ⇒ (∃k. keeps z (put a (¬n a) n) k ∧ leads w p h q k)")) 6
+
+chain_end = theorem "chain_end" "(∀i. there a i z ⇒ i < j) ⇒ chained w z a j q q" [
+  rewrite [chained_def], unpack, witness "h", split_goal, rewrite [keeps_def], unpack, given_by [half_def], further [], crunch name_laws, rewrite [leads_nowhere]]
+
+chain_ask = theorem "chain_ask" "is_ask w (St a j) (St a (Suc j)) x y v ⇒ there a j z ⇒ there a (Suc j) z ⇒ chained w z a (Suc (Suc j)) v q ⇒ chained w z a j (Into (St a j) E) q" [
+  rewrite [chained_def], unpack, given_by [half_def], by_law [("h", "h"), ("c", "n a")] name_laws ask_turns,
+  have "half z n a (Suc (Suc j)) (hit (St a (Suc j)) (hit (St a j) h))" [rewrite [half_def], unpack, crunch name_laws],
+  given_by [half_def], further [], opened, forward [] leads_on, witness "k", using []]
+
+chain_meet = theorem "chain_meet" "is_meet w (St a j) (St a (Suc j)) o v ⇒ there a j z ⇒ there a (Suc j) z ⇒ chained w z a (Suc (Suc j)) v q ⇒ chained w z a j (Into (St a j) S) q" [
+  rewrite [chained_def], unpack, given_by [half_def], by_law [("h", "h"), ("c", "n a")] name_laws meet_turns,
+  have "half z n a (Suc (Suc j)) (hit (St a (Suc j)) (hit (St a j) h))" [rewrite [half_def], unpack, crunch name_laws],
+  given_by [half_def], further [], opened, forward [] leads_on, witness "k", using []]
+
+chain_turn = theorem "chain_turn" "is_turn w (St a j) v ⇒ there a j z ⇒ chained w z a (Suc j) v q ⇒ chained w z a j (Into (St a j) W) q" [
+  rewrite [chained_def], unpack, given_by [half_def], by_law [("h", "h")] name_laws turn_turns,
+  have "half z n a (Suc j) (hit (St a j) h)" [rewrite [half_def], unpack, crunch name_laws],
+  given_by [half_def], further [], opened, forward [] leads_on, witness "k", using []]
+
+chain_flips = theorem "chain_flips" "chained w z a 0 p q ⇒ turns w z p n q (put a (¬n a) n)" [
+  rewrite [chained_def, turns_def], unpack,
+  have "half z n a 0 h" [rewrite [half_def], unpack, given_by [keeps_def], using less_laws],
+  further [], opened, witness "k", using []]
+
+-- ---------------------------------------------------------------- what light does to bits
+
+-- the names, if the bits are as v says and the quiet ones as r says
+held_defs =
+  name_shape
+  recursive "held" "Name → (Bit → Bool) → (Num → Num → Bool) → Bool" ["held (Kept b) v r = v b", "held (Quiet l g) v r = r l g"]
+
+state_def =
+  held_defs
+  equation_of (name_for "state" (term_of "λv r a. held a v r")) 3
+
+state_laws = state_def :: held_defs
+
+-- everything below a level is quiet
+calm_def =
+  imp_defs
+  not_defs
+  less_def
+  all_def
+  equation_of (name_for "calm" (term_of "λl (r : Num → Num → Bool). ∀m g. m < l ⇒ ¬r m g")) 2
+
+-- From p to q light does f to the bits, whatever they are, if all is quiet below level l;
+-- and whatever is not quiet above stays as it is.
+does_def =
+  imp_defs
+  turns_def
+  state_def
+  calm_def
+  equation_of (name_for "does" (term_of "λw z l p q f. ∀v r. calm l r ⇒ turns w z p (state v r) q (state (f v) r)")) 6
+
+does_nothing = theorem "does_nothing" "does w z l p p (λv. v)" [rewrite [does_def, turns_nowhere]]
+
+does_on = theorem "does_on" "does w z l p q f ⇒ does w z l q r g ⇒ does w z l p r (λv. g (f v))" [
+  rewrite [does_def], unpack, spec_only 0 ["v"], spec_only 1 ["f v"], further [], forward [] turns_on, using []]
+
+does_higher = theorem "does_higher" "does w z l p q f ⇒ (∀i. i < l ⇒ i < m) ⇒ does w z m p q f" [
+  rewrite [does_def], unpack, have "calm l r" [rewrite [calm_def], unpack, given_by [calm_def], further [], further [], impossible []], further [], using []]
+
+flip_def =
+  not_defs
+  bit_shape
+  if_defs
+  equation_of (name_for "flip" (term_of "λ(b : Bit) v c. if c = b then ¬v c else v c")) 3
+
+flip_state = theorem "flip_state" "put (Kept b) (¬v b) (state v r) = state (flip b v) r" [
+  pointwise, induction "x", crunch (flip_def :: state_laws ++ name_laws), crunch (flip_def :: state_laws ++ name_laws)]
+
+flip_does = theorem "flip_does" "chained w z (Kept b) 0 p q ⇒ does w z l p q (flip b)" [
+  rewrite [does_def], unpack, by_law [("n", "state v r")] [] chain_flips, given_each (flip_state :: state_laws), using []]
+
+-- r with another value at one place
+set_quiet_def =
+  num_shape
+  if_defs
+  and_defs
+  equation_of (name_for "set_quiet" (term_of "λ(l : Num) (g : Num) (x : Bool) r m h. if m = l ∧ h = g then x else r m h")) 6
+
+state_quiet = theorem "state_quiet" "put (Quiet l g) x (state v r) = state v (set_quiet l g x r)" [
+  pointwise, induction "x'", crunch (set_quiet_def :: state_laws ++ name_laws), crunch (set_quiet_def :: state_laws ++ name_laws)]
+
+set_quiet_back = theorem "set_quiet_back" "¬r l g ⇒ set_quiet l g F (set_quiet l g T r) = r" [unpack, pointwise, pointwise, crunch [set_quiet_def]]
+
+set_quiet_same = theorem "set_quiet_same" "¬r l g ⇒ set_quiet l g F r = r" [unpack, pointwise, pointwise, crunch [set_quiet_def]]
+
+calm_still = theorem "calm_still" "calm (Suc l) r ⇒ calm l (set_quiet l g x r)" [
+  unpack, given_by (calm_def :: less_laws), rewrite [calm_def], unpack, given_by [set_quiet_def], crunch name_laws]
+
+-- A bit is asked at copy i: light goes on to y if it holds, and to x if not. And two ways
+-- meet at copy j and go on to o: light must come by the one that the bit says.
+asks_def =
+  is_ask_def
+  there_defs
+  exists_def
+  equation_of (name_for "asks" (term_of "λw z b i x y. ∃u. is_ask w (St (Kept b) i) (St (Kept b) (Suc i)) x y u ∧ there (Kept b) i z ∧ there (Kept b) (Suc i) z")) 6
+
+meets_def =
+  is_meet_def
+  there_defs
+  exists_def
+  equation_of (name_for "meets" (term_of "λw z b i o. ∃u. is_meet w (St (Kept b) i) (St (Kept b) (Suc i)) o u ∧ there (Kept b) i z ∧ there (Kept b) (Suc i) z")) 5
+
+bit_asked = theorem "bit_asked" "asks w z b i x y ⇒ turns w z (Into (St (Kept b) i) W) (state v r) (if v b then y else x) (state v r)" [
+  rewrite [asks_def], unpack, by_law [("n", "state v r")] [] ask_turns_by, given_each state_laws, using []]
+
+ways_meet = theorem "ways_meet" "meets w z b i o ⇒ turns w z (Into (St (Kept b) i) (if v b then E else W)) (state v r) o (state v r)" [
+  rewrite [meets_def], unpack, by_law [("n", "state v r")] [] meet_turns_by, given_each state_laws, using []]
+
+-- What light does to bits is put together from a few words: nothing at all, flipping a bit,
+-- one thing after another (∘, the last comes first), one thing or another as a bit says, and
+-- something so many times (iter).
+still_def =
+  bit_shape
+  equation_of (name_for "still" (term_of "λ(v : Bit → Bool). v")) 1
+
+either_def =
+  if_defs
+  equation_of (name_for "either" (term_of "λ(b : Bit) (f : (Bit → Bool) → (Bit → Bool)) g v. if v b then f v else g v")) 4
+
+still_does = theorem "still_does" "does w z l p p still" [rewrite [does_def, still_def, turns_nowhere]]
+
+then_does = theorem "then_does" "does w z l p q f ⇒ does w z l q r g ⇒ does w z l p r (g ∘ f)" [
+  rewrite [does_def, compose_def], unpack, spec_only 0 ["v"], spec_only 1 ["f v"], further [], light_goes]
+
+-- A question: if b holds, g is done, otherwise f, and the ways meet again. (Neither may
+-- change b, or light would come to the meeting place by the wrong way.)
+leaves_def =
+  bit_shape
+  all_def
+  equation_of (name_for "leaves" (term_of "λf (b : Bit). ∀(v : Bit → Bool). f v b ⇔ v b")) 2
+
+if_does = theorem "if_does" "asks w z b i x y ⇒ meets w z b j o ⇒ does w z l x (Into (St (Kept b) j) W) g ⇒ does w z l y (Into (St (Kept b) j) E) f ⇒ leaves g b ⇒ leaves f b ⇒ does w z l (Into (St (Kept b) i) W) o (either b f g)" [
+  rewrite [does_def, either_def, leaves_def], unpack, spec_only 2 ["v"], spec_only 3 ["v"],
+  by_law [("v", "v"), ("r", "r")] [] bit_asked, further [],
+  split_on "v b",
+  by_law [("v", "f v"), ("r", "r")] [] ways_meet, given_each [], using [], light_goes,
+  by_law [("v", "g v"), ("r", "r")] [] ways_meet, given_each [], using [], light_goes]
+
+-- A call: two callers share a part, which does f. While light is in the part, the gate is
+-- not quiet; so the part must not need that, and its level is lower.
+call_one = theorem "call_one" "is_gate w (St (Quiet l i) 0) (St (Quiet l j) 0) q x y ⇒ i ≠ j ⇒ does w z l q (Into (St (Quiet l j) 0) W) f ⇒ does w z (Suc l) (Into (St (Quiet l i) 0) W) x f" [
+  rewrite [does_def], unpack,
+  have "¬r l i" [given_by (calm_def :: less_laws), using []],
+  have "¬r l j" [given_by (calm_def :: less_laws), using []],
+  by_law [("n", "state v r"), ("z", "z")] (quiet_single :: state_laws ++ name_laws) gate_one_in_by,
+  given_each [state_quiet],
+  by_law [("x", "T"), ("g", "i")] [] calm_still, spec_only 2 ["v"], further [],
+  by_law [("n", "state (f v) (set_quiet l i T r)"), ("z", "z")] (quiet_single :: set_quiet_def :: state_laws ++ name_laws) gate_one_out_by,
+  given_each [state_quiet, set_quiet_back],
+  forward [] turns_on, forward [] turns_on, using []]
+
+call_other = theorem "call_other" "is_gate w (St (Quiet l i) 0) (St (Quiet l j) 0) q x y ⇒ i ≠ j ⇒ does w z l q (Into (St (Quiet l j) 0) W) f ⇒ does w z (Suc l) (Into (St (Quiet l i) 0) S) y f" [
+  rewrite [does_def], unpack,
+  have "¬r l i" [given_by (calm_def :: less_laws), using []],
+  have "¬r l j" [given_by (calm_def :: less_laws), using []],
+  by_law [("n", "state v r"), ("z", "z")] (quiet_single :: state_laws ++ name_laws) gate_other_in_by,
+  given_each [state_quiet],
+  by_law [("x", "T"), ("g", "j")] [] calm_still, spec_only 2 ["v"], further [],
+  by_law [("n", "state (f v) (set_quiet l j T r)"), ("z", "z")] (quiet_single :: set_quiet_def :: state_laws ++ name_laws) gate_other_out_by,
+  given_each [state_quiet, set_quiet_back],
+  forward [] turns_on, forward [] turns_on, using []]
+
+-- ---------------------------------------------------------------- going round
+--
+-- A necklace: k cells in a row, with light coming to the first by p0 if it carries nothing
+-- and by p1 if it carries the mark; out of the last it comes by a or b. All are quiet when
+-- nobody goes round.
+
+strand_defs =
+  is_cell_def
+  exists_def
+  recursive "strand" "Num → ((Stone → Side → Spot) → (Num → (Num → (Spot → (Spot → (Spot → (Spot → Bool)))))))" [
+    "strand 0 w l i p0 p1 a b = (p0 = a ∧ p1 = b)",
+    "strand (Suc k) w l i p0 p1 a b = (p0 = Into (St (Quiet l i) 0) W ∧ p1 = Into (St (Quiet l i) 0) S ∧ (∃q0 q1. is_cell w (St (Quiet l i) 0) q0 q1 ∧ strand k w l (Suc i) q0 q1 a b))"]
+
+-- doing something so many times
+iter_defs =
+  num_shape
+  recursive "iter" "Num → (a → a) → a → a" ["iter 0 f x = x", "iter (Suc n) f x = iter n f (f x)"]
+
+neither = tautology "¬(p ∨ q) ⇔ ¬p ∧ ¬q"
+
+-- light that carries nothing passes quiet cells and changes nothing
+strand_quiet = theorem "strand_quiet" "∀i p0 p1. strand k w l i p0 p1 a b ⇒ (∀g. ¬g < i ⇒ ¬r l g) ⇒ turns w z p0 (state v r) a (state v r)" [
+  induction "k",
+  rewrite strand_defs, unpack, using [turns_nowhere],
+  rewrite strand_defs, unpack,
+  by_law [("n", "state v r"), ("v", "F"), ("z", "z")] (quiet_single :: not_less_self :: state_laws) cell_turns_by,
+  have "∀g. ¬g < Suc i ⇒ ¬r l g" [unpack, given_each (neither :: less_laws), opened, further [], impossible []],
+  further [], given_each ([state_quiet, set_quiet_same, not_less_self] ++ state_laws), forward [] turns_on, using []]
+
+-- The mark goes round. Each time light comes out at a without it, something is done and light
+-- comes back to s, from where it passes the cells that the mark has left behind.
+strand_goes = theorem "strand_goes" "does w z l a s f ⇒ (∀i p0 p1 v r. strand k w l i p0 p1 a b ⇒ (∀v r. (∀g. g < i ⇒ ¬r l g) ⇒ turns w z s (state v r) p0 (state v r)) ⇒ calm (Suc l) r ⇒ turns w z p1 (state v r) b (state (iter k f v) r))" [
+  intro, induction "k",
+  rewrite (strand_defs ++ iter_defs), unpack, using [turns_nowhere],
+  rewrite (strand_defs ++ iter_defs), unpack, given_by [does_def],
+  have "∀g. ¬r l g" [given_by (calm_def :: less_laws), using []],
+  have "∀g. ¬g < Suc i ⇒ ¬set_quiet l i T r l g" [rewrite [set_quiet_def], unpack, crunch name_laws],
+  have "∀g. g < i ⇒ ¬set_quiet l i T r l g" [rewrite [set_quiet_def], unpack, crunch name_laws],
+  have "calm l (set_quiet l i T r)" [by_law [("x", "T"), ("g", "i")] [] calm_still, using []],
+  -- in with the mark, and round
+  by_law [("n", "state v r"), ("v", "T"), ("z", "z")] (quiet_single :: state_laws) cell_turns_by,
+  by_law [("r", "set_quiet l i T r"), ("v", "v"), ("z", "z")] [] strand_quiet,
+  spec_given 0 ["v", "set_quiet l i T r"], further [],
+  spec_given 2 ["f v", "set_quiet l i T r"], further [],
+  -- out with it
+  by_law [("n", "state (f v) (set_quiet l i T r)"), ("v", "F"), ("z", "z")] (quiet_single :: state_laws) cell_turns_by,
+  have "∀v r. (∀g. g < Suc i ⇒ ¬r l g) ⇒ turns w z s (state v r) q0 (state v r)" [
+    unpack,
+    have "∀g. g < i ⇒ ¬r' l g" [unpack, given_each less_laws, further [], impossible []],
+    have "¬r' l i" [using less_laws],
+    spec_given 2 ["v'", "r'"], further [],
+    by_law [("n", "state v' r'"), ("v", "F"), ("z", "z")] (quiet_single :: state_laws) cell_turns_by,
+    given_each ([state_quiet, set_quiet_same] ++ state_laws), using [], light_goes],
+  spec_given 1 ["Suc i", "q0", "q1", "f v", "r"], further [],
+  given_each ([state_quiet, set_quiet_back, set_quiet_def] ++ state_laws), using [], light_goes]
+
+round_does = theorem "round_does" "strand k w l i p0 p1 a b ⇒ does w z l a p0 f ⇒ does w z (Suc l) p1 b (iter k f)" [
+  unpack, rewrite [does_def], unpack, by_law [("s", "p0"), ("k", "k"), ("b", "b")] [turns_nowhere] strand_goes, using []]
+
+-- ---------------------------------------------------------------- rails
+--
+-- Light can also carry a bit, by which of two ways it goes. `passes w z l p0 p1 q0 q1 g`:
+-- light that comes by p0 or p1, as c says, goes on by q0 or q1, as the first of g c v says,
+-- and the second is what the bits are then.
+
+set_def =
+  bit_shape
+  if_defs
+  equation_of (name_for "set" (term_of "λ(b : Bit) (c : Bool) v x. if x = b then c else v x")) 4
+
+set_state = theorem "set_state" "put (Kept b) c (state v r) = state (set b c v) r" [
+  pointwise, induction "x", crunch (set_def :: state_laws ++ name_laws), crunch (set_def :: state_laws ++ name_laws)]
+
+set_again = theorem "set_again" "set b c (set b x v) = set b c v" [pointwise, crunch [set_def]]
+
+set_same = theorem "set_same" "set b (v b) v = v" [pointwise, crunch [set_def]]
+
+flip_is_set = theorem "flip_is_set" "flip b v = set b (¬v b) v" [pointwise, crunch [set_def, flip_def]]
+
+passes_def =
+  imp_defs
+  turns_def
+  state_def
+  calm_def
+  fst_defs
+  snd_defs
+  equation_of (name_for "passes" (term_of "λw z l p0 p1 q0 q1 g. ∀c v r. calm l r ⇒ turns w z (if c then p1 else p0) (state v r) (if fst (g c v) then q1 else q0) (state (snd (g c v)) r)")) 8
+
+-- a cell: the light goes on with what it held, and leaves what it brought. A copy t that
+-- stands beside it changes with it; if there is none, t is b itself.
+snap_def =
+  set_def
+  xor_defs
+  pair_shape
+  equation_of (name_for "snap" (term_of "λb t c v. (v b, set b c (set t (v t ⊕ (c ⊕ v b)) v))")) 4
+
+rail_laws = snap_def :: fst_defs ++ snd_defs
+
+cell_passes = theorem "cell_passes" "is_cell w (St (Kept b) 0) q0 q1 ⇒ single (Kept b) z ⇒ passes w z l (Into (St (Kept b) 0) W) (Into (St (Kept b) 0) S) q0 q1 (snap b b)" [
+  rewrite (passes_def :: rail_laws), unpack, by_law [("n", "state v r"), ("v", "c"), ("z", "z")] [] cell_turns_by,
+  given_each (set_state :: state_laws), rewrite [set_again], split_on "c", given_each [], using [], given_each [], using []]
+
+pair_turns_sky_by = theorem "pair_turns_sky_by" "is_pair w (St a 0) (St a 1) x y c d ⇒ double a z ⇒ turns w z (if v then Into (St a 0) E else Into (St a 1) S) n (if n a then d else c) (put a v n)" (light_gives pair_swaps_sky [("h", "h"), ("v", "v")] "if v ⇔ n a then h else hit (St a 1) (hit (St a 0) h)")
+
+pair_passes = theorem "pair_passes" "is_pair w (St (Kept b) 0) (St (Kept b) 1) q0 q1 r0 r1 ⇒ double (Kept b) z ⇒ passes w z l (Into (St (Kept b) 0) W) (Into (St (Kept b) 1) N) q0 q1 (snap b b)" [
+  rewrite (passes_def :: rail_laws), unpack, by_law [("n", "state v r"), ("v", "c"), ("z", "z")] [] pair_turns_by,
+  given_each (set_state :: state_laws), rewrite [set_again], using []]
+
+pair_passes_sky = theorem "pair_passes_sky" "is_pair w (St (Kept b) 0) (St (Kept b) 1) q0 q1 r0 r1 ⇒ double (Kept b) z ⇒ passes w z l (Into (St (Kept b) 1) S) (Into (St (Kept b) 0) E) r0 r1 (snap b b)" [
+  rewrite (passes_def :: rail_laws), unpack, by_law [("n", "state v r"), ("v", "c"), ("z", "z")] [] pair_turns_sky_by,
+  given_each (set_state :: state_laws), rewrite [set_again], using []]
+
+tap_passes = theorem "tap_passes" "passes w z l p0 p1 q0 q1 (snap b b) ⇒ does w z l p2 p1 (flip t) ⇒ does w z l q1 q2 (flip t) ⇒ t ≠ b ⇒ passes w z l p0 p2 q0 q2 (snap b t)" [
+  rewrite (passes_def :: does_def :: rail_laws), unpack,
+  spec_only 0 ["c", "if c then flip t v else v"], spec_only 1 ["v"], spec_only 2 ["set b c (if c then flip t v else v)"],
+  further [],
+  have "(if v b then flip t (set b c (if c then flip t v else v)) else set b c (if c then flip t v else v)) = set b c (set t (v t ⊕ (c ⊕ v b)) v)" [
+    pointwise, crunch [set_def, flip_def]],
+  have "(if c then flip t v else v) b ⇔ v b" [crunch [flip_def]],
+  split_on "c", split_on "v b", by_ways [set_again], by_ways [set_again], split_on "v b", by_ways [set_again], by_ways [set_again]]
+
+-- one cell after another: each takes what comes and gives what it held to the next
+thread_defs =
+  snap_def
+  list_shape
+  fst_defs
+  snd_defs
+  recursive "thread" "List (Bit × Bit) → Bool → (Bit → Bool) → Bool × (Bit → Bool)" [
+    "thread [] c v = (c, v)",
+    "thread (p :: ps) c v = thread ps (fst (snap (fst p) (snd p) c v)) (snd (snap (fst p) (snd p) c v))"]
+
+thread_ends = theorem "thread_ends" "passes w z l p0 p1 p0 p1 (thread [])" [rewrite (passes_def :: turns_nowhere :: thread_defs ++ rail_laws)]
+
+thread_on = theorem "thread_on" "passes w z l p0 p1 q0 q1 (snap b t) ⇒ passes w z l q0 q1 r0 r1 (thread ps) ⇒ passes w z l p0 p1 r0 r1 (thread ((b, t) :: ps))" [
+  rewrite (passes_def :: thread_defs ++ fst_defs ++ snd_defs), unpack,
+  spec_only 0 ["c", "v"], spec_only 1 ["fst (snap b t c v)", "snd (snap b t c v)"], further [], light_goes]
+
+-- A circle turns: its hand gives what it holds to the first cell, the last gives to the
+-- hand. In between the hand holds nothing: so light can ask it on the way out and come
+-- home by the way that the bit in hand says.
+roll_def =
+  set_def
+  fst_defs
+  snd_defs
+  equation_of (name_for "roll" (term_of "λh g v. (λr. set h (fst r) (snd r)) (g (v h) (set h F v))")) 3
+
+circle_rolls = theorem "circle_rolls" "asks w z h i p0 y ⇒ does w z l y p1 (flip h) ⇒ passes w z l p0 p1 (Into (St (Kept h) j) W) q1 g ⇒ does w z l q1 (Into (St (Kept h) j) E) (flip h) ⇒ meets w z h j o ⇒ (∀c v. snd (g c v) h ⇔ v h) ⇒ does w z l (Into (St (Kept h) i) W) o (roll h g)" [
+  rewrite [passes_def, does_def, roll_def], unpack,
+  spec_only 1 ["v"], spec_only 2 ["v h", "set h F v"], spec_only 3 ["snd (g (v h) (set h F v))"], spec_only 5 ["v h", "set h F v"],
+  by_law [("v", "v"), ("r", "r")] [] bit_asked,
+  by_law [("v", "set h (fst (g (v h) (set h F v))) (snd (g (v h) (set h F v)))"), ("r", "r")] [] ways_meet,
+  further [],
+  have "v h ⇒ flip h v = set h F v" [unpack, pointwise, crunch [set_def, flip_def]],
+  have "¬v h ⇒ set h F v = v" [unpack, pointwise, crunch [set_def]],
+  have "set h F (snd (g (v h) (set h F v))) = snd (g (v h) (set h F v))" [pointwise, crunch [set_def]],
+  have "set h T (snd (g (v h) (set h F v))) = flip h (snd (g (v h) (set h F v)))" [pointwise, crunch [set_def, flip_def]],
+  split_on "v h",
+  split_on "fst (g T (set h F v))", by_ways [set_def], by_ways [set_def],
+  split_on "fst (g F (set h F v))", by_ways [set_def], by_ways [set_def]]
+
+-- A fork on the way to one of two memories, for both rails, and the way back.
+fork_passes = theorem "fork_passes" "asks w z s i x0 y0 ⇒ asks w z s j x1 y1 ⇒ passes w z l x0 x1 (Into (St (Kept s) m) W) (Into (St (Kept s) n) W) g0 ⇒ passes w z l y0 y1 (Into (St (Kept s) m) E) (Into (St (Kept s) n) E) g1 ⇒ meets w z s m o0 ⇒ meets w z s n o1 ⇒ (∀c v. snd (g0 c v) s ⇔ v s) ⇒ (∀c v. snd (g1 c v) s ⇔ v s) ⇒ passes w z l (Into (St (Kept s) i) W) (Into (St (Kept s) j) W) o0 o1 (λc v. if v s then g1 c v else g0 c v)" [
+  rewrite [passes_def], unpack,
+  spec_only 2 ["c", "v"], spec_only 3 ["c", "v"], spec_only 6 ["c", "v"], spec_only 7 ["c", "v"],
+  by_law [("v", "v"), ("r", "r"), ("i", "i")] [] bit_asked, by_law [("v", "v"), ("r", "r"), ("i", "j")] [] bit_asked, further [],
+  split_on "v s",
+  by_law [("v", "snd (g1 c v)"), ("r", "r"), ("i", "m")] [] ways_meet, by_law [("v", "snd (g1 c v)"), ("r", "r"), ("i", "n")] [] ways_meet,
+  split_on "c", split_on "fst (g1 T v)", by_ways [], by_ways [], split_on "fst (g1 F v)", by_ways [], by_ways [],
+  by_law [("v", "snd (g0 c v)"), ("r", "r"), ("i", "m")] [] ways_meet, by_law [("v", "snd (g0 c v)"), ("r", "r"), ("i", "n")] [] ways_meet,
+  split_on "c", split_on "fst (g0 T v)", by_ways [], by_ways [], split_on "fst (g0 F v)", by_ways [], by_ways []]
+
+-- ---------------------------------------------------------------- as the reader needs them
+--
+-- The laws so far, in the form in which they meet single places of the henge (see Reading).
+
+call_first = theorem "call_first" "is_gate w (St (Quiet l i) 0) (St (Quiet l (Suc i)) 0) q x y ⇒ does w z l q (Into (St (Quiet l (Suc i)) 0) W) f ⇒ does w z (Suc l) (Into (St (Quiet l i) 0) W) x f" [
+  unpack, by_law [("j", "Suc i"), ("i", "i")] name_laws call_one, using []]
+
+call_second = theorem "call_second" "is_gate w (St (Quiet l i) 0) (St (Quiet l (Suc i)) 0) q x y ⇒ does w z l q (Into (St (Quiet l (Suc i)) 0) W) f ⇒ does w z (Suc l) (Into (St (Quiet l i) 0) S) y f" [
+  unpack, by_law [("j", "Suc i"), ("i", "i")] name_laws call_other, using []]
+
+does_above = theorem "does_above" "does w z l p q f ⇒ does w z (Suc l) p q f" [
+  unpack, have "∀i. i < l ⇒ i < Suc l" [rewrite less_laws, unpack, using []], forward [] does_higher, using []]
+
+asks_from = theorem "asks_from" "is_ask w (St (Kept b) i) (St (Kept b) (Suc i)) x y u ⇒ there (Kept b) i z ⇒ there (Kept b) (Suc i) z ⇒ asks w z b i x y" [
+  rewrite [asks_def], unpack, witness "u", using []]
+
+meets_from = theorem "meets_from" "is_meet w (St (Kept b) i) (St (Kept b) (Suc i)) o u ⇒ there (Kept b) i z ⇒ there (Kept b) (Suc i) z ⇒ meets w z b i o" [
+  rewrite [meets_def], unpack, witness "u", using []]
+
+less_down = theorem "less_down" "Suc m < n ⇒ m < n" [induction "n", rewrite less_laws, using (suc_less_suc :: less_laws), unpack, using []]
+
+there_last = theorem "there_last" "z b = Suc i ⇒ there (Kept b) i z" [unpack, using (there_defs ++ less_laws)]
+
+there_down = theorem "there_down" "there (Kept b) (Suc i) z ⇒ there (Kept b) i z" [rewrite there_defs, unpack, forward [] less_down, using []]
+
+chain_done = theorem "chain_done" "z b = j ⇒ chained w z (Kept b) j q q" [
+  unpack, by_law [("a", "Kept b"), ("z", "z"), ("j", "j")] there_defs chain_end, using []]
+
+single_from = theorem "single_from" "z b = 1 ⇒ single (Kept b) z" [rewrite (single_def :: there_defs), unpack, using less_laws]
+
+either_order = tautology "p ∨ q ⇔ q ∨ p"
+
+double_from = theorem "double_from" "z b = 2 ⇒ double (Kept b) z" [rewrite (double_def :: there_defs), unpack, using less_laws, rewrite [either_order]]
+
+-- what does not change a bit
+
+leaves_still = theorem "leaves_still" "leaves still b" [rewrite [leaves_def, still_def]]
+
+leaves_flip = theorem "leaves_flip" "c ≠ b ⇒ leaves (flip c) b" [
+  unpack, have "b ≠ c" [unpack, given_each [], impossible []], rewrite [leaves_def, flip_def], using []]
+
+leaves_then = theorem "leaves_then" "leaves f b ⇒ leaves g b ⇒ leaves (g ∘ f) b" [rewrite [leaves_def, compose_def], unpack, using []]
+
+leaves_either = theorem "leaves_either" "leaves f b ⇒ leaves g b ⇒ leaves (either c f g) b" [rewrite [leaves_def, either_def], unpack, crunch []]
+
+leaves_iter = theorem "leaves_iter" "leaves f b ⇒ leaves (iter k f) b" [
+  rewrite [leaves_def], unpack, have "∀v. iter k f v b ⇔ v b" [induction "k", rewrite iter_defs, unpack, using iter_defs], using []]
+
+leaves_roll = theorem "leaves_roll" "h ≠ b ⇒ (∀c v. snd (g c v) b ⇔ v b) ⇒ leaves (roll h g) b" [
+  unpack, have "b ≠ h" [unpack, given_each [], impossible []], rewrite [leaves_def, roll_def], using [set_def]]
+
+-- the places of a circle, from the top down to 1; beside some of them stands a copy
+tapped_defs =
+  and_defs
+  not_defs
+  circle_shape
+  less_def
+  recursive "tapped" "Circle → Num → Bool" ([
+    str_concat ["tapped rP i = (0 < i ∧ i < ", str_int memory_bits, ")"],
+    "tapped rI i = (¬(i < 15))",
+    str_concat ["tapped rA i = (i = 31 ∨ 0 < i ∧ i < ", str_int memory_bits, ")"],
+    "tapped rB i = (i = 31)"] ++ map (\c -> str_concat ["tapped ", c, " i = F"]) ["rX", "rK", "rG1", "rG2", "rG3", "rR", "rM", "rMonth"])
+
+beside_def =
+  if_defs
+  bit_shape
+  tapped_defs
+  equation_of (name_for "beside" (term_of "λc i. if tapped c i then Tap c i else Ring c i")) 2
+
+hoop_defs =
+  pair_shape
+  beside_def
+  recursive "hoop" "Num → Circle → List (Bit × Bit)" ["hoop 0 c = []", "hoop (Suc i) c = (Ring c (Suc i), beside c (Suc i)) :: hoop i c"]
+
+-- the cells of a word, from the top down to 0
+column_defs =
+  pair_shape
+  bit_shape
+  recursive "column" "Num → Circle → List Bool → List (Bit × Bit)" ["column 0 r a = []", "column (Suc i) r a = (Cell r a i, Cell r a i) :: column i r a"]
+
+hoop_on = theorem "hoop_on" "passes w z l p0 p1 q0 q1 (snap (Ring c (Suc i)) (beside c (Suc i))) ⇒ passes w z l q0 q1 r0 r1 (thread (hoop i c)) ⇒ passes w z l p0 p1 r0 r1 (thread (hoop (Suc i) c))" [
+  unpack, rewrite hoop_defs, forward [] thread_on, using []]
+
+column_on = theorem "column_on" "passes w z l p0 p1 q0 q1 (snap (Cell r a i) (Cell r a i)) ⇒ passes w z l q0 q1 r0 r1 (thread (column i r a)) ⇒ passes w z l p0 p1 r0 r1 (thread (column (Suc i) r a))" [
+  unpack, rewrite column_defs, forward [] thread_on, using []]
+
+hoop_leaves = theorem "hoop_leaves" "(∀j. b ≠ Ring c (Suc j)) ⇒ (∀j. b ≠ Tap c (Suc j)) ⇒ (∀k v. snd (thread (hoop i c) k v) b ⇔ v b)" [
+  intro, intro, induction "i", rewrite (hoop_defs ++ thread_defs ++ snd_defs), unpack,
+  using (concat [hoop_defs, thread_defs, rail_laws, [set_def, beside_def]]), crunch [set_def]]
+
+column_leaves = theorem "column_leaves" "(∀j. b ≠ Cell r a j) ⇒ (∀k v. snd (thread (column i r a) k v) b ⇔ v b)" [
+  intro, induction "i", rewrite (column_defs ++ thread_defs ++ snd_defs), unpack,
+  using (concat [column_defs, thread_defs, rail_laws, [set_def]])]
+
+-- ---------------------------------------------------------------- memories
+--
+-- A memory is a tree of forks with a word at the end of every path. `way k r v p`: where one
+-- comes from p in k steps, as the forks stand.
+
+way_defs =
+  append_defs
+  bit_shape
+  recursive "way" "Num → Circle → (Bit → Bool) → List Bool → List Bool" ["way 0 r v p = p", "way (Suc k) r v p = way k r v (p ++ [v (Fork r p)])"]
+
+-- light that comes with a bit goes through the word that the forks point to
+reads_def =
+  way_defs
+  column_defs
+  thread_defs
+  equation_of (name_for "reads" (term_of "λk r p c v. thread (column 32 r (way k r v p)) c v")) 5
+
+-- lane j turns the fork that is j steps from p, as the forks stand
+lane_defs =
+  append_defs
+  flip_def
+  recursive "lane" "Num → Circle → List Bool → (Bit → Bool) → Bit → Bool" ["lane 0 r p v = flip (Fork r p) v", "lane (Suc j) r p v = lane j r (p ++ [v (Fork r p)]) v"]
+
+reads_leaves = theorem "reads_leaves" "(∀a j. b ≠ Cell r a j) ⇒ (∀c v. snd (reads k r p c v) b ⇔ v b)" [
+  unpack, rewrite [reads_def], using [column_leaves]]
+
+-- one more fork, at p, before the two parts of a memory that lie behind it
+fork_reads = theorem "fork_reads" "p ++ [F] = p0 ⇒ p ++ [T] = p1 ⇒ asks w z (Fork r p) i x0 y0 ⇒ asks w z (Fork r p) j x1 y1 ⇒ passes w z l x0 x1 (Into (St (Kept (Fork r p)) m) W) (Into (St (Kept (Fork r p)) n) W) (reads k r p0) ⇒ passes w z l y0 y1 (Into (St (Kept (Fork r p)) m) E) (Into (St (Kept (Fork r p)) n) E) (reads k r p1) ⇒ meets w z (Fork r p) m o0 ⇒ meets w z (Fork r p) n o1 ⇒ passes w z l (Into (St (Kept (Fork r p)) i) W) (Into (St (Kept (Fork r p)) j) W) o0 o1 (reads (Suc k) r p)" [
+  unpack,
+  by_law [("s", "Fork r p"), ("i", "i"), ("j", "j"), ("m", "m"), ("n", "n"), ("g0", "reads k r p0"), ("g1", "reads k r p1")] (reads_leaves :: bit_free) fork_passes,
+  have "(λc v. if v (Fork r p) then reads k r p1 c v else reads k r p0 c v) = reads (Suc k) r p" [
+    pointwise, pointwise, split_on "x' (Fork r p)", using (reads_def :: way_defs), using (reads_def :: way_defs)],
+  given_each [], using []]
+
+length_snoc = theorem "length_snoc" "length (xs ++ [x]) = Suc (length xs)" [rewrite (length_append :: concat [length_defs, add_defs, [add_suc, add_zero]])]
+
+shorter =
+  length_defs
+  theorem "shorter" "length p < length q ⇒ p ≠ q" [unpack, given_each [not_less_self], from_nothing]
+
+less_up = theorem "less_up" "m < n ⇒ m < Suc n" [rewrite less_laws, unpack, using []]
+
+lane_leaves = theorem "lane_leaves" "∀q v. length p < length q ⇒ (lane j r q v (Fork r p) ⇔ v (Fork r p))" [
+  induction "j",
+  rewrite (flip_def :: lane_defs ++ bit_free), unpack, forward [] shorter, using [],
+  rewrite lane_defs, unpack,
+  have "length p < length (q ++ [v (Fork r q)])" [rewrite [length_snoc], forward [] less_up, using []],
+  further [], using []]
+
+lane_splits = theorem "lane_splits" "p ++ [F] = p0 ⇒ p ++ [T] = p1 ⇒ asks w z (Fork r p) i x y ⇒ meets w z (Fork r p) j o ⇒ does w z l x (Into (St (Kept (Fork r p)) j) W) (lane k r p0) ⇒ does w z l y (Into (St (Kept (Fork r p)) j) E) (lane k r p1) ⇒ does w z l (Into (St (Kept (Fork r p)) i) W) o (lane (Suc k) r p)" [
+  unpack,
+  have "length p < length (p ++ [F])" [rewrite (length_snoc :: less_laws)],
+  have "length p < length (p ++ [T])" [rewrite (length_snoc :: less_laws)],
+  have "leaves (lane k r p0) (Fork r p)" [rewrite [leaves_def], given_each [], using [lane_leaves]],
+  have "leaves (lane k r p1) (Fork r p)" [rewrite [leaves_def], given_each [], using [lane_leaves]],
+  by_law [("b", "Fork r p"), ("i", "i"), ("j", "j"), ("f", "lane k r p1"), ("g", "lane k r p0")] [] if_does,
+  have "either (Fork r p) (lane k r p1) (lane k r p0) = lane (Suc k) r p" [
+    pointwise, rewrite (either_def :: lane_defs), split_on "x' (Fork r p)", using [], using []],
+  given_each [], using []]
+
+-- the ends of rows, as they are named here
+hoop_end = theorem "hoop_end" "passes w z l p0 p1 p0 p1 (thread (hoop 0 c))" [rewrite (thread_ends :: hoop_defs)]
+
+column_end = theorem "column_end" "passes w z l p0 p1 p0 p1 (thread (column 0 r a))" [rewrite (thread_ends :: column_defs)]
+
+reads_zero = theorem "reads_zero" "thread (column 32 r p) = reads 0 r p" [pointwise, pointwise, rewrite (reads_def :: way_defs)]
+
+lane_zero = theorem "lane_zero" "flip (Fork r p) = lane 0 r p" [pointwise, pointwise, rewrite lane_defs]
+
+strand_end = theorem "strand_end" "strand 0 w l i a b a b" [rewrite strand_defs]
+
+strand_more = theorem "strand_more" "is_cell w (St (Quiet l i) 0) q0 q1 ⇒ strand k w l (Suc i) q0 q1 a b ⇒ strand (Suc k) w l i (Into (St (Quiet l i) 0) W) (Into (St (Quiet l i) 0) S) a b" [
+  unpack, rewrite strand_defs, witness "q0", witness "q1", using []]
+
+-- what a circle does when it turns, what a word does when it turns against its hand, and
+-- flipping one bit if another holds
+wheel_def =
+  thread_defs
+  roll_def
+  hoop_defs
+  equation_of (name_for "wheel" (term_of "λc. roll (Ring c 0) (thread (hoop 31 c))")) 1
+
+draw_def =
+  roll_def
+  reads_def
+  equation_of (name_for "draw" (term_of "λk r. roll (Ring r 0) (reads k r [])")) 2
+
+copy_def =
+  either_def
+  flip_def
+  still_def
+  equation_of (name_for "copy" (term_of "λa b. either a (flip b) still")) 2
+
+wheel_is = sym wheel_def
+
+draw_is = sym draw_def
+
+copy_is = sym copy_def
+
+hand_spared = theorem "hand_spared" "∀k v. snd (thread (hoop i c) k v) (Ring c 0) ⇔ v (Ring c 0)" [rewrite (hoop_leaves :: free_laws)]
+
+hand_spared_by_word = theorem "hand_spared_by_word" "∀c v. snd (reads k r p c v) (Ring r 0) ⇔ v (Ring r 0)" [rewrite (reads_leaves :: free_laws)]
+
+-- which bits these leave alone, as far as that can be told by looking at them
+wheel_leaves = theorem "wheel_leaves" "(∀j. b ≠ Ring c j) ⇒ (∀j. b ≠ Tap c j) ⇒ leaves (wheel c) b" [
+  unpack, have "Ring c 0 ≠ b" [unpack, spec_given 0 ["0"], given_each [], impossible []],
+  rewrite [wheel_def], using (hoop_leaves :: [leaves_roll])]
+
+draw_leaves = theorem "draw_leaves" "b ≠ Ring r 0 ⇒ (∀a j. b ≠ Cell r a j) ⇒ leaves (draw k r) b" [
+  unpack, have "Ring r 0 ≠ b" [unpack, given_each [], impossible []],
+  rewrite [draw_def], using (reads_leaves :: [leaves_roll])]
+
+lane_spares = theorem "lane_spares" "(∀p. b ≠ Fork r p) ⇒ leaves (lane j r q) b" [
+  rewrite [leaves_def], unpack, have "∀q v. lane j r q v b ⇔ v b" [induction "j", using (flip_def :: lane_defs), using lane_defs], using []]

@@ -1,0 +1,769 @@
+-- Machine code: from instructions on unlimited registers to Bluestone.
+--
+--   r0        zero              r12  end of the current free hole
+--   r1..r9    arguments, values r13  next free word
+--   r10, r11  scratch           r14  stack pointer
+--   r11       closure on entry  r15  return address
+--
+-- A value that must survive a call lives in the stack frame; everything else
+-- gets a register by linear scan over live intervals.
+
+r_hl = 12
+r_hp = 13
+r_sp = 14
+r_ra = 15
+
+-- fixed cells in low memory shared by generated code and the runtime
+c_hp = 16
+c_hl = 17
+c_handler = 18
+c_limit = 44
+c_beginning = 51
+
+-- routines live at a fixed place so that every generation of code can find them
+routine_base = 0x4000
+
+pointer_bit = 0x80000000
+
+form1 op rd ra rb imm = (op << 27) .|. (rd << 23) .|. (ra << 19) .|. (rb << 15) .|. (imm .&. 0x7fff)
+
+form2 op rd off = (op << 27) .|. (rd << 23) .|. (off .&. 0x7fffff)
+
+-- Places to patch once addresses are known, by offset in the block: a jump, an
+-- address built by LUI and ADD, a word holding an own address, and a load of a
+-- top-level value.
+type Reloc = RJump Int Target | RPair Int Const | ROwn Int Int | RValue Int String
+
+-- The code of one definition: its main function, the functions nested in it,
+-- and its string constants, in one contiguous block.
+type Asm = { out : Vec Int, amarks : Vec Int, mut amark : Int, mut relocs : List Reloc, entries : ITbl Int, texts : Tbl Int, mut main : Int, mut aplaces : List Place, mut cold : List (Unit -> Unit) }
+
+new_asm () = { out = vec 0, amarks = vec 0, amark = 0, relocs = [], entries = itbl (), texts = tbl (), main = 0, aplaces = [], cold = [] }
+
+word (a : Asm) w =
+  push a.out w
+  push a.amarks a.amark
+
+here (a : Asm) = a.out.count
+
+op1 a op rd ra rb imm = word a (form1 op rd ra rb imm)
+
+move_reg a rd rs = if rd != rs then op1 a o_add rd rs 0 0
+
+-- put constant k in register rd
+load_const a rd k =
+  if small k then op1 a o_add rd 0 0 k
+  else
+    word a (form2 o_lui rd (k >>> 9))
+    if k .&. 511 != 0 then op1 a o_add rd rd 0 (k .&. 511)
+
+-- ---------------------------------------------------------------- live intervals
+
+def_of : Ins -> Int
+def_of i = match i with
+  | IOp _ d _ _ -> d
+  | IMov d _ -> d
+  | ILd d _ _ _ -> d
+  | ICall d _ _ -> d
+  | ICallV d _ _ -> d
+  | IAlloc d _ -> d
+  | IConst d _ -> d
+  | IValue d _ -> d
+  | _ -> 0 - 1
+
+used_by : Ins -> List Opd
+used_by i = match i with
+  | IOp _ _ a b -> [a, b]
+  | IMov _ a -> [a]
+  | ILd _ a b _ -> [a, b]
+  | ISt s a b _ -> [s, a, b]
+  | IBr _ a _ -> [a]
+  | ICall _ _ os -> os
+  | ITail _ os -> os
+  | ICallV _ f os -> f :: os
+  | ITailV f os -> f :: os
+  | IRet a -> [a]
+  | IAlloc _ a -> [a]
+  | _ -> []
+
+is_call i = match i with
+  | ICall _ _ _ -> True
+  | ICallV _ _ _ -> True
+  | _ -> False
+
+jump_label i = match i with
+  | IJmp l -> l
+  | IBr _ _ l -> l
+  | _ -> 0 - 1
+
+-- The result of allocation: for each virtual register, a machine register
+-- (1 and up), a frame slot (-1 and down), or 0 if it is never needed.
+type Homes = { where : Array Int, from : Array Int, upto : Array Int, frame : Int, saves_ra : Bool }
+
+allocate : Code -> Homes
+allocate (c : Code) =
+  let n = c.ins.count
+  let from = array c.regs (n + 2)
+  let upto = array c.regs (0 - 1)
+  let touch r i =
+    if i < from.[r] then from.[r] <- i
+    if i > upto.[r] then upto.[r] <- i
+  -- parameters arrive at position 0; instruction k is at position k + 1
+  iter (\r -> touch r 0) c.incoming
+  if c.self_reg >= 0 then touch c.self_reg 0
+  let place = array c.labels 0
+  let calls = array (n + 3) 0
+  for k = 0 to n - 1 do
+    let i = vec_get c.ins k
+    (match i with
+      | ILab l -> place.[l] <- k + 1
+      | _ -> ())
+    calls.[k + 2] <- calls.[k + 1] + (if is_call i then 1 else 0)
+    iter (\o -> match o with
+      | R r -> touch r (k + 1)
+      | _ -> ()) (used_by i)
+    if def_of i >= 0 then touch (def_of i) (k + 1)
+  -- whatever is alive at the top of a loop stays alive to its end
+  let backs = ref []
+  for k = 0 to n - 1 do
+    let l = jump_label (vec_get c.ins k)
+    if l >= 0 && place.[l] <= k + 1 then backs := (place.[l], k + 1) :: !backs
+  let changed = ref (!backs != [])
+  while !changed do
+    changed := False
+    iter (\(top, bottom) ->
+      for r = 0 to c.regs - 1 do
+        if from.[r] < top && upto.[r] >= top && upto.[r] < bottom then
+          upto.[r] <- bottom
+          changed := True) !backs
+  -- wishes: arrive in, or be passed in, a particular register
+  let wish = array c.regs 0
+  let want r k = if wish.[r] == 0 then wish.[r] <- k
+  iteri (\i r -> want r (i + 1)) c.incoming
+  let want_args os = iteri (\i o -> match o with
+    | R r -> want r (i + 1)
+    | _ -> ()) os
+  for k = 0 to n - 1 do
+    match vec_get c.ins k with
+      | ICall d _ os ->
+        want_args os
+        want d 1
+      | ICallV d _ os ->
+        want_args os
+        want d 1
+      | ITail _ os -> want_args os
+      | ITailV _ os -> want_args os
+      | IRet (R r) -> want r 1
+      | IMov d (R s) -> if wish.[d] == 0 then wish.[d] <- 0 - 1 - s
+      | _ -> ()
+  let where = array c.regs 0
+  let saves_ra = calls.[n + 1] > 0
+  let first_slot = if saves_ra then 1 else 0
+  let slot_end = vec 0
+  -- a slot free from position i, busy until e
+  let take_slot i e =
+    let go k = if k == slot_end.count then
+        push slot_end e
+        k
+      else if vec_get slot_end k <= i then
+        vec_set slot_end k e
+        k
+      else go (k + 1)
+    0 - 1 - (go 0 + first_slot)
+  -- a slot never shared, for a value evicted after its interval began
+  let own_slot () =
+    push slot_end 0x7fffffff
+    0 - 1 - (slot_end.count - 1 + first_slot)
+  let holder = array 10 (0 - 1)
+  let until = array 10 (0 - 1)
+  let order = sort (\a b -> from.[a] - from.[b]) (filter (\r -> upto.[r] >= 0) (range 0 (c.regs - 1)))
+  let one r =
+    let a = from.[r]
+    let b = upto.[r]
+    if calls.[b] - calls.[min (a + 1) b] > 0 then where.[r] <- take_slot a b
+    else
+      let w = wish.[r]
+      let w2 = if w < 0 then max 0 where.[0 - 1 - w] else w
+      let pick k = if k > 9 then 0 else if until.[k] <= a then k else pick (k + 1)
+      let p = if w2 > 0 && w2 < 10 && until.[w2] <= a then w2 else pick 1
+      if p > 0 then
+        where.[r] <- p
+        holder.[p] <- r
+        until.[p] <- b
+      else
+        -- all busy: the value needed furthest in the future goes to memory
+        let far k best = if k > 9 then best else far (k + 1) (if until.[k] > until.[best] then k else best)
+        let q = far 2 1
+        if until.[q] > b then
+          where.[holder.[q]] <- own_slot ()
+          where.[r] <- q
+          holder.[q] <- r
+          until.[q] <- b
+        else where.[r] <- own_slot ()
+  iter one order
+  { where = where, from = from, upto = upto, frame = slot_end.count + first_slot, saves_ra = saves_ra }
+
+-- ---------------------------------------------------------------- emission
+
+-- Where a value is, physically.
+type Src = SReg Int | SSlot Int | SNum Int | SAddr Const
+
+phys (h : Homes) o = match o with
+  | C k -> SNum k
+  | R r ->
+    let w = h.where.[r]
+    if w > 0 then SReg w else SSlot (0 - 1 - w)
+
+load_src a rd s = match s with
+  | SReg r -> move_reg a rd r
+  | SSlot k -> op1 a o_ld rd r_sp 0 k
+  | SNum k -> load_const a rd k
+  | SAddr c -> load_addr a rd c
+
+load_addr (a : Asm) rd c =
+  a.relocs <- RPair (here a) c :: a.relocs
+  word a (form2 o_lui rd 0)
+  op1 a o_add rd rd 0 0
+
+-- perform moves into machine registers as if all at once
+parallel : Asm -> List (Int, Src) -> Unit
+parallel a moves =
+  let idle (d, s) = match s with
+    | SReg r -> r == d
+    | _ -> False
+  let reads r (_, s) = match s with
+    | SReg q -> q == r
+    | _ -> False
+  let go ms = match ms with
+    | [] -> ()
+    | (d0, s0) :: rest0 ->
+      match find (\(d, _) -> not (exists (reads d) ms)) ms with
+        | Some (d, s) ->
+          load_src a d s
+          go (filter (\(e, _) -> e != d) ms)
+        | None ->
+          -- only cycles are left: lift one value out of the way
+          (match s0 with
+            | SReg r ->
+              move_reg a 10 r
+              go (map (\(d, s) -> if reads r (d, s) then (d, SReg 10) else (d, s)) ms)
+            | _ -> ())
+  go (filter (\m -> not (idle m)) moves)
+
+commutes op = op == o_add || op == o_mul || op == o_and || op == o_or || op == o_xor || op == o_eq
+
+-- Might this code be running again, further down, when it calls? It is enough to look
+-- for calls within a group of definitions that need each other, and between functions
+-- nested in one.
+may_recur : Code -> List String -> Bool
+may_recur (c : Code) kin =
+  let nested = match c.target with
+    | TCode _ -> True
+    | _ -> False
+  let go k = k < c.ins.count && ((match vec_get c.ins k with
+    | ICall _ (TGlobal n) _ -> mem_str n kin
+    | ICall _ (TCode _) _ -> nested
+    | _ -> False) || go (k + 1))
+  go 0
+
+emit_unit : Asm -> Int -> List String -> Code -> Unit
+emit_unit (a : Asm) gid kin (c : Code) =
+  let h = allocate c
+  let n = c.ins.count
+  let arity = length c.incoming
+  let labels = array c.labels (0 - 1)
+  let fixes = ref []
+  let offsets = array (n + 2) 0
+  -- for each call, the place right behind its jump: from there on the registers are not ours
+  let jumped = array (n + 2) 0
+  -- operand in a register, using scratch t if it has none
+  let in_reg t o = match phys h o with
+    | SReg r -> r
+    | SNum 0 -> 0
+    | s ->
+      load_src a t s
+      t
+  -- operand as register plus small constant
+  let in_b t o = match phys h o with
+    | SReg r -> (r, 0)
+    | SNum k when small k -> (0, k)
+    | s ->
+      load_src a t s
+      (t, 0)
+  -- run f with the register that should receive virtual register d
+  let result d f =
+    let w = h.where.[d]
+    if w > 0 then f w
+    else if w < 0 then
+      f 10
+      op1 a o_st 10 r_sp 0 (0 - 1 - w)
+  let jump op rd l =
+    fixes := (here a, l) :: !fixes
+    word a (form2 op rd 0)
+  let leave () =
+    if h.saves_ra then op1 a o_ld r_ra r_sp 0 0
+    if h.frame > 0 then op1 a o_add r_sp r_sp 0 h.frame
+  let args os = mapi (\i o -> (i + 1, phys h o)) os
+  let call_out rd t =
+    a.relocs <- RJump (here a) t :: a.relocs
+    word a (form2 o_jal rd 0)
+  -- call the closure in r11 with k arguments already in place
+  let call_closure k tail =
+    let slow = here a + 2
+    op1 a o_ld 10 11 0 2
+    op1 a o_add 10 10 0 (0 - k)
+    word a (form2 o_bnz 10 0)
+    op1 a o_ld 10 11 0 1
+    if tail then
+      leave ()
+      op1 a o_jr 0 10 0 0
+    else op1 a o_jr r_ra 10 0 0
+    let back = here a
+    a.cold <- (\() ->
+      patch_jump a slow (here a)
+      if tail then
+        leave ()
+        call_out 0 (TGlobal ("apply" ^ str_int k))
+      else
+        call_out r_ra (TGlobal ("apply" ^ str_int k))
+        word a (form2 o_jal 0 (back - here a - 1))) :: a.cold
+  let take_result d = result d (\w -> move_reg a w 1)
+  let next_is_label k l = k < n && (match vec_get c.ins k with
+    | ILab m -> m == l || next_is_label (k + 1) l
+    | _ -> False)
+  let ins_at k = if k < n then vec_get c.ins k else IHalt
+  -- base, index and offset as machine operands
+  let mem b x off = match (b, x) with
+    | (C p, C q) ->
+      if small (p + q + off) then (0, 0, p + q + off)
+      else
+        load_const a 10 (p + q + off)
+        (10, 0, 0)
+    | (_, C q) ->
+      let ra = in_reg 10 b
+      if small (q + off) then (ra, 0, q + off)
+      else
+        load_const a 11 (q + off)
+        (ra, 11, 0)
+    | _ ->
+      let ra = in_reg 10 b
+      let (rb, imm) = in_b 11 x
+      (ra, rb, imm + off)
+  let one k i = match i with
+    | IOp op d x y -> if h.where.[d] != 0 then
+        let (x, y) = match x with
+          | C _ when commutes op -> (y, x)
+          | _ -> (x, y)
+        let (op, y) = match y with
+          | C v when op == o_sub && small (0 - v) -> (o_add, C (0 - v))
+          | _ -> (op, y)
+        let ra = in_reg 10 x
+        let (rb, imm) = in_b 11 y
+        result d (\w -> op1 a op w ra rb imm)
+    | IMov d o -> if h.where.[d] != 0 then
+        let w = h.where.[d]
+        if w > 0 then load_src a w (phys h o) else op1 a o_st (in_reg 10 o) r_sp 0 (0 - 1 - w)
+    | ILd d b x off -> if h.where.[d] != 0 then
+        let (ra, rb, imm) = mem b x off
+        result d (\w -> op1 a o_ld w ra rb imm)
+    | ISt s b x off ->
+      let (ra, rb, imm) = mem b x off
+      (match phys h s with
+        | SReg r -> op1 a o_st r ra rb imm
+        | SNum 0 -> op1 a o_st 0 ra rb imm
+        | v ->
+          if rb == 11 then
+            op1 a o_add 10 ra 11 0
+            load_src a 11 v
+            op1 a o_st 11 10 0 imm
+          else
+            load_src a 11 v
+            op1 a o_st 11 ra rb imm)
+    | ILab l -> labels.[l] <- here a
+    | IJmp l -> if not (next_is_label (k + 1) l) then jump o_jal 0 l
+    | IBr want o l -> (match o with
+      | C v -> if (v != 0) == want then jump o_jal 0 l
+      | _ -> jump (if want then o_bnz else o_bz) (in_reg 10 o) l)
+    | ICall d t os ->
+      parallel a (args os)
+      call_out r_ra t
+      jumped.[k] <- here a
+      take_result d
+    | ITail t os ->
+      parallel a (args os)
+      leave ()
+      call_out 0 t
+    | ICallV d f os ->
+      parallel a ((11, phys h f) :: args os)
+      call_closure (length os) False
+      jumped.[k] <- here a
+      take_result d
+    | ITailV f os ->
+      parallel a ((11, phys h f) :: args os)
+      call_closure (length os) True
+    | IRet o ->
+      load_src a 1 (phys h o)
+      leave ()
+      op1 a o_jr 0 r_ra 0 0
+    | IAlloc d size ->
+      let top = here a
+      let (rb, imm) = in_b 11 size
+      op1 a o_add 10 r_hp rb imm
+      op1 a o_ltu 11 r_hl 10 0
+      let slow = here a
+      word a (form2 o_bnz 11 0)
+      let w = h.where.[d]
+      if w > 0 then op1 a o_add w r_hp 0 0 else if w < 0 then op1 a o_st r_hp r_sp 0 (0 - 1 - w)
+      op1 a o_add r_hp 10 0 0
+      a.cold <- (\() ->
+        patch_jump a slow (here a)
+        call_out 11 (TGlobal "collect")
+        word a (form2 o_jal 0 (top - here a - 1))) :: a.cold
+    | IConst d k -> if h.where.[d] != 0 then result d (\w -> load_addr a w k)
+    | IValue d n -> if h.where.[d] != 0 then result d (\w ->
+        a.relocs <- RValue (here a) n :: a.relocs
+        op1 a o_ld w 0 0 0)
+    | IHalt -> word a (form2 o_halt 0 0)
+  -- the static function value, used when the function is passed around
+  let fid = match c.target with
+    | TCode f -> f
+    | _ -> 0
+  a.amark <- 0
+  word a (header 2 tag_closure)
+  a.relocs <- ROwn (here a) (here a + 3) :: a.relocs
+  word a 0
+  word a (if c.self_reg >= 0 then 0 else arity)
+  word a (form2 o_mark 0 gid)
+  let entry = here a
+  (match c.target with
+    | TCode f -> itbl_set a.entries f entry
+    | _ -> a.main <- entry)
+  -- prologue
+  if h.frame > 0 then op1 a o_add r_sp r_sp 0 (0 - h.frame)
+  if h.saves_ra then op1 a o_st r_ra r_sp 0 0
+  if h.saves_ra && may_recur c kin then
+    -- is there any stack left?
+    op1 a o_ld 10 0 0 c_limit
+    op1 a o_ltu 10 r_sp 10 0
+    let check = here a
+    word a (form2 o_bnz 10 0)
+    a.cold <- (\() ->
+      patch_jump a check (here a)
+      call_out 0 (TGlobal "too_deep")) :: a.cold
+  let arrivals = mapi (\i r -> (r, i + 1)) c.incoming ++ (if c.self_reg >= 0 then [(c.self_reg, 11)] else [])
+  iter (\(r, p) -> if h.where.[r] < 0 then op1 a o_st p r_sp 0 (0 - 1 - h.where.[r])) arrivals
+  parallel a (filter_map (\(r, p) -> if h.where.[r] > 0 then Some (h.where.[r], SReg p) else None) arrivals)
+  -- body
+  let go k = if k < n then
+      offsets.[k + 1] <- here a
+      a.amark <- vec_get c.marks k
+      match (ins_at k, ins_at (k + 1), ins_at (k + 2)) with
+        | (IBr want (R r) l, IJmp m, ILab l2) when l == l2 ->
+          -- branch over a jump: turn the branch around
+          one k (IBr (not want) (R r) m)
+          offsets.[k + 2] <- here a
+          go (k + 2)
+        | (i, _, _) ->
+          one k i
+          go (k + 1)
+  go 0
+  offsets.[n + 1] <- here a
+  let cold = rev a.cold
+  a.cold <- []
+  iter (\f -> f ()) cold
+  iter (\(at, l) -> patch_jump a at labels.[l]) !fixes
+  let place (v : V, r) = if h.where.[r] != 0 && h.upto.[r] >= 0 then
+      let w = h.where.[r]
+      let last = h.upto.[r]
+      -- from the instruction after the one that sets it, to the last that reads it
+      let stop = if w > 0 && last > 0 && jumped.[last - 1] > 0 then jumped.[last - 1] else offsets.[min (n + 1) (last + 1)]
+      a.aplaces <- Place v.vname v.vty w offsets.[min (n + 1) (h.from.[r] + 1)] stop :: a.aplaces
+  iter place c.vars
+
+-- make the jump at offset i go to offset target; jumps count from the next word
+patch_jump (a : Asm) i target =
+  let w = vec_get a.out i
+  vec_set a.out i ((w .&. 0xff800000) .|. ((target - i - 1) .&. 0x7fffff))
+
+-- string constants go after the code, each once
+emit_texts (a : Asm) =
+  a.amark <- 0
+  iter (\r -> match r with
+    | RPair _ (KText s) ->
+      if not (tbl_has a.texts s) then
+        tbl_set a.texts s (here a)
+        iter (word a) (text_words s)
+    | _ -> ()) (rev a.relocs)
+
+-- a string as the words of a block
+text_words : String -> List Int
+text_words s =
+  let n = str_len s
+  let size = (n + 3) >> 2
+  let byte i = if i < n then str_at s i else 0
+  let go i = if i >= size then [] else (byte (4 * i) .|. (byte (4 * i + 1) << 8) .|. (byte (4 * i + 2) << 16) .|. (byte (4 * i + 3) << 24)) :: go (i + 1)
+  (header size tag_text .|. ((size * 4 - n) << 8)) :: go 0
+
+-- ---------------------------------------------------------------- linking
+
+-- addresses of the machine-code routines
+routine_table : Tbl Int
+routine_table = tbl ()
+
+target_entry : World -> Asm -> Int -> Target -> Int
+target_entry (w : World) (a : Asm) base t = match t with
+  | TCode f -> (match itbl_get a.entries f with
+    | Some e -> base + e
+    | None -> fail "linker: missing nested function")
+  | TGlobal n ->
+    -- routines have fixed addresses, so assembling them again finds them
+    if not (tbl_has routine_table "boot") then ignore (assemble_routines ())
+    (match tbl_get routine_table n with
+    | Some e -> e
+    | None -> (match tbl_get w.globals n with
+      | Some g -> if g.entry == 0 then fail ("linker: no code for " ^ n) else g.entry
+      | None -> fail ("linker: unknown " ^ n)))
+
+-- does all the code this block refers to exist?
+can_link : World -> Asm -> Bool
+can_link (w : World) (a : Asm) =
+  let there t = match t with
+    | TGlobal n -> tbl_has routine_table n || (match tbl_get w.globals n with
+      | Some g -> g.entry != 0
+      | None -> False)
+    | _ -> True
+  every (\r -> match r with
+    | RJump _ t -> there t
+    | RPair _ (KFun t) -> there t
+    | RPair _ (KCode t) -> there t
+    | _ -> True) a.relocs
+
+-- fill in every address, given where the block will be
+link : World -> Asm -> Int -> Unit
+link w (a : Asm) base =
+  let set i v = vec_set a.out i v
+  let get i = vec_get a.out i
+  let one r = match r with
+    | RJump i t ->
+      let e = target_entry w a base t
+      set i ((get i .&. 0xff800000) .|. ((e - (base + i) - 1) .&. 0x7fffff))
+    | ROwn i off -> set i (base + off)
+    | RValue i n -> (match tbl_get w.globals n with
+      | Some g -> set i ((get i .&. 0xffff8000) .|. g.slot)
+      | None -> fail ("linker: unknown " ^ n))
+    | RPair i k ->
+      let v = match k with
+        | KText s -> (match tbl_get a.texts s with
+          | Some off -> pointer_bit .|. (base + off)
+          | None -> fail "linker: missing text")
+        | KFun t -> pointer_bit .|. (target_entry w a base t - 4)
+        | KCode t -> target_entry w a base t
+      set i ((get i .&. 0xff800000) .|. (v >>> 9))
+      set (i + 1) ((get (i + 1) .&. 0xffff8000) .|. (v .&. 511))
+  iter one a.relocs
+
+-- A fingerprint of a block that does not depend on where it is placed. (It is never negative: else the
+-- collector would take one or another of them for an address, and keep whatever happens to lie there.)
+fingerprint : Asm -> Int
+fingerprint (a : Asm) =
+  let mix h x = ((h .^. x) * 16777619) .^. (h >>> 15)
+  let target h t = match t with
+    | TGlobal n -> mix h (str_hash n)
+    | TCode f -> (match itbl_get a.entries f with
+      | Some e -> mix h e
+      | None -> h)
+  let mut h = 0 - 2128831035
+  for i = 0 to a.out.count - 1 do h <- mix h (vec_get a.out i)
+  let all = fold (\h r -> match r with
+    | RJump i t -> target (mix h i) t
+    | ROwn i o -> mix (mix h i) o
+    | RValue i n -> mix (mix h i) (str_hash n)
+    | RPair i (KText s) -> mix (mix h i) (str_hash s)
+    | RPair i (KFun t) -> target (mix (mix h i) 1) t
+    | RPair i (KCode t) -> target (mix (mix h i) 2) t) h a.relocs
+  all .&. 0x7fffffff
+
+-- ---------------------------------------------------------------- routines
+
+-- Code no compiler would write: exceptions, the way into the collector, calls
+-- with the wrong number of arguments, switching stacks, and the first
+-- instruction. Returns the words; fills routine_table.
+assemble_routines : Unit -> Asm
+assemble_routines () =
+  let a = new_asm ()
+  let begin name =
+    word a (header 2 tag_closure)
+    word a (routine_base + here a + 2)
+    word a (match find (\(n, _) -> str_eq n name) [("try_", 2), ("raise", 1), ("call_mem", 3), ("call_code", 1), ("stack_pointer", 1), ("swap_stack", 1), ("collect_now", 1)] with
+      | Some (_, k) -> k
+      | None -> 0)
+    word a (form2 o_mark 0 0)
+    tbl_set routine_table name (routine_base + here a)
+  let op = op1 a
+  let ld rd ra k = op o_ld rd ra 0 k
+  let st rs ra k = op o_st rs ra 0 k
+  let add rd ra k = op o_add rd ra 0 k
+  let ret () = op o_jr 0 r_ra 0 0
+  let goto name rd = match tbl_get routine_table name with
+    | Some e -> word a (form2 o_jal rd (e - (routine_base + here a) - 1))
+    | None -> fail name
+  -- a call to a Sarsen function, linked later
+  let call name rd =
+    a.relocs <- RJump (here a) (TGlobal name) :: a.relocs
+    word a (form2 o_jal rd 0)
+
+  -- collect: r10 holds the wanted value of r13; returns through r11 with room made
+  begin "collect"
+  add r_sp r_sp (0 - 11)
+  for i = 1 to 9 do st i r_sp (i - 1)
+  st r_ra r_sp 9
+  st 11 r_sp 10
+  op o_sub 1 10 r_hp 0
+  add 2 r_sp 0
+  st r_hp 0 c_hp
+  st r_hl 0 c_hl
+  call "make_room" r_ra
+  ld r_hp 0 c_hp
+  ld r_hl 0 c_hl
+  for i = 1 to 9 do ld i r_sp (i - 1)
+  ld r_ra r_sp 9
+  ld 11 r_sp 10
+  add r_sp r_sp 11
+  op o_jr 0 11 0 0
+
+  -- collect_now (): collect at once. Values that callers still need are in their
+  -- frames, so only the allocation registers have to be handed over.
+  begin "collect_now"
+  add r_sp r_sp (0 - 1)
+  st r_ra r_sp 0
+  st r_hp 0 c_hp
+  st r_hl 0 c_hl
+  add 1 r_sp 0
+  call "collect_all" r_ra
+  ld r_hp 0 c_hp
+  ld r_hl 0 c_hl
+  ld r_ra r_sp 0
+  add r_sp r_sp 1
+  ret ()
+
+  -- applyN: the closure in r11 does not take N arguments
+  for n = 1 to max_args do
+    begin ("apply" ^ str_int n)
+    add r_sp r_sp (0 - n - 1)
+    st r_ra r_sp 0
+    for i = 1 to n do st i r_sp i
+    add 1 11 0
+    add 2 0 n
+    add 3 r_sp 1
+    call "apply_any" r_ra
+    ld r_ra r_sp 0
+    add r_sp r_sp (n + 1)
+    ret ()
+
+  -- enter: call the closure in r11 with one argument in r1
+  begin "enter"
+  ld 10 11 2
+  add 10 10 (0 - 1)
+  word a (form2 o_bnz 10 2)
+  ld 10 11 1
+  op o_jr 0 10 0 0
+  goto "apply1" 0
+
+  -- call_mem f n p: call f with the n words at address p
+  begin "call_mem"
+  add 11 1 0
+  add 10 3 0
+  for i = 1 to 9 do ld i 10 (i - 1)
+  ld 10 11 1
+  op o_jr 0 10 0 0
+
+  -- heldK: code of a partial application still wanting K arguments.
+  -- Block: header, code, K, function, count, arguments...
+  for k = 1 to max_args - 1 do
+    begin ("held" ^ str_int k)
+    add r_sp r_sp (0 - 10)
+    st r_ra r_sp 9
+    for j = 0 to 7 do
+      ld 10 11 (5 + j)
+      st 10 r_sp j
+    ld 10 11 4
+    op o_add 10 r_sp 10 0
+    for i = 1 to k do st i 10 (i - 1)
+    ld 11 11 3
+    for i = 1 to 9 do ld i r_sp (i - 1)
+    ld r_ra r_sp 9
+    add r_sp r_sp 10
+    ld 10 11 1
+    op o_jr 0 10 0 0
+
+  -- try_ f h: run f () with h standing by
+  begin "try_"
+  add r_sp r_sp (0 - 3)
+  ld 10 0 c_handler
+  st 10 r_sp 0
+  st r_ra r_sp 1
+  st 2 r_sp 2
+  st r_sp 0 c_handler
+  add 11 1 0
+  add 1 0 0
+  goto "enter" r_ra
+  ld 10 r_sp 0
+  st 10 0 c_handler
+  ld r_ra r_sp 1
+  add r_sp r_sp 3
+  ret ()
+
+  -- raise e: abandon everything since the last try_ and give e to its handler
+  begin "raise"
+  ld r_sp 0 c_handler
+  ld 10 r_sp 0
+  st 10 0 c_handler
+  ld r_ra r_sp 1
+  ld 11 r_sp 2
+  add r_sp r_sp 3
+  goto "enter" 0
+
+  begin "call_code"
+  add 10 1 0
+  add 1 0 0
+  op o_jr 0 10 0 0
+
+  begin "stack_pointer"
+  add 1 r_sp 0
+  ret ()
+
+  -- swap_stack c: continue on the stack whose pointer is in cell c, leaving ours
+  -- there. The allocation registers pass through their cells.
+  begin "swap_stack"
+  st r_hp 0 c_hp
+  st r_hl 0 c_hl
+  add r_sp r_sp (0 - 2)
+  st r_ra r_sp 0
+  ld 10 0 c_handler
+  st 10 r_sp 1
+  ld 10 1 0
+  st r_sp 1 0
+  add r_sp 10 0
+  ld 10 r_sp 1
+  st 10 0 c_handler
+  ld r_ra r_sp 0
+  add r_sp r_sp 2
+  ld r_hp 0 c_hp
+  ld r_hl 0 c_hl
+  add 1 0 0
+  ret ()
+
+  -- boot: the first instruction of the machine jumps here
+  begin "boot"
+  ld r_sp 0 c_stack
+  ld r_hp 0 c_hp
+  ld r_hl 0 c_hl
+  add 1 0 0
+  ld 10 0 c_main
+  op o_jr r_ra 10 0 0
+  word a (form2 o_halt 0 0)
+  word a (form2 o_jal 0 (0 - 2))
+  a
+
+c_stack = 19
+c_main = 23

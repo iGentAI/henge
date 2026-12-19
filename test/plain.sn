@@ -1,0 +1,20 @@
+-- A small plain, to exercise the frame loop and background work.
+count_to = ref 0
+
+demo_paint (t : Thing) =
+  rounded t.tx t.ty (t.tx + t.tw) (t.ty + t.th) (16 * one) panel 256
+  write "The Plain" (t.tx + 30 * one) (t.ty + 70 * one) (44 * one) 120 gold
+  write (str_concat ["zoom ", str_int (view.zoom * 100 / 65536), "%   time ", str_int (now ()), "   background ", str_int !count_to]) (t.tx + 30 * one) (t.ty + 110 * one) (18 * one) 100 bone
+  for i = 0 to 20 do write (str_concat ["line ", str_int i, ": light goes straight on, and light does not touch light"]) (t.tx + 30 * one) (t.ty + (150 + i * 22) * one) (15 * one) 100 bone
+  if click_in t.tx t.ty (t.tx + t.tw) (t.ty + t.th) then fly_to t
+
+slow_work () =
+  for i = 1 to 200 do
+    count_to := i
+    ignore (sum (range 1 2000))
+
+plain_main u =
+  begin_world ()
+  place (thing "demo" (0 - 400) (0 - 300) 800 640 demo_paint)
+  start_task "counting" slow_work
+  run_plain ()

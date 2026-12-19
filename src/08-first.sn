@@ -1,0 +1,17 @@
+-- First: the first thing the machine ever does.
+--
+-- The first image holds only the chapters up to here, made elsewhere, and the text of all.
+-- Its one act is to compile them all into a new world beside itself, and to hand over to
+-- `arrive` there (see Henge).
+henge_main : Int -> Unit
+henge_main u =
+  begin_world ()
+  let w = try compile_here (stored_sources ()) with
+    | Fail m ->
+      ask ask_stopped (addr (explain m)) 0 0
+      fail m
+  match tbl_get w.globals "arrive" with
+    | Some (g : Global) ->
+      let args = array 1 w
+      ignore (call_mem (ptr (g.entry - 4)) 1 (addr args + 1))
+    | None -> ()

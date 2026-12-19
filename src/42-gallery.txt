@@ -1,0 +1,64 @@
+=== Things made here
+# Things made here
+Small things, each made in about a page of code. They can be looked into, changed while
+they run, and asked why like everything else.
+- [[thing:Dust that comes back|Dust that comes back]]: a word falls to dust, and the dust
+falls back into the word.
+- [[thing:Ripples|Ripples]]: water, as simple as it can be.
+- [[thing:Life|Life]]: the well-known game without players.
+- [[thing:A coast without end|A coast without end]]: come as close as you like.
+- [[thing:A carillon|A carillon]]: stones that ring.
+- [[thing:The sky|The sky]]: where sun and moon stand over the real Stonehenge, and where
+the sun will rise on midsummer's day.
+
+=== Dust that comes back
+# Dust that comes back
+Let the word go, wait until nothing of it is left, and then go back.
+{{ dust "HENGE" }}
+Every two steps look at the cells in other blocks of four. The [[def:critter_rule|rule]]
+for a block has one property that matters: no two blocks become the same. So each step can
+be undone, and nothing is ever lost, however much it looks like it. The world of light and
+stones is of this kind. So, as far as anyone knows, is ours.
+: Touch the dust with the mouse while it is scattered, and then go back: what comes back is
+not quite the word.
+
+=== Ripples
+# Ripples
+{{ ripples }}
+Each point of the water is pulled towards the mean of its four neighbours, and otherwise
+goes on as it went. That is all [[def:ripples|there is to it]]; the rest comes by itself.
+
+=== Life
+# Life
+{{ life }}
+A cell comes to life if it has three living neighbours, and stays alive with two or three.
+Unlike the law of light, this one forgets: many pictures have the same next picture, so
+there is no way back. See [[def:life|life]].
+
+=== A coast without end
+# A coast without end
+Come closer. Wherever you stop, it is worked out anew for that distance.
+{{ coast }}
+Each point stands for a number, and its colour says how long that number
+[[def:wander|wanders]] before it is lost when it is squared and added to itself, over and
+over. The dark ones never are.
+
+=== A carillon
+# A carillon
+{{ carillon }}
+The bluestones of the real henge ring when they are struck. How such a stone sounds is
+worked out [[def:struck_stone|here]]: three tones that are not multiples of each other, and
+of which the higher die sooner.
+
+=== The sky
+# The sky
+Round the great circle stand the sun and the moon, in the directions in which they stand
+now round the real Stonehenge, with north at the top. Here is the way of the sun through
+one day. Move the day through the year.
+{{ sky_widget }}
+On the longest day, the 172nd or so, it rises about 49 degrees from north: close by the
+Heel Stone, as seen from the middle of the real henge. When the stones were raised it rose
+there too; in the four and a half thousand years since, the place has moved by less than
+two breadths of the sun.
+Nothing here is looked up: it follows from [[def:sun_long|how the earth goes round]] and
+from [[def:seen_from_here|how it turns]].

@@ -1,0 +1,111 @@
+-- Dreams: letting light work out anything at all.
+--
+-- An expression is compiled for this machine in the usual way. Then the stones carry
+-- out the code, one instruction a day, with the machine's own memory before them.
+-- What they write stays in the dream: nothing out here is changed by it.
+
+type Dream = {
+  dreamer : Sky,
+  -- the words that light has written
+  changed : ITbl Int,
+  -- where it makes new things and keeps its stack
+  room : Array Int,
+  of_type : Ty,
+  -- where it comes to a halt: after returning, and after failing
+  calm : Int,
+  alarm : Int
+}
+
+dream_words = 131072
+
+-- Code is never given back. So what light is asked again and again is compiled only once, as long
+-- as no definition changes: the text, how many changes there had been, and the code.
+compiled_before : Ref (List (String, Int, Global))
+compiled_before = ref []
+
+prepare_once : String -> Global
+prepare_once text = match find (\(t, n, _) -> n == !changes_made && str_eq t text) !compiled_before with
+  | Some (_, _, g) -> g
+  | None ->
+    let g = prepare text
+    compiled_before := (text, !changes_made, g) :: take 30 !compiled_before
+    g
+
+-- Set the stones to carry out an expression.
+begin_dream : Sky -> String -> Dream
+begin_dream (s : Sky) text =
+  let g = prepare_once text
+  if g.arity != 0 then fail "this is a function; give it something to work on"
+  let changed = itbl ()
+  let put a v = itbl_set changed a v
+  let room = words dream_words
+  let low = room_start room
+  let high = low + dream_words
+  let calm = high - 4
+  let alarm = high - 3
+  put calm (form2 o_halt 0 0)
+  put alarm (form2 o_halt 0 0)
+  -- a function that does nothing but halt, standing by as the handler of failures
+  let f = high - 8
+  put f (header 2 tag_closure)
+  put (f + 1) alarm
+  put (f + 2) 1
+  let frame = high - 12
+  put frame 0
+  put (frame + 1) alarm
+  put (frame + 2) (ptr f)
+  put c_handler frame
+  put c_limit 0
+  s.outside <- { fetch_word = \a -> (match itbl_get changed a with
+    | Some v -> v
+    | None -> peek a), store_word = put }
+  rest_stones s
+  set_light_pc s g.entry
+  set_light_reg s r_hp (ptr low)
+  set_light_reg s r_hl (ptr (low + dream_words * 3 / 4))
+  set_light_reg s r_sp (high - 16)
+  set_light_reg s r_ra calm
+  { dreamer = s, changed = changed, room = room, of_type = g.gty, calm = calm, alarm = alarm }
+
+room_start (room : Array Int) = (addr room .&. 0x7fffffff) + 1
+
+-- every stone as it was raised, every count at nothing
+rest_stones : Sky -> Unit
+rest_stones (s : Sky) =
+  let lean = s.henge.works.lean
+  for i = 0 to len lean - 1 do
+    lean.[i] <- 0
+    s.heat.[i] <- 0
+  s.strikes_cell.[0] <- 0
+  s.steer <- 0
+  s.day <- 0
+  s.sent <- 0
+  s.sent_ones <- 0
+  s.most_sent <- 0
+  s.halted_light <- False
+
+-- A dream has no collector. Before light walks into it, the dream must end.
+out_of_room : Sky -> Bool
+out_of_room s = match tbl_get routine_table "collect" with
+  | Some e -> light_pc s == e
+  | None -> False
+
+-- What the light found. New things it made lie in the dream's room, so writing the
+-- dream's words there brings them out.
+wake : Dream -> String
+wake (d : Dream) =
+  let low = room_start d.room
+  itbl_iter (\a v -> if a >= low && a < low + dream_words then poke a v) d.changed
+  let v = light_reg d.dreamer 1
+  if light_pc d.dreamer == d.calm + 1 then str_concat [show_value d.of_type v, " : ", show_ty d.of_type]
+  else if out_of_room d.dreamer then "! the dream is full"
+  else "! " ^ (match cast v with
+    | Fail m -> m
+    | _ -> "stopped")
+
+-- carry out an expression by light from beginning to end
+by_light : Sky -> String -> String
+by_light (s : Sky) text =
+  let d = begin_dream s text
+  while not (s.halted_light || out_of_room s) do live_day s
+  wake d

@@ -1,0 +1,41 @@
+# Puts dist/henge.html on GitHub Pages, as it is. Nothing is built here.
+#
+# It runs only when somebody starts it, and it does nothing while this repository is private: the
+# site of a private repository can be seen by everybody.
+#
+# To publish: make the repository public; under Settings > Pages choose "GitHub Actions" as the source;
+# then start this workflow from the Actions tab.
+name: Publish to GitHub Pages
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: pages
+  cancel-in-progress: false
+
+jobs:
+  publish:
+    if: ${{ github.event.repository.private == false }}
+    runs-on: ubuntu-latest
+    permissions:
+      contents: read
+      pages: write
+      id-token: write
+    environment:
+      name: github-pages
+      url: ${{ steps.deployment.outputs.page_url }}
+    steps:
+      - uses: actions/checkout@v7
+      - name: Lay out the site
+        run: |
+          mkdir site
+          cp dist/henge.html site/index.html
+      - uses: actions/upload-pages-artifact@v5
+        with:
+          path: site
+      - id: deployment
+        uses: actions/deploy-pages@v5
