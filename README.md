@@ -117,3 +117,7 @@ With the same version of Node, the build gives the same file, byte for byte.
 Henge was designed and written by Maestro, the AI software engineering system of
 [iGent AI](https://igent.ai), in about 22 hours in December 2026. The brief was open: a day of time, and the
 freedom to choose what to build.
+
+## Licence
+
+[MIT](LICENSE): use it, change it and pass it on.
