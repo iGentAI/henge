@@ -1,6 +1,6 @@
-# Puts dist/henge.html on GitHub Pages. Nothing is built here: the page is that file, and only below its
-# title come the lines of .github/card.html, from which other sites make a card for a shared link. (They
-# stand there, before the program in C, because some of those sites read only the beginning of a page.)
+# Puts Henge on GitHub Pages. Nothing is built here: henge.html is dist/henge.html as it is. In front of it
+# stands a small page, .github/site/index.html, with what other sites need to make a card for a shared link.
+# (Some of them refuse to read a page of more than a megabyte or two.) It fetches henge.html and becomes it.
 #
 # It runs only when somebody starts it, from the Actions tab.
 name: Publish to GitHub Pages
@@ -31,11 +31,7 @@ jobs:
       - name: Lay out the site
         run: |
           mkdir site
-          sed '/^<title>Henge<\/title>$/r .github/card.html' dist/henge.html > site/index.html
-          cp pictures/card.png site/card.png
-          # the lines are there, once, and without them it is the same file
-          test "$(grep -c 'property="og:image"' site/index.html)" = 1
-          grep -vxFf .github/card.html site/index.html | cmp - dist/henge.html
+          cp .github/site/index.html dist/henge.html pictures/card.png site/
       - uses: actions/upload-pages-artifact@v5
         with:
           path: site
