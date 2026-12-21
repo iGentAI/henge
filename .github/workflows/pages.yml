@@ -1,10 +1,8 @@
-# Puts dist/henge.html on GitHub Pages, as it is. Nothing is built here.
+# Puts dist/henge.html on GitHub Pages. Nothing is built here: the page is that file, and only below its
+# title come the lines of .github/card.html, from which other sites make a card for a shared link. (They
+# stand there, before the program in C, because some of those sites read only the beginning of a page.)
 #
-# It runs only when somebody starts it, and it does nothing while this repository is private: the
-# site of a private repository can be seen by everybody.
-#
-# To publish: make the repository public; under Settings > Pages choose "GitHub Actions" as the source;
-# then start this workflow from the Actions tab.
+# It runs only when somebody starts it, from the Actions tab.
 name: Publish to GitHub Pages
 
 on:
@@ -33,7 +31,11 @@ jobs:
       - name: Lay out the site
         run: |
           mkdir site
-          cp dist/henge.html site/index.html
+          sed '/^<title>Henge<\/title>$/r .github/card.html' dist/henge.html > site/index.html
+          cp pictures/card.png site/card.png
+          # the lines are there, once, and without them it is the same file
+          test "$(grep -c 'property="og:image"' site/index.html)" = 1
+          grep -vxFf .github/card.html site/index.html | cmp - dist/henge.html
       - uses: actions/upload-pages-artifact@v5
         with:
           path: site
